@@ -903,3 +903,124 @@ func TestErrorNoBodyAndText(t *testing.T) {
 		})
 	}
 }
+
+func TestTransportPrecedence(t *testing.T) {
+	transport := func(name string) defgo.RoundTripperFunc {
+		return func(*http.Request) (*http.Response, error) {
+			return response(200, "text/event-stream", body("data: "+name+"\n\n")), nil
+		}
+	}
+	parent := client(transport("http"), defgo.WithAdapter[http.RoundTripper](transport("other package")))
+	child := parent.With(sse.WithClientTransport(transport("client")))
+	for _, tc := range []struct {
+		name   string
+		client *defgo.Client
+		opts   []sse.OpenOption
+		want   string
+	}{
+		{"http fallback", parent, nil, "http"},
+		{"client override", child, nil, "client"},
+		{"call override", child, []sse.OpenOption{sse.WithTransport(transport("call"))}, "call"},
+		{"parent isolated", parent, nil, "http"},
+		{"nil client option", child.With(sse.WithClientTransport(nil)), nil, "client"},
+		{"nil call option", child, []sse.OpenOption{sse.WithTransport(transport("call")), sse.WithTransport(nil)}, "call"},
+		{"nil options fallback", parent.With(sse.WithClientTransport(nil)), []sse.OpenOption{sse.WithTransport(nil)}, "http"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream, err := op().Open(t.Context(), tc.client, tc.opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := collect(t, stream); !reflect.DeepEqual(got, []string{tc.want}) {
+				t.Fatal(got)
+			}
+		})
+	}
+}
+
+func TestTransportRetainedAcrossReconnect(t *testing.T) {
+	for _, callOverride := range []bool{false, true} {
+		t.Run(fmt.Sprint(callOverride), func(t *testing.T) {
+			var calls int
+			rt := defgo.RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					return response(200, "text/event-stream", &trackedBody{reader: &chunks{parts: []string{"id: saved\ndata: first\n\n"}, tail: io.ErrUnexpectedEOF}}), nil
+				}
+				if r.Header.Get("Last-Event-ID") != "saved" {
+					t.Error(r.Header)
+				}
+				return response(200, "text/event-stream", body("data: second\n\n")), nil
+			})
+			wrong := defgo.RoundTripperFunc(func(*http.Request) (*http.Response, error) {
+				t.Error("wrong transport")
+				return nil, errors.New("wrong transport")
+			})
+			c := client(wrong, sse.WithClientTransport(rt))
+			opts := []sse.OpenOption{sse.WithRetry(defgo.RetryOptions{MaxRetries: 1, BaseDelay: time.Nanosecond, Jitter: -1})}
+			if callOverride {
+				c = c.With(sse.WithClientTransport(wrong))
+				opts = append(opts, sse.WithTransport(rt))
+			}
+			stream, err := op().Open(t.Context(), c, opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := collect(t, stream); !reflect.DeepEqual(got, []string{"first", "second"}) || calls != 2 {
+				t.Fatal(got, calls)
+			}
+		})
+	}
+}
+
+func TestBindOptionsAndFaults(t *testing.T) {
+	c := client(func(r *http.Request) (*http.Response, error) {
+		return response(200, "text/event-stream", body("data: "+r.Header.Get("X-Choice")+":"+r.Header.Get("Last-Event-ID")+":"+r.URL.Query().Get("input")+"\n\n")), nil
+	})
+	operation := sse.GET("input", sse.QuerySpec[string, string, apiError]{Path: "/events", Events: mux(), Builder: func(in string) (defgo.QueryPlacement, error) {
+		return defgo.QueryPlacement{Query: url.Values{"input": {in}}}, nil
+	}})
+	defaults := []sse.OpenOption{sse.WithHeaders(http.Header{"X-Choice": {"default"}}), sse.WithLastEventID("default")}
+	bound, bound0 := sse.Bind(c, operation, defaults...), sse.Bind0(c, op(), defaults...)
+	defaults[0], defaults[1] = sse.WithHeaders(http.Header{"X-Choice": {"mutated"}}), sse.WithLastEventID("mutated")
+	for _, override := range []bool{false, true, false} {
+		var opts []sse.OpenOption
+		want := "default:default:"
+		if override {
+			opts = []sse.OpenOption{sse.WithHeaders(http.Header{"X-Choice": {"call"}}), sse.WithLastEventID("call")}
+			want = "call:call:"
+		}
+		stream, err := bound(t.Context(), "input", opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := collect(t, stream); !reflect.DeepEqual(got, []string{want + "input"}) {
+			t.Fatal(got)
+		}
+		stream, err = bound0(t.Context(), opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := collect(t, stream); !reflect.DeepEqual(got, []string{want}) {
+			t.Fatal(got)
+		}
+	}
+	for _, pair := range []struct {
+		client *defgo.Client
+		op     *sse.EventStreamOp[string, string, apiError]
+		op0    *sse.EventStreamOp0[string, apiError]
+	}{
+		{nil, operation, op()}, {c, nil, nil}, {nil, nil, nil},
+	} {
+		stream, err := sse.Bind(pair.client, pair.op)(t.Context(), "")
+		requireCode(t, err, defgo.FaultReqBuildFailed)
+		if stream != nil {
+			t.Fatal("stream on failure")
+		}
+		stream, err = sse.Bind0(pair.client, pair.op0)(t.Context())
+		requireCode(t, err, defgo.FaultReqBuildFailed)
+		if stream != nil {
+			t.Fatal("stream on failure")
+		}
+	}
+}

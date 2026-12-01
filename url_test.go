@@ -148,3 +148,77 @@ func TestResolveURLRejectsEscapes(t *testing.T) {
 		requireBuildFault(t, err)
 	}
 }
+
+func TestPathTemplateDualSyntax(t *testing.T) {
+	for _, pattern := range []string{"/{id}", "/:id", "{id}", ":id"} {
+		pt, err := CompilePathTemplate(pattern)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prefix := ""
+		if strings.HasPrefix(pattern, "/") {
+			prefix = "/"
+		}
+		for _, value := range []string{"a/b", "a b?#", "café", "%2e%2e", "a:b"} {
+			got, err := pt.Expand(map[string]string{"id": value})
+			if err != nil || got != prefix+url.PathEscape(value) {
+				t.Fatal(pattern, value, got, err)
+			}
+		}
+		for _, value := range []string{"", ".", "..", "\x00", "a\nb", "\x7f"} {
+			_, err := pt.Expand(map[string]string{"id": value})
+			requireBuildFault(t, err)
+		}
+		_, err = pt.Expand(nil)
+		requireBuildFault(t, err)
+	}
+	pt, err := CompilePathTemplate("/orgs/{orgID}/items/:itemID/{orgID}/static/a:b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"orgID", "itemID", "orgID"}
+	if !reflect.DeepEqual(pt.Params(), want) {
+		t.Fatal(pt.Params())
+	}
+	params := pt.Params()
+	params[0] = "mutated"
+	if !reflect.DeepEqual(pt.Params(), want) {
+		t.Fatal("Params aliases template")
+	}
+	got, err := pt.Expand(map[string]string{"orgID": "a/b", "itemID": "x y"})
+	if err != nil || got != "/orgs/a%2Fb/items/x%20y/a%2Fb/static/a:b" {
+		t.Fatal(got, err)
+	}
+	static, err := CompilePathTemplate("/static")
+	if err != nil || static.Params() != nil || (*PathTemplate)(nil).Params() != nil {
+		t.Fatal("no parameters must return nil", err)
+	}
+	base, err := ParseBaseEndpoint("https://example.test/api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pt, err = CompilePathTemplate("/items/{id}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{"a/../b", "%2e%2e", "a\x00b", ".."} {
+		path, err := pt.Expand(map[string]string{"id": value})
+		if err == nil {
+			_, err = ResolveRequestURL(base, path, nil)
+		}
+		requireBuildFault(t, err)
+	}
+}
+
+func TestMalformedPathPlaceholders(t *testing.T) {
+	for _, pattern := range []string{
+		"/{}", "{}", "/{id", "/id}", "{", "}", "/a{id}", "/{id}b", "/{a}{b}", "/{{id}}", "/{a{b}}", "/{a}b}", "/:{id}", "/:id{",
+		"/{ }", "/{a b}", "/{a:b}", "/{.}", "/{..}", "/{a\u00a0b}", "/:", ":", "/orders/:", "/:a:b", "/:a b", "/:.", "/:..",
+		"/{a\x00b}", "/{a\nb}", "/{a\\b}", "/{a?b}", "/{a#b}", "/{a//b}", "/{a://b}", "/%2e%2e/{id}",
+	} {
+		t.Run(pattern, func(t *testing.T) {
+			_, err := CompilePathTemplate(pattern)
+			requireBuildFault(t, err)
+		})
+	}
+}

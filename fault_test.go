@@ -135,3 +135,32 @@ func TestNilFaults(t *testing.T) {
 		}
 	}
 }
+
+func TestJoinedFaults(t *testing.T) {
+	status := NewStatusFault(ResponseMeta{Status: 503}, OrderErr{Reason: "busy"}, context.DeadlineExceeded)
+	err := errors.Join(errors.New("unrelated"), fmt.Errorf("branch: %w", errors.Join(status, ErrStreamNotSeekable)))
+	if CodeOf(err) != FaultHTTPStatus || !errors.Is(err, ErrStreamNotSeekable) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	if got, ok := AsFault(err); !ok || got != status.Fault {
+		t.Fatal(got, ok)
+	}
+	if got, ok := AsStatus[OrderErr](err); !ok || got != status {
+		t.Fatal(got, ok)
+	}
+	first := NewFault(FaultNetTimeout, "first", nil)
+	tree := errors.Join(first, err)
+	if CodeOf(tree) != first.Code {
+		t.Fatal("did not preserve depth-first error order")
+	}
+	if got, ok := AsFault(tree); !ok || got != first {
+		t.Fatal(got, ok)
+	}
+	if got, ok := AsStatus[OrderErr](tree); !ok || got != status {
+		t.Fatal(got, ok)
+	}
+	var typedNil *StatusFault[OrderErr]
+	if CodeOf(errors.Join(errors.New("other"), typedNil)) != FaultHTTPStatus {
+		t.Fatal("typed-nil status lost its code")
+	}
+}

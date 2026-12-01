@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -92,6 +93,7 @@ func normalizeRetry(r RetryOptions) *RetryOptions {
 }
 
 type Client struct {
+	adapters                    map[reflect.Type]any
 	members                     []balancer.EndpointMember
 	parsedBases                 map[string]*url.URL
 	parseErr                    error
@@ -110,20 +112,64 @@ type Client struct {
 type ClientOption func(*Client)
 
 func NewClient(opts ...ClientOption) *Client {
-	c := &Client{balancer: balancer.NewPickFirst(nil), httpTransport: http.DefaultTransport, headers: make(http.Header), parsedBases: make(map[string]*url.URL), maxRespBytes: 64 << 20, maxDrainBytes: 4096}
+	return (&Client{}).With(opts...)
+}
+
+// With derives an independent configuration while sharing transports and retry budget.
+func (c *Client) With(opts ...ClientOption) *Client {
+	if c == nil {
+		return NewClient(opts...)
+	}
+	clone := *c
+	clone.members = slices.Clone(c.members)
+	clone.headers = c.headers.Clone()
+	if clone.headers == nil {
+		clone.headers = make(http.Header)
+	}
+	clone.retry = cloneRetry(c.retry)
+	clone.operationInterceptors = slices.Clone(c.operationInterceptors)
+	clone.httpInterceptors = slices.Clone(c.httpInterceptors)
+	clone.sseInterceptors = slices.Clone(c.sseInterceptors)
+	clone.wsInterceptors = slices.Clone(c.wsInterceptors)
+	clone.adapters = maps.Clone(c.adapters)
+	if clone.balancer == nil {
+		clone.balancer = balancer.NewPickFirst(nil)
+	}
+	if clone.httpTransport == nil {
+		clone.httpTransport = http.DefaultTransport
+	}
+	if clone.maxRespBytes == 0 {
+		clone.maxRespBytes = 64 << 20
+	}
+	if clone.maxDrainBytes == 0 && c.budget == nil {
+		clone.maxDrainBytes = 4096
+	}
+	prevRetry := clone.retry
 	for _, opt := range opts {
 		if opt != nil {
-			opt(c)
+			opt(&clone)
 		}
 	}
+	clone.parseEndpoints()
+	if clone.retry != prevRetry || clone.budget == nil {
+		var config *balancer.RetryBudgetConfig
+		if clone.retry != nil {
+			config = clone.retry.Budget
+		}
+		clone.budget = balancer.NewRetryBudget(config)
+	}
+	return &clone
+}
+
+func (c *Client) parseEndpoints() {
 	members := c.members
 	c.members = nil
-	seen := make(map[string]bool)
+	c.parsedBases = make(map[string]*url.URL)
+	c.parseErr = nil
 	for _, m := range members {
-		if seen[m.URL] {
+		if _, seen := c.parsedBases[m.URL]; seen {
 			continue
 		}
-		seen[m.URL] = true
 		c.members = append(c.members, m)
 		u, err := ParseBaseEndpoint(m.URL)
 		if err != nil && c.parseErr == nil {
@@ -131,12 +177,29 @@ func NewClient(opts ...ClientOption) *Client {
 		}
 		c.parsedBases[m.URL] = u
 	}
-	c.budget = balancer.NewRetryBudget(nil)
-	if c.retry != nil {
-		c.budget = balancer.NewRetryBudget(c.retry.Budget)
-	}
-	return c
 }
+
+func WithAdapter[T any](adapter T) ClientOption {
+	if any(adapter) == nil {
+		return func(*Client) {}
+	}
+	return func(c *Client) {
+		if c.adapters == nil {
+			c.adapters = make(map[reflect.Type]any)
+		}
+		c.adapters[reflect.TypeFor[T]()] = adapter
+	}
+}
+
+func AdapterOf[T any](c *Client) (T, bool) {
+	var zero T
+	if c == nil || c.adapters == nil {
+		return zero, false
+	}
+	v, ok := c.adapters[reflect.TypeFor[T]()].(T)
+	return v, ok
+}
+
 func WithEndpoint(urls ...string) ClientOption { return WithEndpoints(urls...) }
 func WithEndpoints(urls ...string) ClientOption {
 	urls = slices.Clone(urls)
@@ -219,6 +282,8 @@ func WithMaxDrainBytes(limit int64) ClientOption {
 }
 
 type callOptions struct {
+	transport        http.RoundTripper
+	streams          *[]*streamBody
 	budget           *balancer.RetryBudget
 	sent             *bool
 	replayable       *bool
@@ -228,6 +293,14 @@ type callOptions struct {
 	meta             *ResponseMeta
 }
 type CallOption func(*callOptions)
+
+func WithCallTransport(rt http.RoundTripper) CallOption {
+	return func(o *callOptions) {
+		if rt != nil {
+			o.transport = rt
+		}
+	}
+}
 
 func WithCallRetry(opts RetryOptions) CallOption {
 	r := normalizeRetry(opts)

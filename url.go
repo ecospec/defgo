@@ -3,10 +3,20 @@ package defgo
 import (
 	"net/url"
 	pathpkg "path"
+	"slices"
 	"strings"
+	"unicode"
 )
 
-type PathTemplate struct{ segments []string }
+type PathTemplate struct {
+	segments []pathSegment
+	params   []string
+}
+
+type pathSegment struct {
+	text  string
+	param bool
+}
 
 func buildFault(message string, cause error) *Fault {
 	return NewFault(FaultReqBuildFailed, message, cause)
@@ -49,13 +59,32 @@ func CompilePathTemplate(pattern string) (*PathTemplate, error) {
 	if err := validatePath(pattern); err != nil {
 		return nil, err
 	}
-	segments := strings.Split(pattern, "/")
-	for _, segment := range segments {
-		if segment == ":" {
-			return nil, buildFault("empty path parameter name", nil)
+	pt := &PathTemplate{}
+	for segment := range strings.SplitSeq(pattern, "/") {
+		name, param := strings.CutPrefix(segment, ":")
+		if strings.ContainsAny(segment, "{}") {
+			if !strings.HasPrefix(segment, "{") || !strings.HasSuffix(segment, "}") {
+				return nil, buildFault("invalid path parameter syntax", nil)
+			}
+			name, param = segment[1:len(segment)-1], true
 		}
+		if param {
+			if name == "" || name == "." || name == ".." || strings.ContainsAny(name, ":{}") || strings.ContainsFunc(name, unicode.IsSpace) {
+				return nil, buildFault("invalid path parameter name", nil)
+			}
+			pt.params = append(pt.params, name)
+			segment = name
+		}
+		pt.segments = append(pt.segments, pathSegment{text: segment, param: param})
 	}
-	return &PathTemplate{segments: segments}, nil
+	return pt, nil
+}
+
+func (pt *PathTemplate) Params() []string {
+	if pt == nil {
+		return nil
+	}
+	return slices.Clone(pt.params)
 }
 
 func (pt *PathTemplate) Expand(params map[string]string) (string, error) {
@@ -64,9 +93,9 @@ func (pt *PathTemplate) Expand(params map[string]string) (string, error) {
 	}
 	segments := make([]string, len(pt.segments))
 	for i, segment := range pt.segments {
-		name, param := strings.CutPrefix(segment, ":")
-		if !param {
-			segments[i] = segment
+		name := segment.text
+		if !segment.param {
+			segments[i] = name
 			continue
 		}
 		value, ok := params[name]

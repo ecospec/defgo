@@ -136,6 +136,11 @@ type Spec0[Event, Err any] struct {
 	Events        *EventMux[Event]
 }
 type EventStreamOp[In, Event, Err any] struct {
+	_                  [0]func()
+	_                  [0]*In
+	_                  [0]*Event
+	_                  [0]*Err
+	_                  struct{}
 	name, method, path string
 	meta               map[string]any
 	maxBufferSize      int
@@ -145,6 +150,10 @@ type EventStreamOp[In, Event, Err any] struct {
 	events             *EventMux[Event]
 }
 type EventStreamOp0[Event, Err any] struct {
+	_  [0]func()
+	_  [0]*Event
+	_  [0]*Err
+	_  struct{}
 	op *EventStreamOp[defgo.NoBody, Event, Err]
 }
 
@@ -199,6 +208,7 @@ func (op *EventStreamOp0[Event, Err]) AsStatusError(err error) (*defgo.StatusFau
 }
 
 type openOptions struct {
+	transport     http.RoundTripper
 	meta          *defgo.ResponseMeta
 	invalid       func(InvalidEvent)
 	lastID        string
@@ -207,6 +217,25 @@ type openOptions struct {
 	headers       http.Header
 }
 type OpenOption func(*openOptions)
+
+type clientTransportAdapter struct{ rt http.RoundTripper }
+
+// WithClientTransport overrides the transport for SSE operations on this client.
+func WithClientTransport(rt http.RoundTripper) defgo.ClientOption {
+	if rt == nil {
+		return func(*defgo.Client) {}
+	}
+	return defgo.WithAdapter(clientTransportAdapter{rt: rt})
+}
+
+// WithTransport overrides the transport for a stream, including its reconnects.
+func WithTransport(rt http.RoundTripper) OpenOption {
+	return func(o *openOptions) {
+		if rt != nil {
+			o.transport = rt
+		}
+	}
+}
 
 func WithResponseMeta(dst *defgo.ResponseMeta) OpenOption {
 	return func(o *openOptions) { o.meta = dst }
@@ -250,6 +279,23 @@ func Open[In, Event, Err any](ctx context.Context, client *defgo.Client, op *Eve
 func Open0[Event, Err any](ctx context.Context, client *defgo.Client, op *EventStreamOp0[Event, Err], opts ...OpenOption) (*Stream[Event], error) {
 	return op.Open(ctx, client, opts...)
 }
+
+// Bind captures a client and defaults; per-call options take precedence.
+func Bind[In, Event, Err any](client *defgo.Client, op *EventStreamOp[In, Event, Err], defaults ...OpenOption) func(context.Context, In, ...OpenOption) (*Stream[Event], error) {
+	defaults = slices.Clone(defaults)
+	return func(ctx context.Context, in In, opts ...OpenOption) (*Stream[Event], error) {
+		return op.Open(ctx, client, in, slices.Concat(defaults, opts)...)
+	}
+}
+
+// Bind0 captures a client and defaults for an operation without input.
+func Bind0[Event, Err any](client *defgo.Client, op *EventStreamOp0[Event, Err], defaults ...OpenOption) func(context.Context, ...OpenOption) (*Stream[Event], error) {
+	defaults = slices.Clone(defaults)
+	return func(ctx context.Context, opts ...OpenOption) (*Stream[Event], error) {
+		return op.Open(ctx, client, slices.Concat(defaults, opts)...)
+	}
+}
+
 func (op *EventStreamOp[In, Event, Err]) Open(ctx context.Context, client *defgo.Client, in In, opts ...OpenOption) (*Stream[Event], error) {
 	s, _, err := op.OpenMeta(ctx, client, in, opts...)
 	return s, err
@@ -280,6 +326,17 @@ func (op *EventStreamOp[In, Event, Err]) OpenMeta(ctx context.Context, client *d
 		if opt != nil {
 			opt(&o)
 		}
+	}
+	if o.transport == nil {
+		if adapter, ok := defgo.AdapterOf[clientTransportAdapter](client); ok {
+			o.transport = adapter.rt
+		}
+	}
+	if o.transport == nil {
+		o.transport = client.HTTPTransport()
+	}
+	if o.transport == nil {
+		o.transport = http.DefaultTransport
 	}
 	info := defgo.OperationInfo{Kind: defgo.OperationSSE, Name: op.name, Method: op.method, Path: op.path, Meta: op.Meta(), CorrelationID: defgo.NewCorrelationID()}
 	meta.CorrelationID = info.CorrelationID
@@ -346,7 +403,7 @@ func (op *EventStreamOp[In, Event, Err]) OpenMeta(ctx context.Context, client *d
 		if o.retry != nil {
 			policy = o.retry
 		}
-		engine := &dialer[Err]{client: client, policy: policy, replayable: prepared.stream == nil, max: o.maxBufferSize, request: &defgo.SSERequest{Method: op.method, Path: path, Query: p.Query.Clone(), Headers: headers, Body: body, CorrelationID: info.CorrelationID, Meta: op.Meta()}}
+		engine := &dialer[Err]{client: client, transport: o.transport, policy: policy, replayable: prepared.stream == nil, max: o.maxBufferSize, request: &defgo.SSERequest{Method: op.method, Path: path, Query: p.Query.Clone(), Headers: headers, Body: body, CorrelationID: info.CorrelationID, Meta: op.Meta()}}
 		if engine.eligible() {
 			client.RetryBudget().RecordRequest()
 		}
@@ -455,6 +512,7 @@ func (c *connection) close(code balancer.PickFaultCode, cause error) error {
 
 type dialer[Err any] struct {
 	client       *defgo.Client
+	transport    http.RoundTripper
 	request      *defgo.SSERequest
 	policy       *defgo.RetryOptions
 	replayable   bool
@@ -645,7 +703,7 @@ func (d *dialer[Err]) dialOnce(parent context.Context, id string) (conn *connect
 			pick.Start()
 		}
 		attempted = true
-		response, err := d.client.HTTPTransport().RoundTrip(raw)
+		response, err := d.transport.RoundTrip(raw)
 		if err != nil {
 			if response != nil {
 				defgo.DrainAndClose(response.Body, d.client.MaxDrainBytes())

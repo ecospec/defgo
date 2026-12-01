@@ -3,6 +3,7 @@ package defgo
 import (
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
+	"errors"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -12,7 +13,11 @@ import (
 type NoBody struct{}
 type Text string
 type Bytes []byte
+
+var ErrStreamNotSeekable = errors.New("defgo: stream body is not seekable")
+
 type StreamBody struct {
+	GetBody       func() (io.ReadCloser, error)
 	Reader        io.ReadCloser
 	ContentType   string
 	ContentLength int64

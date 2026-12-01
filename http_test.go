@@ -877,3 +877,56 @@ func TestCancellationInOperationInterceptor(t *testing.T) {
 	_, err := GET0[NoBody, NoBody]("cancel", QuerySpec0[NoBody, NoBody]{Path: "/"}).Do(ctx, c)
 	requireCode(t, err, FaultNetAborted)
 }
+
+func TestBindersAndCallTransport(t *testing.T) {
+	baseTransport := RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return rawResponse(200, "text/plain", "base:"+r.Header.Get("X")), nil
+	})
+	boundTransport := RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return rawResponse(201, "text/plain", "bound:"+r.Header.Get("X")), nil
+	})
+	callTransport := RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return rawResponse(202, "text/plain", "call:"+r.Header.Get("X")), nil
+	})
+	c := NewClient(WithEndpoint("http://example.test"), WithTransport(baseTransport))
+	op := GET[int, Text, NoBody]("get", QuerySpec[int, Text, NoBody]{Path: "/"})
+	op0 := GET0[Text, NoBody]("get0", QuerySpec0[Text, NoBody]{Path: "/"})
+	defaults := []CallOption{WithCallHeaders(http.Header{"X": {"default"}}), WithCallTransport(boundTransport)}
+	bound, bound0 := Bind(c, op, defaults...), Bind0(c, op0, defaults...)
+	metaBound, metaBound0 := BindMeta(c, op, defaults...), BindMeta0(c, op0, defaults...)
+	defaults[0], defaults[1] = WithCallHeaders(http.Header{"X": {"mutated"}}), WithCallTransport(baseTransport)
+	for _, call := range []func(...CallOption) (Text, error){
+		func(opts ...CallOption) (Text, error) { return bound(t.Context(), 1, opts...) },
+		func(opts ...CallOption) (Text, error) { return bound0(t.Context(), opts...) },
+	} {
+		if out, err := call(WithCallTransport(nil)); err != nil || out != "bound:default" {
+			t.Fatal(out, err)
+		}
+		if out, err := call(WithCallHeaders(http.Header{"X": {"call"}}), WithCallTransport(callTransport)); err != nil || out != "call:call" {
+			t.Fatal(out, err)
+		}
+	}
+	for _, call := range []func(...CallOption) (Text, ResponseMeta, error){
+		func(opts ...CallOption) (Text, ResponseMeta, error) { return metaBound(t.Context(), 1, opts...) },
+		func(opts ...CallOption) (Text, ResponseMeta, error) { return metaBound0(t.Context(), opts...) },
+	} {
+		if out, meta, err := call(); err != nil || out != "bound:default" || meta.Status != 201 {
+			t.Fatal(out, meta, err)
+		}
+		if out, meta, err := call(WithCallHeaders(http.Header{"X": {"call"}}), WithCallTransport(callTransport)); err != nil || out != "call:call" || meta.Status != 202 {
+			t.Fatal(out, meta, err)
+		}
+	}
+	if out, err := op0.Do(t.Context(), c, WithCallTransport(nil)); err != nil || out != "base:" {
+		t.Fatal(out, err)
+	}
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Go(func() {
+			if out, err := bound0(t.Context(), WithCallHeaders(http.Header{"X": {"parallel"}})); err != nil || out != "bound:parallel" {
+				t.Error(out, err)
+			}
+		})
+	}
+	wg.Wait()
+}

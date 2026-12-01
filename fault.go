@@ -141,24 +141,22 @@ func NewStatusFault[Err any](meta ResponseMeta, data Err, cause error) *StatusFa
 	}
 }
 
-type codedFault interface{ faultCode() FaultCode }
+type codedFault interface {
+	error
+	faultCode() FaultCode
+}
 
 func CodeOf(err error) FaultCode {
-	var f codedFault
-	if errors.As(err, &f) {
+	if f, ok := errors.AsType[codedFault](err); ok {
 		return f.faultCode()
 	}
 	return ""
 }
 
 func AsFault(err error) (*Fault, bool) {
-	var f *Fault
-	ok := errors.As(err, &f)
-	return f, ok
+	return errors.AsType[*Fault](err)
 }
 
 func AsStatus[Err any](err error) (*StatusFault[Err], bool) {
-	var f *StatusFault[Err]
-	ok := errors.As(err, &f)
-	return f, ok
+	return errors.AsType[*StatusFault[Err]](err)
 }

@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -50,13 +51,24 @@ func WithRequestMeta(meta map[string]any) RequestOption {
 }
 
 type Request[In, Out, Err any] struct {
+	_                  [0]func()
+	_                  [0]*In
+	_                  [0]*Out
+	_                  [0]*Err
+	_                  struct{}
 	name, method, path string
 	meta               map[string]any
 	template           *PathTemplate
 	compileErr         error
 	builder            func(In) (BodyPlacement, error)
 }
-type Request0[Out, Err any] struct{ request *Request[NoBody, Out, Err] }
+type Request0[Out, Err any] struct {
+	_       [0]func()
+	_       [0]*Out
+	_       [0]*Err
+	_       struct{}
+	request *Request[NoBody, Out, Err]
+}
 
 func DefineRequest[In, Out, Err any](name, method, path string, builder func(In) (BodyPlacement, error), opts ...RequestOption) *Request[In, Out, Err] {
 	o := requestOptions{}
@@ -175,6 +187,34 @@ func (r *Request0[Out, Err]) DoMeta(ctx context.Context, c *Client, opts ...Call
 	}
 	return r.request.DoMeta(ctx, c, NoBody{}, opts...)
 }
+func Bind[In, Out, Err any](c *Client, op *Request[In, Out, Err], defaults ...CallOption) func(context.Context, In, ...CallOption) (Out, error) {
+	defaults = slices.Clone(defaults)
+	return func(ctx context.Context, in In, opts ...CallOption) (Out, error) {
+		return op.Do(ctx, c, in, slices.Concat(defaults, opts)...)
+	}
+}
+
+func Bind0[Out, Err any](c *Client, op *Request0[Out, Err], defaults ...CallOption) func(context.Context, ...CallOption) (Out, error) {
+	defaults = slices.Clone(defaults)
+	return func(ctx context.Context, opts ...CallOption) (Out, error) {
+		return op.Do(ctx, c, slices.Concat(defaults, opts)...)
+	}
+}
+
+func BindMeta[In, Out, Err any](c *Client, op *Request[In, Out, Err], defaults ...CallOption) func(context.Context, In, ...CallOption) (Out, ResponseMeta, error) {
+	defaults = slices.Clone(defaults)
+	return func(ctx context.Context, in In, opts ...CallOption) (Out, ResponseMeta, error) {
+		return op.DoMeta(ctx, c, in, slices.Concat(defaults, opts)...)
+	}
+}
+
+func BindMeta0[Out, Err any](c *Client, op *Request0[Out, Err], defaults ...CallOption) func(context.Context, ...CallOption) (Out, ResponseMeta, error) {
+	defaults = slices.Clone(defaults)
+	return func(ctx context.Context, opts ...CallOption) (Out, ResponseMeta, error) {
+		return op.DoMeta(ctx, c, slices.Concat(defaults, opts)...)
+	}
+}
+
 func validateValue(v any, code FaultCode) error {
 	if v, ok := v.(Validator); ok {
 		if err := v.Validate(); err != nil {
@@ -231,6 +271,20 @@ func (r *Request[In, Out, Err]) DoMeta(ctx context.Context, c *Client, in In, op
 				return buildFault("request builder failed", err)
 			}
 		}
+		var streams []*streamBody
+		o.streams = &streams
+		defer func() {
+			for _, stream := range streams {
+				if stream.body.Reader != nil && (stream.seeker != nil || !stream.sent) {
+					stream.body.Reader.Close()
+				}
+			}
+		}()
+		// Prebuild multipart bodies once so retries preserve their boundary and bytes.
+		prepared, err := c.prepareBody(p.Body, o.streams)
+		if err != nil {
+			return err
+		}
 		if (r.method == "GET" || r.method == "HEAD") && p.Body != nil {
 			return buildFault("GET and HEAD cannot have a body", nil)
 		}
@@ -241,11 +295,6 @@ func (r *Request[In, Out, Err]) DoMeta(ctx context.Context, c *Client, in In, op
 		headers := c.BaseHeaders()
 		mergeHeaders(headers, p.Headers)
 		mergeHeaders(headers, o.headers)
-		// Prebuild multipart bodies once so retries preserve their boundary and bytes.
-		prepared, err := c.prepareBody(p.Body)
-		if err != nil {
-			return err
-		}
 		body := p.Body
 		if _, ok := body.(MultipartBody); ok {
 			body = Bytes(prepared.data)
@@ -263,8 +312,8 @@ func (r *Request[In, Out, Err]) DoMeta(ctx context.Context, c *Client, in In, op
 				budget = o.budget
 			}
 		}
-		eligible := policy != nil && req.Replayable && slices.Contains(policy.Methods, req.Method)
-		if eligible && policy.MaxRetries > 0 {
+		eligible := policy != nil && !policy.NoRetries && policy.MaxRetries > 0 && slices.Contains(policy.Methods, req.Method)
+		if eligible && req.Replayable {
 			budget.RecordRequest()
 		}
 		for attempt := 1; ; attempt++ {
@@ -276,7 +325,7 @@ func (r *Request[In, Out, Err]) DoMeta(ctx context.Context, c *Client, in In, op
 			if callErr == nil {
 				return nil
 			}
-			if !eligible || !*o.replayable || attempt > policy.MaxRetries || ctx.Err() != nil {
+			if !eligible || attempt > policy.MaxRetries || ctx.Err() != nil {
 				return callErr
 			}
 			code := CodeOf(callErr)
@@ -299,7 +348,13 @@ func (r *Request[In, Out, Err]) DoMeta(ctx context.Context, c *Client, in In, op
 					return err
 				}
 			}
-			if !retryable || !budget.AllowRetry() {
+			if !retryable || ctx.Err() != nil {
+				return callErr
+			}
+			if !*o.replayable {
+				return errors.Join(callErr, ErrStreamNotSeekable)
+			}
+			if !budget.AllowRetry() {
 				return callErr
 			}
 			timer := time.NewTimer(delay)
@@ -337,13 +392,52 @@ func contextFault(ctx context.Context) error {
 
 type preparedBody struct {
 	data        []byte
-	stream      io.ReadCloser
+	stream      *streamBody
 	contentType string
 	length      int64
 	replayable  bool
 }
 
-func (c *Client) prepareBody(body any) (p preparedBody, err error) {
+// streamBody retains the initial offset and send state across retries and interceptor replays.
+type streamBody struct {
+	body        StreamBody
+	seeker      io.Seeker
+	startOffset int64
+	sent        bool
+}
+
+func (s *streamBody) open() (io.ReadCloser, error) {
+	if s.sent && s.body.GetBody == nil && s.seeker == nil {
+		return nil, errors.Join(buildFault("stream body is not seekable", nil), ErrStreamNotSeekable)
+	}
+	if s.body.GetBody != nil && (s.sent || s.body.Reader == nil) {
+		reader, err := s.body.GetBody()
+		if err != nil {
+			if reader != nil {
+				reader.Close()
+			}
+			return nil, buildFault("stream GetBody failed", err)
+		}
+		if reader == nil {
+			return nil, buildFault("nil stream reader", nil)
+		}
+		s.sent = true
+		return reader, nil
+	}
+	if s.seeker != nil {
+		if s.sent {
+			if _, err := s.seeker.Seek(s.startOffset, io.SeekStart); err != nil {
+				return nil, errors.Join(buildFault("stream seek failed", err), ErrStreamNotSeekable)
+			}
+		}
+		s.sent = true
+		return io.NopCloser(s.body.Reader), nil
+	}
+	s.sent = true
+	return s.body.Reader, nil
+}
+
+func (c *Client) prepareBody(body any, streams *[]*streamBody) (p preparedBody, err error) {
 	p.replayable = true
 	switch v := body.(type) {
 	case nil, NoBody:
@@ -363,10 +457,28 @@ func (c *Client) prepareBody(body any) (p preparedBody, err error) {
 		p.data = []byte(v.Encode())
 		p.contentType = "application/x-www-form-urlencoded"
 	case StreamBody:
-		p.stream, p.contentType, p.length, p.replayable = v.Reader, v.ContentType, v.ContentLength, false
-		if v.Reader == nil {
+		if v.Reader == nil && v.GetBody == nil {
 			return p, buildFault("nil stream reader", nil)
 		}
+		for _, stream := range *streams {
+			if v.Reader != nil && reflect.ValueOf(stream.body.Reader) == reflect.ValueOf(v.Reader) {
+				p.stream = stream
+				break
+			}
+		}
+		if p.stream == nil {
+			p.stream = &streamBody{body: v}
+			if v.GetBody == nil {
+				if seeker, ok := v.Reader.(io.Seeker); ok {
+					if offset, err := seeker.Seek(0, io.SeekCurrent); err == nil {
+						p.stream.seeker, p.stream.startOffset = seeker, offset
+					}
+				}
+			}
+			*streams = append(*streams, p.stream)
+		}
+		p.contentType, p.length = v.ContentType, v.ContentLength
+		p.replayable = p.stream.body.GetBody != nil || p.stream.seeker != nil
 		return p, nil
 	case MultipartBody:
 		if v.Build == nil {
@@ -460,7 +572,7 @@ func (c *Client) roundTrip(ctx context.Context, req *HTTPRequest, o callOptions)
 	if req.RawBody != nil {
 		p = preparedBody{data: req.RawBody, length: int64(len(req.RawBody)), contentType: req.ContentType, replayable: true}
 	} else {
-		p, err = c.prepareBody(req.Body)
+		p, err = c.prepareBody(req.Body, o.streams)
 		if err != nil {
 			return nil, err
 		}
@@ -468,12 +580,16 @@ func (c *Client) roundTrip(ctx context.Context, req *HTTPRequest, o callOptions)
 	if (strings.EqualFold(req.Method, "GET") || strings.EqualFold(req.Method, "HEAD")) && (p.stream != nil || len(p.data) > 0) {
 		return nil, buildFault("GET and HEAD cannot have a body", nil)
 	}
+	req.Replayable = p.replayable
 	if !p.replayable && o.replayable != nil {
 		*o.replayable = false
 	}
 	var body io.ReadCloser
 	if p.stream != nil {
-		body = p.stream
+		body, err = p.stream.open()
+		if err != nil {
+			return nil, err
+		}
 	} else if len(p.data) > 0 {
 		body = io.NopCloser(bytes.NewReader(p.data))
 	}
@@ -504,7 +620,14 @@ func (c *Client) roundTrip(ctx context.Context, req *HTTPRequest, o callOptions)
 	if o.sent != nil {
 		*o.sent = true
 	}
-	resp, err := c.httpTransport.RoundTrip(raw)
+	transport := o.transport
+	if transport == nil {
+		transport = c.httpTransport
+	}
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	resp, err := transport.RoundTrip(raw)
 	if progress != nil {
 		if observerErr := progress.err.Load(); observerErr != nil {
 			err = observerErr
