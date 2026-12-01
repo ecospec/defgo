@@ -207,6 +207,7 @@ type Operation struct {
 	InputSchema, BodySchema, OutputSchema, ErrorSchema                *SchemaRef
 	Parameters                                                        []Parameter
 	BuilderPlan                                                       *params.BuilderPlan
+	BodyMediaType                                                     string
 	Mixed2xxNote                                                      string
 	SuccessStatuses                                                   []string
 	SSE                                                               *SSEOperation

@@ -1,0 +1,52 @@
+openapi: 3.2.0
+info: {title: LLM, version: '1'}
+paths:
+  /chat:
+    post:
+      operationId: chat
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [prompt], properties: {prompt: {type: string}}}
+      responses:
+        '200':
+          description: stream
+          content:
+            text/event-stream:
+              itemSchema:
+                oneOf: [{$ref: '#/components/schemas/Chunk'}, {$ref: '#/components/schemas/Done'}]
+                discriminator:
+                  propertyName: type
+                  mapping: {chunk: '#/components/schemas/Chunk', done: '#/components/schemas/Done'}
+  /chunks:
+    get:
+      operationId: chunks
+      responses:
+        '200': {description: stream, content: {text/event-stream: {schema: {$ref: '#/components/schemas/Chunk'}}}}
+  /text:
+    get:
+      operationId: textEvents
+      responses:
+        '200': {description: stream, content: {text/event-stream: {schema: {type: string}}}}
+  /search:
+    additionalOperations:
+      QUERY:
+        operationId: search
+        parameters:
+          - name: filter
+            in: querystring
+            required: true
+            content:
+              application/x-www-form-urlencoded:
+                schema: {type: object, required: [q], properties: {q: {type: string}, tags: {type: array, items: {type: string}}}}
+        responses: {'204': {description: ok}}
+  /probe:
+    additionalOperations:
+      QUERY:
+        operationId: probe
+        responses: {'204': {description: ok}}
+components:
+  schemas:
+    Chunk: {type: object, required: [text], properties: {text: {type: string}}}
+    Done: {type: object, required: [tokens], properties: {tokens: {type: integer}}}

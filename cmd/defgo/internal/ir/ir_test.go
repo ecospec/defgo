@@ -581,3 +581,25 @@ func TestDiscriminatorConstFallback(t *testing.T) {
 		})
 	}
 }
+
+func TestEmitterMetadataAndPackageNames(t *testing.T) {
+	body := &loader.Schema{Types: []string{"string"}}
+	spec := &loader.Spec{Paths: []loader.Path{{Path: "/", Operations: []loader.Operation{
+		{OperationID: "item", Tags: []string{"first"}, Method: "POST", RequestBody: &loader.RequestBody{Content: []loader.MediaType{{Name: "text/plain", Schema: body}, {Name: "application/json", Schema: body}}}},
+		{OperationID: "item", Tags: []string{"second"}, Method: "GET"},
+	}}}}
+	bundle, ds := Lower(spec, LoweringOptions{})
+	if bundle.Operations[0].BodyMediaType != "application/json" {
+		t.Fatal(bundle.Operations[0].BodyMediaType)
+	}
+	if bundle.Operations[1].Name != "Item2" || !hasCode(ds, diag.CLI_DUPLICATE_OPERATION_NAME) {
+		t.Fatal(bundle.Operations[1], ds)
+	}
+	for _, schema := range bundle.Schemas {
+		for _, op := range bundle.Operations {
+			if schema.Name == op.Name {
+				t.Fatal("package name collision")
+			}
+		}
+	}
+}

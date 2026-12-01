@@ -1,0 +1,72 @@
+package sdk
+
+import (
+	"bytes"
+	"github.com/defjs/defgo"
+	"github.com/defjs/defgo/defgotest"
+	"io"
+	"mime"
+	"mime/multipart"
+	"net/http"
+	"strings"
+	"testing"
+)
+
+func TestPetstore(t *testing.T) {
+	transport := defgotest.NewMockTransport(defgotest.JSONResponse(200, map[string]any{"id": int64(9)}))
+	client := transport.NewClient()
+	in := CreatePetInput{PetID: 9, Body: Pet{ID: 9}, Query: &CreatePetInputQuery{Tags: new([]string{"a", "b"}), Ids: new([]int64{1, 2})}}
+	pet, err := CreatePet.Do(t.Context(), client, in)
+	if err != nil || pet.ID != 9 {
+		t.Fatal(pet, err)
+	}
+	req, _ := transport.Last()
+	if req.Path != "/pets/9" || req.Query.Get("tags") != "a|b" || strings.Join(req.Query["ids"], ",") != "1,2" {
+		t.Fatal(req)
+	}
+	var body Pet
+	if err := req.DecodeJSON(&body); err != nil || body.ID != 9 {
+		t.Fatal(body, err)
+	}
+	form := defgotest.NewMockTransport(defgotest.BytesResponse(204, "", nil))
+	if _, err := PostForm.Do(t.Context(), form.NewClient(), PostFormInput{Body: PostFormBody{Text: "hello world"}}); err != nil {
+		t.Fatal(err)
+	}
+	req, _ = form.Last()
+	if string(req.Body) != "text=hello+world" || req.Headers.Get("Content-Type") != "application/x-www-form-urlencoded" {
+		t.Fatal(req)
+	}
+	upload := defgotest.NewMockTransport(defgotest.JSONResponse(200, "ok"))
+	if _, err := Upload.Do(t.Context(), upload.NewClient(), UploadInput{Body: UploadBody{File: []byte{0, 1, 255}, Note: new("hello")}}); err != nil {
+		t.Fatal(err)
+	}
+	req, _ = upload.Last()
+	_, params, err := mime.ParseMediaType(req.Headers.Get("Content-Type"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := multipart.NewReader(bytes.NewReader(req.Body), params["boundary"])
+	fields := map[string][]byte{}
+	for {
+		part, err := reader.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		var b bytes.Buffer
+		if _, err := io.Copy(&b, part); err != nil {
+			t.Fatal(err)
+		}
+		fields[part.FormName()] = b.Bytes()
+	}
+	if !bytes.Equal(fields["file"], []byte{0, 1, 255}) || string(fields["note"]) != "hello" {
+		t.Fatal(fields)
+	}
+	if CustomExtra != 42 {
+		t.Fatal("custom")
+	}
+	_ = http.MethodPost
+	_ = defgo.NoBody{}
+}

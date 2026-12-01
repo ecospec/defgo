@@ -18,7 +18,6 @@ type lowering struct {
 	schemas     map[*loader.Schema]*SchemaDecl
 	components  map[*loader.Schema]bool
 	names       map[string]bool
-	operations  map[string]bool
 }
 
 func (l *lowering) unique(name string) string {
@@ -179,6 +178,9 @@ func (l *lowering) schema(s *loader.Schema, name, file string) SchemaRef {
 		d.Kind = KindObject
 		d.Object = &ObjectSchema{StrictRequired: l.options.StrictRequired, RequiredWireKeys: slices.Clone(s.Required), AdditionalPropertiesAllowed: s.AdditionalPropertiesAllowed}
 		used := map[string]bool{}
+		if s.AdditionalProperties != nil {
+			used["AdditionalProperties"] = true
+		}
 		for _, p := range s.Properties {
 			r := l.schema(p.Schema, name+params.GoName(p.Name), file)
 			required := slices.Contains(s.Required, p.Name)

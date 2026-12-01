@@ -1,0 +1,133 @@
+openapi: 3.0.3
+info: {title: Orders, version: '1'}
+paths:
+  /orders/{id}:
+    get:
+      operationId: getOrder
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: integer}}
+      responses:
+        '200': {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Order'}}}}
+        '400': {description: error, content: {application/json: {schema: {$ref: '#/components/schemas/APIError'}}}}
+    delete:
+      operationId: deleteOrder
+      responses:
+        '200': {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Order'}}}}
+        '204': {description: gone}
+  /styled/{label}/{matrix}:
+    get:
+      operationId: styled
+      parameters:
+        - {name: label, in: path, required: true, style: label, explode: true, schema: {type: array, items: {type: string}}}
+        - {name: matrix, in: path, required: true, style: matrix, explode: true, schema: {type: object, required: [role], properties: {role: {type: string}}}}
+        - {name: maybe, in: query, schema: {type: array, nullable: true, items: {type: string}}}
+        - {name: tags, in: query, style: pipeDelimited, schema: {type: array, items: {type: string}}}
+        - {name: filter, in: query, style: deepObject, explode: true, schema: {type: object, properties: {active: {type: boolean}, when: {type: string, format: date-time}, nullable: {type: string, nullable: true}}}}
+        - {name: payload, in: query, content: {application/json: {schema: {type: object, properties: {count: {type: integer}}}}}}
+        - {name: X-Labels, in: header, style: simple, explode: true, schema: {type: array, items: {type: string}}}
+      responses: {'204': {description: ok}}
+  /big:
+    get:
+      operationId: getBig
+      responses: {'200': {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Big'}}}}}
+  /text:
+    post:
+      operationId: sendText
+      requestBody: {required: true, content: {text/plain: {schema: {type: string}}}}
+      responses: {'204': {description: ok}}
+  /bytes:
+    put:
+      operationId: sendBytes
+      requestBody: {required: true, content: {application/octet-stream: {schema: {type: string, format: binary}}}}
+      responses: {'204': {description: ok}}
+  /optional-text:
+    post:
+      operationId: optionalText
+      requestBody: {content: {text/plain: {schema: {type: string, nullable: true}}}}
+      responses: {'204': {description: ok}}
+  /multipart-map:
+    post:
+      operationId: multipartMap
+      requestBody: {required: true, content: {multipart/form-data: {schema: {type: object, additionalProperties: {type: string}}}}}
+      responses: {'204': {description: ok}}
+  /multipart-extra:
+    post:
+      operationId: multipartExtra
+      requestBody: {required: true, content: {multipart/form-data: {schema: {type: object, required: [file], properties: {file: {$ref: '#/components/schemas/Blob'}}, additionalProperties: {type: string}}}}}
+      responses: {'204': {description: ok}}
+  /multipart-combined:
+    post:
+      operationId: multipartCombined
+      requestBody: {required: true, content: {multipart/form-data: {schema: {$ref: '#/components/schemas/Combined'}}}}
+      responses: {'204': {description: ok}}
+components:
+  schemas:
+    Order:
+      description: An order returned by the service.
+      type: object
+      required: [id]
+      properties:
+        id: {type: integer, minimum: 1}
+        title: {type: string}
+        note: {type: string, nullable: true}
+    Node:
+      type: object
+      required: [id, parent]
+      properties:
+        id: {type: string}
+        parent: {allOf: [{$ref: '#/components/schemas/Node'}], nullable: true}
+        next: {allOf: [{$ref: '#/components/schemas/Node'}], nullable: true}
+        label: {type: string}
+    APIError:
+      oneOf: [{$ref: '#/components/schemas/Missing'}, {$ref: '#/components/schemas/Invalid'}]
+      discriminator:
+        propertyName: kind
+        mapping: {missing: '#/components/schemas/Missing', invalid: '#/components/schemas/Invalid'}
+    Missing:
+      type: object
+      required: [kind, message]
+      properties: {kind: {type: string}, message: {type: string}}
+    Invalid:
+      type: object
+      required: [kind, field]
+      properties: {kind: {type: string}, field: {type: string}}
+    Base:
+      type: object
+      required: [id]
+      properties: {id: {type: integer}}
+    Detail:
+      type: object
+      required: [extra]
+      properties: {extra: {type: string}}
+    Combined:
+      allOf: [{$ref: '#/components/schemas/Base'}, {$ref: '#/components/schemas/Detail'}]
+    Nested:
+      allOf: [{$ref: '#/components/schemas/Combined'}, {type: object, properties: {ok: {type: boolean}}}]
+    Bag:
+      type: object
+      required: [id]
+      properties: {id: {type: string}}
+      additionalProperties: {type: integer}
+    Choice:
+      oneOf: [{type: integer}, {type: string}, {type: array, items: {type: boolean}}]
+    Status: {type: string, enum: [active, paused]}
+    Code: {type: integer, enum: [1, 2]}
+    Date: {type: string, format: date-time}
+    Big:
+      type: object
+      required: [BIG_REQUIRED]
+      properties:
+        BIG_PROPERTIES
+    Blob: {type: string, format: binary}
+    SharedString: {type: string}
+    SharedArray: {type: array, items: {type: integer}}
+    SharedMap: {type: object, additionalProperties: {type: boolean}}
+    SharedChoice:
+      oneOf: [{$ref: '#/components/schemas/SharedString'}, {$ref: '#/components/schemas/SharedArray'}, {$ref: '#/components/schemas/SharedMap'}]
+    LooseBase:
+      type: object
+      properties: {label: {type: string}}
+    LooseCombined:
+      allOf: [{$ref: '#/components/schemas/LooseBase'}]
+    EnumCollision: {type: string, enum: [one]}
+    EnumCollisionOne: {type: string}

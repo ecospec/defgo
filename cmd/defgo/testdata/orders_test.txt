@@ -1,0 +1,296 @@
+package sdk
+
+import (
+	"bytes"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
+	"fmt"
+	"github.com/defjs/defgo"
+	"github.com/defjs/defgo/defgotest"
+	"io"
+	"mime"
+	"mime/multipart"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestOrders(t *testing.T) {
+	client := defgotest.NewClient(defgotest.JSONResponse(200, map[string]any{"title": "bad"}))
+	_, err := GetOrder.Do(t.Context(), client, GetOrderInput{ID: 1})
+	if defgo.CodeOf(err) != defgo.FaultResStructMismatch {
+		t.Fatalf("missing required id: %v", err)
+	}
+	client = defgotest.NewClient(defgotest.JSONResponse(400, map[string]any{"kind": "missing", "message": "gone"}))
+	_, err = GetOrder.Do(t.Context(), client, GetOrderInput{ID: 1})
+	status, ok := GetOrder.AsStatusError(err)
+	if !ok {
+		t.Fatal(err)
+	}
+	switch v := status.Data.Value.(type) {
+	case Missing:
+		if v.Message != "gone" {
+			t.Fatal(v)
+		}
+	default:
+		t.Fatalf("variant %T", v)
+	}
+	client = defgotest.NewClient(defgotest.JSONResponse(200, map[string]any{"id": 1}))
+	value, err := DeleteOrder.Do(t.Context(), client, DeleteOrderInput{ID: "1"})
+	if err != nil || value.ID != 1 {
+		t.Fatal(value, err)
+	}
+	client = defgotest.NewClient(defgotest.BytesResponse(204, "", nil))
+	if _, err := DeleteOrderNoContent.Do(t.Context(), client, DeleteOrderInput{ID: "1"}); err != nil {
+		t.Fatal(err)
+	}
+}
+func TestStrictAndComposition(t *testing.T) {
+	raw := map[string]int{}
+	for i := range 65 {
+		raw[fmt.Sprintf("f%d", i)] = i
+	}
+	client := defgotest.NewClient(defgotest.JSONResponse(200, raw))
+	if _, err := GetBig.Do(t.Context(), client); err != nil {
+		t.Fatal(err)
+	}
+	delete(raw, "f64")
+	client = defgotest.NewClient(defgotest.JSONResponse(200, raw))
+	_, err := GetBig.Do(t.Context(), client)
+	if defgo.CodeOf(err) != defgo.FaultResStructMismatch || !strings.Contains(err.Error(), "f64") {
+		t.Fatal(err)
+	}
+	var combined Combined
+	if err := jsonv2.Unmarshal([]byte(`{"id":3,"extra":"x"}`), &combined); err != nil || combined.ID != 3 || combined.Extra != "x" {
+		t.Fatal(combined, err)
+	}
+	rawCombined, err := jsonv2.Marshal(combined)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var object map[string]any
+	if err := jsonv2.Unmarshal(rawCombined, &object); err != nil || len(object) != 2 {
+		t.Fatal(string(rawCombined), err)
+	}
+	if err := jsonv2.Unmarshal([]byte(`{"id":3}`), &combined); err == nil {
+		t.Fatal("missing embedded required field accepted")
+	}
+	var nested Nested
+	if err := jsonv2.Unmarshal([]byte(`{"id":3,"extra":"x","ok":true}`), &nested); err != nil || nested.ID != 3 || nested.Ok == nil || !*nested.Ok {
+		t.Fatal(nested, err)
+	}
+	if _, err := jsonv2.Marshal(nested); err != nil {
+		t.Fatal(err)
+	}
+	var bag Bag
+	if err := jsonv2.Unmarshal([]byte(`{"id":"a","count":4}`), &bag); err != nil || bag.AdditionalProperties["count"] != 4 {
+		t.Fatal(bag, err)
+	}
+	encoded, err := jsonv2.Marshal(bag)
+	if err != nil || !strings.Contains(string(encoded), `"count":4`) {
+		t.Fatal(string(encoded), err)
+	}
+	for _, raw := range []string{`42`, `"text"`, `[true,false]`} {
+		var v Choice
+		if err := jsonv2.Unmarshal([]byte(raw), &v); err != nil {
+			t.Fatal(err)
+		}
+		out, err := jsonv2.Marshal(v)
+		if err != nil || string(out) != raw {
+			t.Fatal(string(out), err)
+		}
+	}
+	var choice Choice
+	if err := jsonv2.Unmarshal([]byte(`{}`), &choice); err == nil {
+		t.Fatal("union accepted object")
+	}
+	var order Order
+	for _, raw := range []string{`null`, `[]`, `{}`, `{"title":"missing"}`} {
+		if err := jsonv2.Unmarshal([]byte(raw), &order); err == nil {
+			t.Fatal("accepted", raw)
+		}
+	}
+	if err := jsonv2.Unmarshal([]byte(`{"id":1,"unknown":{"a":[1,2]}}`), &order); err != nil {
+		t.Fatal(err)
+	}
+	_ = jsontext.Value(nil)
+	_ = StatusActive
+	_ = CodeN1
+}
+func TestParametersAndBodies(t *testing.T) {
+	mock := defgotest.NewMockTransport(defgotest.BytesResponse(204, "", nil))
+	client := mock.NewClient()
+	when := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	in := StyledInput{Label: []string{"a", "b"}, Matrix: StyledMatrix{Role: "admin"}, Query: &StyledInputQuery{Maybe: defgo.PatchValue([]string{"one", "two"}), Tags: new([]string{"red", "blue"}), Filter: &StyledFilter{Active: new(true), When: &when, Nullable: defgo.PatchNull[string]()}, Payload: &StyledPayload{Count: new(int64(7))}}, Headers: &StyledInputHeaders{XLabels: new([]string{"x", "y"})}}
+	if _, err := Styled.Do(t.Context(), client, in); err != nil {
+		t.Fatal(err)
+	}
+	req, _ := mock.Last()
+	if len(req.Query["maybe"]) != 2 || req.Path != "/styled/.a.b/;role=admin" || req.Query.Get("tags") != "red|blue" || req.Query.Get("filter[active]") != "true" || req.Query.Get("filter[when]") != "2026-01-02T03:04:05Z" || req.Query.Get("payload") != `{"count":7}` || req.Headers.Get("X-Labels") != "x,y" {
+		t.Fatal(req)
+	}
+	if _, err := Styled.Do(t.Context(), client, StyledInput{Label: []string{"z"}, Matrix: StyledMatrix{Role: "a"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SendText.Do(t.Context(), client, SendTextInput{Body: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	req, _ = mock.Last()
+	if string(req.Body) != "hello" || !strings.HasPrefix(req.Headers.Get("Content-Type"), "text/plain") {
+		t.Fatal(req)
+	}
+	if _, err := SendBytes.Do(t.Context(), client, SendBytesInput{Body: []byte{0, 255}}); err != nil {
+		t.Fatal(err)
+	}
+	req, _ = mock.Last()
+	if len(req.Body) != 2 || req.Body[1] != 255 || req.Headers.Get("Content-Type") != "application/octet-stream" {
+		t.Fatal(req)
+	}
+}
+func TestRecursivePatch(t *testing.T) {
+	n := Node{ID: "root", Parent: nil, Label: new("label"), Next: defgo.PatchValue(&NodeNext{Node: &Node{ID: "child", Parent: nil}})}
+	data, err := jsonv2.Marshal(n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded Node
+	if err := jsonv2.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	next, ok := decoded.Next.Value()
+	if !ok || next.ID != "child" || decoded.Label == nil || *decoded.Label != "label" {
+		t.Fatal(decoded)
+	}
+	for _, tc := range []struct {
+		raw       string
+		set, null bool
+	}{{`{"id":"root","parent":null}`, false, false}, {`{"id":"root","parent":null,"next":null}`, true, true}} {
+		var v Node
+		if err := jsonv2.Unmarshal([]byte(tc.raw), &v); err != nil {
+			t.Fatal(err)
+		}
+		if v.Next.IsSet() != tc.set || v.Next.IsNull() != tc.null {
+			t.Fatal(v)
+		}
+	}
+	order := Order{ID: 1, Note: defgo.PatchValue("note"), Title: new("title")}
+	raw, err := jsonv2.Marshal(order)
+	if err != nil || !strings.Contains(string(raw), `"note":"note"`) {
+		t.Fatal(string(raw), err)
+	}
+}
+
+func TestSharedUnionAndEnvelope(t *testing.T) {
+	for _, raw := range []string{`"text"`, `[1,2]`, `{"yes":true}`} {
+		var v SharedChoice
+		if err := jsonv2.Unmarshal([]byte(raw), &v); err != nil {
+			t.Fatal(err)
+		}
+		out, err := jsonv2.Marshal(v)
+		if err != nil || string(out) != raw {
+			t.Fatal(string(out), err)
+		}
+	}
+	type Container struct {
+		Choice Choice              `json:"choice"`
+		List   []Choice            `json:"list"`
+		Patch  defgo.Patch[Choice] `json:"patch,omitzero"`
+	}
+	var c Container
+	raw := []byte(`{"choice":42,"list":["text",[true]],"patch":1}`)
+	if err := jsonv2.Unmarshal(raw, &c); err != nil {
+		t.Fatal(err)
+	}
+	out, err := jsonv2.Marshal(c)
+	if err != nil || string(out) != string(raw) {
+		t.Fatal(string(out), err)
+	}
+	var loose LooseCombined
+	if err := jsonv2.Unmarshal([]byte(`{"label":"ok"}`), &loose); err != nil || loose.Label == nil || *loose.Label != "ok" {
+		t.Fatal(loose, err)
+	}
+	if _, err := jsonv2.Marshal(loose); err != nil {
+		t.Fatal(err)
+	}
+}
+func TestOtherBodies(t *testing.T) {
+	mock := defgotest.NewMockTransport(defgotest.BytesResponse(204, "", nil))
+	client := mock.NewClient()
+	if _, err := OptionalText.Do(t.Context(), client, OptionalTextInput{Body: defgo.PatchValue("text")}); err != nil {
+		t.Fatal(err)
+	}
+	req, _ := mock.Last()
+	if string(req.Body) != "text" {
+		t.Fatal(req)
+	}
+	if _, err := OptionalText.Do(t.Context(), client, OptionalTextInput{}); err != nil {
+		t.Fatal(err)
+	}
+	req, _ = mock.Last()
+	if len(req.Body) != 0 {
+		t.Fatal(req)
+	}
+	if _, err := OptionalText.Do(t.Context(), client, OptionalTextInput{Body: defgo.PatchNull[string]()}); defgo.CodeOf(err) != defgo.FaultReqBuildFailed {
+		t.Fatal(err)
+	}
+	if _, err := MultipartMap.Do(t.Context(), client, MultipartMapInput{Body: map[string]string{"a": "one"}}); err != nil {
+		t.Fatal(err)
+	}
+	req, _ = mock.Last()
+	if !strings.Contains(string(req.Body), "one") {
+		t.Fatal(req)
+	}
+	if _, err := MultipartExtra.Do(t.Context(), client, MultipartExtraInput{Body: MultipartExtraBody{File: []byte{0, 255}, AdditionalProperties: map[string]string{"extra": "yes"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := MultipartExtra.Do(t.Context(), client, MultipartExtraInput{Body: MultipartExtraBody{File: []byte{1}, AdditionalProperties: map[string]string{"file": "conflict"}}}); defgo.CodeOf(err) != defgo.FaultReqBuildFailed {
+		t.Fatal("conflicting multipart field", err)
+	}
+	req, _ = mock.Last()
+	_, params, err := mime.ParseMediaType(req.Headers.Get("Content-Type"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := multipart.NewReader(bytes.NewReader(req.Body), params["boundary"])
+	count := 0
+	for {
+		part, err := reader.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		var b bytes.Buffer
+		if _, err := io.Copy(&b, part); err != nil {
+			t.Fatal(err)
+		}
+		switch part.FormName() {
+		case "file":
+			if !bytes.Equal(b.Bytes(), []byte{0, 255}) {
+				t.Fatal(b.Bytes())
+			}
+		case "extra":
+			if b.String() != "yes" {
+				t.Fatal(b.String())
+			}
+		default:
+			t.Fatal(part.FormName())
+		}
+		count++
+	}
+	if count != 2 {
+		t.Fatal(count)
+	}
+}
+
+func TestMultipartComposition(t *testing.T) {
+	mock := defgotest.NewMockTransport(defgotest.BytesResponse(204, "", nil))
+	if _, err := MultipartCombined.Do(t.Context(), mock.NewClient(), MultipartCombinedInput{Body: Combined{ID: 1, Extra: "value"}}); err != nil {
+		t.Fatal(err)
+	}
+	req, _ := mock.Last()
+	if !strings.Contains(string(req.Body), "value") {
+		t.Fatal(req)
+	}
+}

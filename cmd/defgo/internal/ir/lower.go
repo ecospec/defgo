@@ -13,7 +13,7 @@ import (
 // Lower runs operations first, then otherwise unreferenced components. Input
 // specs are never mutated and may be lowered repeatedly with different options.
 func Lower(spec *loader.Spec, options LoweringOptions) (*Bundle, []diag.Diagnostic) {
-	l := &lowering{options: options, bundle: &Bundle{}, schemas: map[*loader.Schema]*SchemaDecl{}, components: map[*loader.Schema]bool{}, names: map[string]bool{}, operations: map[string]bool{}}
+	l := &lowering{options: options, bundle: &Bundle{}, schemas: map[*loader.Schema]*SchemaDecl{}, components: map[*loader.Schema]bool{}, names: map[string]bool{}}
 	if spec == nil {
 		return nil, []diag.Diagnostic{{Code: diag.CLI_OPENAPI_INVALID, Severity: diag.SeverityError, Message: "nil specification"}}
 	}
@@ -48,7 +48,13 @@ func Lower(spec *loader.Spec, options LoweringOptions) (*Bundle, []diag.Diagnost
 	for _, op := range l.bundle.Operations {
 		plans = append(plans, op.BuilderPlan)
 	}
-	l.bundle.UtilClosure = params.ResolveHelperClosure(params.CollectBundleHelpers(plans))
+	helpers := params.CollectBundleHelpers(plans)
+	for _, op := range l.bundle.Operations {
+		if op.BuilderPlan.QueryString != nil || op.BodyMediaType == "application/x-www-form-urlencoded" {
+			helpers = append(helpers, params.HelperAppendFormQuery)
+		}
+	}
+	l.bundle.UtilClosure = params.ResolveHelperClosure(helpers)
 	return l.bundle, l.diagnostics
 }
 func (l *lowering) warn(code diag.Code, message, location string, pos diag.SourcePos) {
@@ -56,17 +62,17 @@ func (l *lowering) warn(code diag.Code, message, location string, pos diag.Sourc
 }
 func (l *lowering) operationName(base, group string, pos diag.SourcePos) string {
 	name := params.GoName(base)
-	if l.operations[group+":"+name] {
+	if l.names[name] {
 		l.warn(diag.CLI_DUPLICATE_OPERATION_NAME, "duplicate operation name "+name, group, pos)
 		for i := 2; ; i++ {
 			candidate := fmt.Sprintf("%s%d", name, i)
-			if !l.operations[group+":"+candidate] {
+			if !l.names[candidate] {
 				name = candidate
 				break
 			}
 		}
 	}
-	l.operations[group+":"+name] = true
+	l.names[name] = true
 	return name
 }
 func (l *lowering) operation(path loader.Path, source loader.Operation) {
@@ -169,7 +175,8 @@ func (l *lowering) operation(path loader.Path, source loader.Operation) {
 		addProperty(input, "Headers", headerInput, plan.HeadersRequired)
 	}
 	if body != nil {
-		s := preferredSchema(body.Content)
+		s, media := preferredSchema(body.Content)
+		op.BodyMediaType = media
 		r := l.schema(s, name+"Body", group)
 		op.BodySchema = &r
 		addProperty(input, "Body", s, body.Required)
@@ -243,16 +250,16 @@ func parameterSchema(p loader.Parameter) (*loader.Schema, string) {
 	}
 	return p.Schema, ""
 }
-func preferredSchema(content []loader.MediaType) *loader.Schema {
+func preferredSchema(content []loader.MediaType) (*loader.Schema, string) {
 	for _, m := range content {
 		if jsonMedia(m.Name) {
-			return m.Schema
+			return m.Schema, m.Name
 		}
 	}
 	if len(content) > 0 {
-		return content[0].Schema
+		return content[0].Schema, content[0].Name
 	}
-	return nil
+	return nil, ""
 }
 func addProperty(object *loader.Schema, name string, s *loader.Schema, required bool) {
 	object.Properties = append(object.Properties, loader.Property{Name: name, Schema: s})

@@ -1,0 +1,104 @@
+package sdk
+
+import (
+	"fmt"
+	"github.com/defjs/defgo"
+	"github.com/defjs/defgo/defgotest"
+	"github.com/defjs/defgo/sse"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+func TestLLM(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.URL.Path != "/chat" {
+			t.Errorf("request %s %s", r.Method, r.URL)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "event: chunk\ndata: {\"text\":\"hello\"}\n\n")
+		w.(http.Flusher).Flush()
+		fmt.Fprint(w, "event: done\ndata: {\"tokens\":2}\n\n")
+	}))
+	defer server.Close()
+	client := defgotest.NewClient(nil, defgo.WithEndpoint(server.URL))
+	stream, err := sse.Open(t.Context(), client, Chat, ChatInput{Body: ChatBody{Prompt: "hi"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	count := 0
+	for event, err := range stream.Events() {
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch v := event.(type) {
+		case ChatEvent1:
+			if v.Value.Text != "hello" {
+				t.Fatal(v)
+			}
+		case ChatEvent2:
+			if v.Value.Tokens != 2 {
+				t.Fatal(v)
+			}
+		default:
+			t.Fatalf("event %T", v)
+		}
+		count++
+	}
+	if count != 2 {
+		t.Fatal(count)
+	}
+}
+func TestSingleEventsAndQuery(t *testing.T) {
+	client := defgotest.NewClient(defgotest.SSEResponse(defgotest.SSEFrame{Data: `{"text":"one"}`}))
+	stream, err := sse.Open0(t.Context(), client, Chunks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	count := 0
+	for event, err := range stream.Events() {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if event.(ChunksEvent1).Value.Text != "one" {
+			t.Fatal(event)
+		}
+		count++
+	}
+	if count != 1 {
+		t.Fatal(count)
+	}
+	client = defgotest.NewClient(defgotest.SSEResponse(defgotest.SSEFrame{Data: "plain"}))
+	text, err := sse.Open0(t.Context(), client, TextEvents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer text.Close()
+	count = 0
+	for event, err := range text.Events() {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if event.(TextEventsEvent1).Value != "plain" {
+			t.Fatal(event)
+		}
+		count++
+	}
+	if count != 1 {
+		t.Fatal(count)
+	}
+	mock := defgotest.NewMockTransport(defgotest.BytesResponse(204, "", nil))
+	client = mock.NewClient()
+	if _, err := Search.Do(t.Context(), client, SearchInput{Query: SearchFilter{Q: "hi there", Tags: new([]string{"a", "b"})}}); err != nil {
+		t.Fatal(err)
+	}
+	req, _ := mock.Last()
+	if req.Method != "QUERY" || req.Query.Get("q") != "hi there" || len(req.Query["tags"]) != 2 {
+		t.Fatal(req)
+	}
+	if _, err := Probe.Do(t.Context(), client, defgo.NoBody{}); err != nil {
+		t.Fatal(err)
+	}
+}

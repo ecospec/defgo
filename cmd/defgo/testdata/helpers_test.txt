@@ -1,0 +1,122 @@
+package sdk
+
+import (
+	"encoding/json/jsontext"
+	"github.com/defjs/defgo"
+	"math"
+	"net/url"
+	"reflect"
+	"testing"
+	"time"
+)
+
+func TestParameterHelpers(t *testing.T) {
+	when := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	type Record struct {
+		Name    *string             `json:"name,omitzero"`
+		When    time.Time           `json:"when"`
+		Patch   defgo.Patch[string] `json:"patch,omitzero"`
+		Omitted defgo.Patch[string] `json:"omitted,omitzero"`
+	}
+	record := &Record{Name: new("a,b"), When: when, Patch: defgo.PatchValue("value")}
+	if value, err := stringifyParam(new(int64(9223372036854775807))); err != nil || value != "9223372036854775807" {
+		t.Fatal(value, err)
+	}
+	q := make(url.Values)
+	if err := appendDeepObjectQuery(q, "filter", record); err != nil {
+		t.Fatal(err)
+	}
+	if q.Get("filter[name]") != "a,b" || q.Get("filter[when]") != "2026-01-02T03:04:05Z" || q.Get("filter[patch]") != "value" || q.Has("filter[omitted]") {
+		t.Fatal(q)
+	}
+	q = make(url.Values)
+	if err := appendDeepObjectQuery(q, "filter", map[string]any{"nested": map[string]any{"ids": []int{1, 2}}}); err != nil || q.Get("filter[nested][ids][1]") != "2" {
+		t.Fatal(q, err)
+	}
+	for _, tc := range []struct {
+		value                 any
+		explode               bool
+		simple, label, matrix string
+	}{
+		{new("a,b"), true, "a,b", ".a,b", ";id=a,b"},
+		{new([]string{"a,b", "c"}), true, "a,b,c", ".a,b.c", ";id=a,b;id=c"},
+		{map[string]string{"x": "a,b", "y": "c"}, true, "x=a,b,y=c", ".x=a,b.y=c", ";x=a,b;y=c"},
+		{map[string]string{"x": "a", "y": "b"}, false, "x,a,y,b", ".x,a,y,b", ";id=x,a,y,b"},
+		{[]int{1, 2}, false, "1,2", ".1,2", ";id=1,2"},
+		{defgo.PatchValue("hello"), false, "hello", ".hello", ";id=hello"},
+		{"", false, "", ".", ";id"},
+	} {
+		simple, err := serializeSimpleParam(tc.value, tc.explode)
+		if err != nil || simple != tc.simple {
+			t.Fatal("simple", simple, err, tc)
+		}
+		label, err := serializeLabelParam(tc.value, tc.explode)
+		if err != nil || label != tc.label {
+			t.Fatal("label", label, err, tc)
+		}
+		matrix, err := serializeMatrixParam("id", tc.value, tc.explode)
+		if err != nil || matrix != tc.matrix {
+			t.Fatal("matrix", matrix, err, tc)
+		}
+	}
+	q = make(url.Values)
+	if err := appendDelimited(q, "obj", map[string]any{"a": 1, "b": 2}, "|"); err != nil || q.Get("obj") != "a|1|b|2" {
+		t.Fatal(q, err)
+	}
+	if err := appendSpaceDelimitedQuery(q, "space", new([]int{1, 2})); err != nil || q.Get("space") != "1 2" {
+		t.Fatal(q, err)
+	}
+	if err := appendPipeDelimitedQuery(q, "pipe", defgo.PatchValue([]string{"a", "b"})); err != nil || q.Get("pipe") != "a|b" {
+		t.Fatal(q, err)
+	}
+	if err := appendFormQuery(q, "ids", new([]int{1, 2}), true); err != nil || !reflect.DeepEqual(q["ids"], []string{"1", "2"}) {
+		t.Fatal(q, err)
+	}
+	if err := appendFormQuery(q, "ids2", []int{1, 2}, false); err != nil || q.Get("ids2") != "1,2" {
+		t.Fatal(q, err)
+	}
+	if err := appendFormQuery(q, "object", map[string]int{"x": 1, "y": 2}, false); err != nil || q.Get("object") != "x,1,y,2" {
+		t.Fatal(q, err)
+	}
+	if err := appendFormQuery(q, "object", map[string]int{"x": 1, "y": 2}, true); err != nil || q.Get("x") != "1" || q.Get("y") != "2" {
+		t.Fatal(q, err)
+	}
+	if err := appendJSONQuery(q, "json", record); err != nil || q.Get("json") == "" {
+		t.Fatal(q, err)
+	}
+	if err := appendDelimited(q, "nil", nil, ","); err != nil || q.Has("nil") {
+		t.Fatal(q, err)
+	}
+	if err := appendDeepObjectQuery(q, "bad", "scalar"); err == nil {
+		t.Fatal("deepObject accepted scalar")
+	}
+	for _, bad := range []any{make(chan int), math.NaN(), jsontext.Value(`broken`)} {
+		if _, err := stringifyParam(bad); err == nil {
+			t.Fatal("invalid stringify")
+		}
+		if _, _, err := isParamRecord(bad); err == nil {
+			t.Fatal("invalid record")
+		}
+		if err := appendFormQuery(q, "bad", bad, true); err == nil {
+			t.Fatal("invalid form")
+		}
+		if err := appendDelimited(q, "bad", bad, ","); err == nil {
+			t.Fatal("invalid delimited")
+		}
+		if err := appendDeepObjectQuery(q, "bad", bad); err == nil {
+			t.Fatal("invalid deepObject")
+		}
+		if err := appendJSONQuery(q, "bad", bad); err == nil {
+			t.Fatal("invalid JSON")
+		}
+		if _, err := serializeSimpleParam(bad, true); err == nil {
+			t.Fatal("invalid simple")
+		}
+		if _, err := serializeLabelParam(bad, true); err == nil {
+			t.Fatal("invalid label")
+		}
+		if _, err := serializeMatrixParam("bad", bad, true); err == nil {
+			t.Fatal("invalid matrix")
+		}
+	}
+}

@@ -1,0 +1,382 @@
+package generated
+
+func stringifyParam(v any) (string, error) {
+	raw, err := jsonv2.Marshal(v)
+	if err != nil {
+		return "", err
+	}
+	if string(raw) == "null" {
+		return "", nil
+	}
+	if len(raw) > 0 && raw[0] == '"' {
+		var value string
+		err = jsonv2.Unmarshal(raw, &value)
+		return value, err
+	}
+	return string(raw), nil
+}
+func isParamRecord(v any) (map[string]jsontext.Value, bool, error) {
+	raw, err := jsonv2.Marshal(v)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(raw) == 0 || raw[0] != '{' {
+		return nil, false, nil
+	}
+	var record map[string]jsontext.Value
+	err = jsonv2.Unmarshal(raw, &record)
+	return record, true, err
+}
+func appendDelimited(q url.Values, name string, v any, delimiter string) error {
+	raw, err := jsonv2.Marshal(v, jsonv2.Deterministic(true))
+	if err != nil {
+		return err
+	}
+	if string(raw) == "null" {
+		return nil
+	}
+	var items []jsontext.Value
+	if len(raw) > 0 && raw[0] == '{' {
+		dec := jsontext.NewDecoder(strings.NewReader(string(raw)))
+		if _, err := dec.ReadToken(); err != nil {
+			return err
+		}
+		for dec.PeekKind() != jsontext.KindEndObject {
+			key, err := dec.ReadValue()
+			if err != nil {
+				return err
+			}
+			items = append(items, key.Clone())
+			value, err := dec.ReadValue()
+			if err != nil {
+				return err
+			}
+			items = append(items, value.Clone())
+		}
+	} else if len(raw) > 0 && raw[0] == '[' {
+		if err := jsonv2.Unmarshal(raw, &items); err != nil {
+			return err
+		}
+	} else {
+		items = []jsontext.Value{raw}
+	}
+	values := make([]string, 0, len(items))
+	for _, item := range items {
+		value, err := stringifyParam(item)
+		if err != nil {
+			return err
+		}
+		values = append(values, value)
+	}
+	q.Add(name, strings.Join(values, delimiter))
+	return nil
+}
+func appendFormQuery(q url.Values, name string, v any, explode bool) error {
+	record, ok, err := isParamRecord(v)
+	if err != nil {
+		return err
+	}
+	if ok {
+		// JSON's deterministic object order keeps request signatures reproducible.
+		raw, err := jsonv2.Marshal(record, jsonv2.Deterministic(true))
+		if err != nil {
+			return err
+		}
+		dec := jsontext.NewDecoder(strings.NewReader(string(raw)))
+		if _, err := dec.ReadToken(); err != nil {
+			return err
+		}
+		var pairs []string
+		for dec.PeekKind() != jsontext.KindEndObject {
+			keyToken, err := dec.ReadToken()
+			if err != nil {
+				return err
+			}
+			key := keyToken.String()
+			value, err := dec.ReadValue()
+			if err != nil {
+				return err
+			}
+			text, err := stringifyParam(value)
+			if err != nil {
+				return err
+			}
+			if explode {
+				q.Add(key, text)
+			} else {
+				pairs = append(pairs, key, text)
+			}
+		}
+		if !explode {
+			q.Add(name, strings.Join(pairs, ","))
+		}
+		return nil
+	}
+	raw, err := jsonv2.Marshal(v)
+	if err != nil {
+		return err
+	}
+	if string(raw) == "null" {
+		return nil
+	}
+	var items []jsontext.Value
+	if len(raw) > 0 && raw[0] == '[' {
+		if err := jsonv2.Unmarshal(raw, &items); err != nil {
+			return err
+		}
+	} else {
+		items = []jsontext.Value{raw}
+	}
+	var values []string
+	for _, item := range items {
+		value, err := stringifyParam(item)
+		if err != nil {
+			return err
+		}
+		if explode {
+			q.Add(name, value)
+		} else {
+			values = append(values, value)
+		}
+	}
+	if !explode {
+		q.Add(name, strings.Join(values, ","))
+	}
+	return nil
+}
+func appendSpaceDelimitedQuery(q url.Values, name string, v any) error {
+	return appendDelimited(q, name, v, " ")
+}
+func appendPipeDelimitedQuery(q url.Values, name string, v any) error {
+	return appendDelimited(q, name, v, "|")
+}
+func appendDeepObjectQuery(q url.Values, name string, v any) error {
+	record, ok, err := isParamRecord(v)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("deepObject %s must be an object", name)
+	}
+	var appendValue func(string, jsontext.Value) error
+	appendValue = func(key string, raw jsontext.Value) error {
+		if raw.Kind() == jsontext.KindBeginObject {
+			var object map[string]jsontext.Value
+			if err := jsonv2.Unmarshal(raw, &object); err != nil {
+				return err
+			}
+			for k, v := range object {
+				if err := appendValue(key+"["+k+"]", v); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		if raw.Kind() == jsontext.KindBeginArray {
+			var items []jsontext.Value
+			if err := jsonv2.Unmarshal(raw, &items); err != nil {
+				return err
+			}
+			for i, v := range items {
+				if err := appendValue(fmt.Sprintf("%s[%d]", key, i), v); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		text, err := stringifyParam(raw)
+		if err != nil {
+			return err
+		}
+		q.Add(key, text)
+		return nil
+	}
+	for key, value := range record {
+		if err := appendValue(name+"["+key+"]", value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func appendJSONQuery(q url.Values, name string, v any) error {
+	raw, err := jsonv2.Marshal(v, jsonv2.Deterministic(true))
+	if err != nil {
+		return err
+	}
+	q.Add(name, string(raw))
+	return nil
+}
+func serializeSimpleParam(v any, explode bool) (string, error) {
+	record, ok, err := isParamRecord(v)
+	if err != nil {
+		return "", err
+	}
+	if ok {
+		raw, err := jsonv2.Marshal(record, jsonv2.Deterministic(true))
+		if err != nil {
+			return "", err
+		}
+		dec := jsontext.NewDecoder(strings.NewReader(string(raw)))
+		if _, err := dec.ReadToken(); err != nil {
+			return "", err
+		}
+		var parts []string
+		for dec.PeekKind() != jsontext.KindEndObject {
+			keyToken, err := dec.ReadToken()
+			if err != nil {
+				return "", err
+			}
+			key := keyToken.String()
+			raw, err := dec.ReadValue()
+			if err != nil {
+				return "", err
+			}
+			value, err := stringifyParam(raw)
+			if err != nil {
+				return "", err
+			}
+			if explode {
+				parts = append(parts, key+"="+value)
+			} else {
+				parts = append(parts, key, value)
+			}
+		}
+		return strings.Join(parts, ","), nil
+	}
+	raw, err := jsonv2.Marshal(v)
+	if err != nil {
+		return "", err
+	}
+	if len(raw) > 0 && raw[0] == '[' {
+		var items []jsontext.Value
+		if err := jsonv2.Unmarshal(raw, &items); err != nil {
+			return "", err
+		}
+		parts := make([]string, 0, len(items))
+		for _, item := range items {
+			value, err := stringifyParam(item)
+			if err != nil {
+				return "", err
+			}
+			parts = append(parts, value)
+		}
+		return strings.Join(parts, ","), nil
+	}
+	return stringifyParam(v)
+}
+func serializeLabelParam(v any, explode bool) (string, error) {
+	if !explode {
+		text, err := serializeSimpleParam(v, false)
+		return "." + text, err
+	}
+	raw, err := jsonv2.Marshal(v, jsonv2.Deterministic(true))
+	if err != nil {
+		return "", err
+	}
+	var parts []string
+	switch jsontext.Value(raw).Kind() {
+	case jsontext.KindBeginObject:
+		dec := jsontext.NewDecoder(strings.NewReader(string(raw)))
+		if _, err := dec.ReadToken(); err != nil {
+			return "", err
+		}
+		for dec.PeekKind() != jsontext.KindEndObject {
+			tok, err := dec.ReadToken()
+			if err != nil {
+				return "", err
+			}
+			key := tok.String()
+			value, err := dec.ReadValue()
+			if err != nil {
+				return "", err
+			}
+			text, err := stringifyParam(value)
+			if err != nil {
+				return "", err
+			}
+			parts = append(parts, key+"="+text)
+		}
+	case jsontext.KindBeginArray:
+		var items []jsontext.Value
+		if err := jsonv2.Unmarshal(raw, &items); err != nil {
+			return "", err
+		}
+		for _, item := range items {
+			text, err := stringifyParam(item)
+			if err != nil {
+				return "", err
+			}
+			parts = append(parts, text)
+		}
+	default:
+		text, err := stringifyParam(v)
+		return "." + text, err
+	}
+	return "." + strings.Join(parts, "."), nil
+}
+
+func serializeMatrixParam(name string, v any, explode bool) (string, error) {
+	record, ok, err := isParamRecord(v)
+	if err != nil {
+		return "", err
+	}
+	raw, err := jsonv2.Marshal(v, jsonv2.Deterministic(true))
+	if err != nil {
+		return "", err
+	}
+	var parts []string
+	if ok {
+		dec := jsontext.NewDecoder(strings.NewReader(string(raw)))
+		if _, err := dec.ReadToken(); err != nil {
+			return "", err
+		}
+		for dec.PeekKind() != jsontext.KindEndObject {
+			keyToken, err := dec.ReadToken()
+			if err != nil {
+				return "", err
+			}
+			key := keyToken.String()
+			if err := dec.SkipValue(); err != nil {
+				return "", err
+			}
+			value, err := stringifyParam(record[key])
+			if err != nil {
+				return "", err
+			}
+			if explode {
+				parts = append(parts, key+"="+value)
+			} else {
+				parts = append(parts, key, value)
+			}
+		}
+	} else if len(raw) > 0 && raw[0] == '[' {
+		var items []jsontext.Value
+		if err := jsonv2.Unmarshal(raw, &items); err != nil {
+			return "", err
+		}
+		for _, item := range items {
+			value, err := stringifyParam(item)
+			if err != nil {
+				return "", err
+			}
+			if explode {
+				parts = append(parts, name+"="+value)
+			} else {
+				parts = append(parts, value)
+			}
+		}
+	} else {
+		value, err := stringifyParam(v)
+		if err != nil {
+			return "", err
+		}
+		if value == "" {
+			return ";" + name, nil
+		}
+		return ";" + name + "=" + value, nil
+	}
+	if explode {
+		return ";" + strings.Join(parts, ";"), nil
+	}
+	return ";" + name + "=" + strings.Join(parts, ","), nil
+}
