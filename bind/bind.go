@@ -6,11 +6,18 @@ import (
 	"strings"
 
 	"github.com/defjs/defgo"
+	"github.com/defjs/defgo/ws"
 )
 
 type options struct {
-	meta             map[string]any
-	sseMaxBufferSize int
+	meta                   map[string]any
+	sseMaxBufferSize       int
+	wsSubprotocols         []string
+	wsMaxIncomingQueueSize int
+	wsMaxOutgoingQueueSize int
+	wsReconnect            *defgo.RetryOptions
+	wsOnReconnect          func(ws.ReconnectInfo)
+	wsHeartbeat            any
 }
 type Option func(*options)
 

@@ -16,6 +16,7 @@ import (
 	"github.com/defjs/defgo/cmd/defgo/internal/ir"
 	"github.com/defjs/defgo/cmd/defgo/internal/params"
 	"github.com/defjs/defgo/cmd/defgo/openapi"
+	"github.com/pb33f/libopenapi"
 )
 
 func TestGeneratedSDK(t *testing.T) {
@@ -239,3 +240,168 @@ func TestMethods(t *testing.T){
 		t.Log(string(output))
 	}
 }
+
+func roundTripContracts(t *testing.T) (string, string) {
+	t.Helper()
+	t.Setenv("GOWORK", "off")
+	t.Setenv("GOFLAGS", "")
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	writeTestFile(t, dir, "go.mod", fmt.Sprintf("module example.com/contracts\ngo 1.27\nrequire github.com/defjs/defgo v0.0.0\nreplace github.com/defjs/defgo => %q\n", root))
+	writeTestFile(t, dir, "contracts.go", strings.ReplaceAll(`package contracts
+import (
+ "time"
+ "uuid"
+ "github.com/defjs/defgo"
+ "github.com/defjs/defgo/bind"
+ "github.com/defjs/defgo/sse"
+)
+type GetInput struct { ID string ~path:"id"~ }
+type UpdateInput struct { ID string ~path:"id"~; Body UpdateBody ~body:"json"~ }
+type Embedded struct { Source string ~json:"source"~ }
+type Node struct { ID string ~json:"id"~; Children []Node ~json:"children,omitzero"~ }
+type UpdateBody struct {
+ Embedded
+ Note defgo.Patch[string] ~json:"note,omitzero"~
+ Title *string ~json:"title,omitzero"~
+ When time.Time ~json:"when"~
+ UUID uuid.UUID ~json:"uuid"~
+ Quoted int64 ~json:",string"~
+ Node *Node ~json:"node,omitzero"~
+}
+type Order struct { ID string ~json:"id"~; Label string ~json:"label"~ }
+type APIError struct { Message string ~json:"message"~ }
+type EventsInput struct { Body Filter ~body:"json"~ }
+type Filter struct { Topic string ~json:"topic"~ }
+var OrdersGet = bind.GET[GetInput, Order, APIError]("orders.get", "/orders/{id}")
+var OrdersUpdate = bind.PATCH[UpdateInput, Order, APIError]("orders.update", "/orders/{id}")
+var OrdersEvents = bind.SSEPost[EventsInput, Order, APIError]("orders.events", "/events", sse.NewEventMux[Order]())
+var OrdersSocket = bind.WS[GetInput, Order, Order]("orders.socket", "/socket/{id}")
+var Upload = defgo.POST[defgo.StreamBody, defgo.NoBody, APIError]("upload", defgo.BodySpec[defgo.StreamBody, defgo.NoBody, APIError]{Path:"/upload"})
+`, "~", "`"))
+	return dir, root
+}
+
+func TestExportGenerateRoundTrip(t *testing.T) {
+	contracts, root := roundTripContracts(t)
+	spec := filepath.Join(t.TempDir(), "openapi.json")
+	exported, err := openapi.Export(t.Context(), openapi.ExportConfig{Package: contracts, Output: spec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := libopenapi.NewDocument(exported.JSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer doc.Release()
+	model, err := doc.BuildV3Model()
+	if err != nil || model == nil {
+		t.Fatalf("export validation: %v", err)
+	}
+	dir := t.TempDir()
+	result, err := openapi.Generate(t.Context(), openapi.Config{Input: spec, Output: dir, Package: "sdk", StrictRequired: true, ErrorStrategy: "union", Mixed2xxStrategy: "split"})
+	if err != nil {
+		t.Fatalf("generate: %v %+v", err, result)
+	}
+	for _, file := range result.Files {
+		assertRedLines(t, file.Name, file.Content)
+	}
+	writeTestFile(t, dir, "go.mod", fmt.Sprintf("module example.com/roundtripsdk\ngo 1.27\nrequire github.com/defjs/defgo v0.0.0\nreplace github.com/defjs/defgo => %q\n", root))
+	writeTestFile(t, dir, "sdk_test.go", roundTripBehavior)
+	for _, args := range [][]string{{"vet", "./..."}, {"test", "-v", "-race", "./..."}} {
+		cmd := exec.CommandContext(t.Context(), "go", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=")
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			for _, file := range result.Files {
+				t.Logf("%s:\n%s", file.Name, file.Content)
+			}
+			t.Fatalf("go %v: %v\n%s", args, err, output)
+		}
+		t.Log(string(output))
+	}
+}
+
+const roundTripBehavior = `package sdk
+import (
+ jsonv2 "encoding/json/v2"
+ "fmt"
+ "net/http"
+ "net/http/httptest"
+ "reflect"
+ "testing"
+ "github.com/defjs/defgo"
+ "github.com/defjs/defgo/defgotest"
+)
+func TestRoundTripHTTP(t *testing.T) {
+ mock := defgotest.NewMockTransport(defgotest.JSONResponse(200, map[string]any{"id":"42", "label":"ready"}))
+ client := mock.NewClient()
+ order, err := OrdersGet.Do(t.Context(), client, OrdersGetInput{ID:"42"})
+ if err != nil || order.ID != "42" || order.Label != "ready" { t.Fatal(order, err) }
+ req, _ := mock.Last()
+ if req.Method != "GET" || req.Path != "/orders/42" { t.Fatal(req) }
+ for _, tc := range []struct { note defgo.Patch[string]; title *string; present, null bool }{
+  {defgo.PatchValue("changed"), new("title"), true, false},
+  {defgo.PatchNull[string](), nil, true, true},
+  {defgo.PatchOmit[string](), nil, false, false},
+ } {
+  body := UpdateBody{Note:tc.note, Title:tc.title}
+  updated, err := OrdersUpdate.Do(t.Context(), client, OrdersUpdateInput{ID:"42", Body:body})
+  if err != nil || updated.ID != "42" { t.Fatal(updated, err) }
+  req, _ = mock.Last()
+  if req.Method != "PATCH" || req.Path != "/orders/42" { t.Fatal(req) }
+  var payload map[string]any
+  if err := jsonv2.Unmarshal(req.Body, &payload); err != nil { t.Fatal(err) }
+  note, present := payload["note"]
+  if present != tc.present || (present && (note == nil) != tc.null) { t.Fatal(payload) }
+  if present && !tc.null && note != "changed" { t.Fatal(payload) }
+  title, present := payload["title"]
+  if present != (tc.title != nil) || (present && title != *tc.title) { t.Fatal(payload) }
+ }
+ client = defgotest.NewClient(defgotest.JSONResponse(404, map[string]any{"message":"gone"}))
+ _, err = OrdersGet.Do(t.Context(), client, OrdersGetInput{ID:"missing"})
+ status, ok := OrdersGet.AsStatusError(err)
+ if !ok || status.Data.Message != "gone" { t.Fatal(status, err) }
+ client = defgotest.NewClient(defgotest.JSONResponse(200, map[string]any{"label":"missing id"}))
+ if _, err := OrdersGet.Do(t.Context(), client, OrdersGetInput{ID:"42"}); defgo.CodeOf(err) != defgo.FaultResStructMismatch { t.Fatal(err) }
+}
+func TestRoundTripRichBody(t *testing.T) {
+ raw := []byte("{\"source\":\"test\",\"when\":\"2026-12-02T01:02:03Z\",\"uuid\":\"550e8400-e29b-41d4-a716-446655440000\",\"Quoted\":\"9007199254740993\",\"node\":{\"id\":\"root\",\"children\":[{\"id\":\"child\"}]}}")
+ var body UpdateBody
+ if err := jsonv2.Unmarshal(raw, &body); err != nil { t.Fatal(err) }
+ mock := defgotest.NewMockTransport(defgotest.JSONResponse(200, map[string]any{"id":"42", "label":"ready"}))
+ if _, err := OrdersUpdate.Do(t.Context(), mock.NewClient(), OrdersUpdateInput{ID:"42", Body:body}); err != nil { t.Fatal(err) }
+ req, _ := mock.Last()
+ var want, got map[string]any
+ if err := jsonv2.Unmarshal(raw, &want); err != nil { t.Fatal(err) }
+ if err := jsonv2.Unmarshal(req.Body, &got); err != nil { t.Fatal(err) }
+ if !reflect.DeepEqual(want, got) { t.Fatalf("body = %s, want %s", req.Body, raw) }
+}
+func TestRoundTripSSE(t *testing.T) {
+ server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+  if r.Method != "POST" || r.URL.Path != "/events" { t.Errorf("request: %s %s", r.Method, r.URL) }
+  var filter map[string]string
+  if err := jsonv2.UnmarshalRead(r.Body, &filter); err != nil || filter["topic"] != "orders" { t.Errorf("filter: %v %v", filter, err) }
+  w.Header().Set("Content-Type", "text/event-stream")
+  fmt.Fprint(w, "data: {\"id\":\"42\",\"label\":\"ready\"}\n\n")
+  w.(http.Flusher).Flush()
+ }))
+ defer server.Close()
+ client := defgotest.NewClient(nil, defgo.WithEndpoint(server.URL))
+ stream, err := OrdersEvents.Open(t.Context(), client, OrdersEventsInput{Body:Filter{Topic:"orders"}})
+ if err != nil { t.Fatal(err) }
+ defer stream.Close()
+ count := 0
+ for event, err := range stream.Events() {
+  if err != nil { t.Fatal(err) }
+  value := event.(OrdersEventsEvent1).Value
+  if value.ID != "42" || value.Label != "ready" { t.Fatal(value) }
+  count++
+ }
+ if count != 1 { t.Fatal(count) }
+}
+`

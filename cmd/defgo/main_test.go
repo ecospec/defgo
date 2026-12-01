@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	jsonv2 "encoding/json/v2"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,3 +67,73 @@ func TestRunConfigFlagsAndCheck(t *testing.T) {
 	call(0, "-i", input, "-o", output, "--pkg", "sdk", "--mode", "scaffold")
 	call(1, "-i", filepath.Join(dir, "missing"), "-o", output)
 }
+
+func TestRunExportUsage(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		code int
+		want string
+	}{
+		{nil, 2, "--pkg is required"},
+		{[]string{"--help"}, 0, "openapi export"},
+		{[]string{"-h"}, 0, "openapi export"},
+		{[]string{"--unknown"}, 2, "flag provided but not defined"},
+		{[]string{"--pkg"}, 2, "flag needs an argument"},
+		{[]string{"--pkg", ".", "extra"}, 2, "unexpected arguments"},
+		{[]string{"--pkg", "./nonexistent-export-package"}, 1, "nonexistent-export-package"},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := run(append([]string{"openapi", "export"}, tc.args...), &stdout, &stderr)
+			if code != tc.code || !strings.Contains(stdout.String()+stderr.String(), tc.want) {
+				t.Fatalf("exit %d: %s%s", code, &stdout, &stderr)
+			}
+		})
+	}
+	var stdout, stderr bytes.Buffer
+	if run([]string{"help"}, &stdout, &stderr) != 0 || !strings.Contains(stdout.String(), "defgo openapi export") {
+		t.Fatal(&stdout, &stderr)
+	}
+}
+
+func TestRunExportOutput(t *testing.T) {
+	dir, _ := roundTripContracts(t)
+	var stdout, stderr bytes.Buffer
+	args := []string{"openapi", "export", "-p", ".", "--dir", dir, "--title", "CLI API", "--version", "2", "--description", "CLI description", "--server", "https://one.example.com", "--server", "https://two.example.com"}
+	if code := run(args, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit %d: %s", code, &stderr)
+	}
+	var spec map[string]any
+	if err := jsonv2.Unmarshal(stdout.Bytes(), &spec); err != nil {
+		t.Fatal(err)
+	}
+	info := spec["info"].(map[string]any)
+	if info["title"] != "CLI API" || info["version"] != "2" || info["description"] != "CLI description" || len(spec["servers"].([]any)) != 2 {
+		t.Fatal(spec)
+	}
+	for _, flag := range []string{"-o", "--out"} {
+		out := filepath.Join(t.TempDir(), "nested", "api.json")
+		var fileStdout bytes.Buffer
+		if code := run(append(args, flag, out), &fileStdout, &stderr); code != 0 {
+			t.Fatalf("exit %d: %s", code, &stderr)
+		}
+		data, err := os.ReadFile(out)
+		if err != nil || !bytes.Equal(data, stdout.Bytes()) || fileStdout.Len() != 0 {
+			t.Fatalf("file output: %s %v", data, err)
+		}
+	}
+	for _, writer := range []io.Writer{exportFailWriter{}, exportShortWriter{}} {
+		stderr.Reset()
+		if code := run(args, writer, &stderr); code != 1 || stderr.Len() == 0 {
+			t.Fatalf("write failure: %d %s", code, &stderr)
+		}
+	}
+}
+
+type exportFailWriter struct{}
+
+func (exportFailWriter) Write([]byte) (int, error) { return 0, errors.New("write failed") }
+
+type exportShortWriter struct{}
+
+func (exportShortWriter) Write([]byte) (int, error) { return 0, nil }

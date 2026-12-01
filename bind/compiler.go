@@ -1,4 +1,4 @@
-// Package bind compiles struct tags into typed HTTP and SSE request builders.
+// Package bind compiles struct tags into typed HTTP, SSE and WebSocket request builders.
 package bind
 
 import (
@@ -126,7 +126,7 @@ func compileType(inputType reflect.Type, path, method string) (compiledContract,
 		seen[key] = true
 		switch f.tag {
 		case "body", "json":
-			if method == "GET" || method == "HEAD" {
+			if method == "GET" || method == "HEAD" || method == "WS" {
 				return c, fmt.Errorf("bind: %s cannot have a body", method)
 			}
 			if f.tag == "json" {
