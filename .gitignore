@@ -4,3 +4,4 @@
 *.exe
 coverage.*
 .DS_Store
+go.work.sum
