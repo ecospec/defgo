@@ -222,3 +222,23 @@ func TestMalformedPathPlaceholders(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveURLTrimmedTraversal(t *testing.T) {
+	base := &url.URL{Scheme: "https", Host: "api.test", Path: "/v1"}
+	for _, path := range []string{" .. ", "\u00a0..\u00a0", " a/.. "} {
+		_, err := ResolveRequestURL(base, path, nil)
+		requireBuildFault(t, err)
+	}
+}
+
+func TestResolveURLRejectsOpaqueAuthorityOverride(t *testing.T) {
+	// URL.String uses Opaque instead of Host; the parsed authority must still match.
+	base := &url.URL{Scheme: "https", Host: "api.test", Opaque: "//other.test/v1/"}
+	for _, resolve := range []func(*url.URL, string, url.Values) (*url.URL, error){ResolveRequestURL, ResolveWSURL} {
+		got, err := resolve(base, "orders", nil)
+		requireBuildFault(t, err)
+		if got != nil || !strings.Contains(err.Error(), "request escapes base endpoint") {
+			t.Fatal(got, err)
+		}
+	}
+}

@@ -3,16 +3,21 @@ package loader
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/defjs/defgo/cmd/defgo/internal/diag"
+	"github.com/pb33f/libopenapi/index"
 )
 
 func fixture(t *testing.T, name string) *Spec {
@@ -22,6 +27,126 @@ func fixture(t *testing.T, name string) *Spec {
 		t.Fatalf("load %s: %v", name, ds)
 	}
 	return s
+}
+
+func TestOnlyCircularErrorLeaves(t *testing.T) {
+	circular := &index.ResolvingError{CircularReference: &index.CircularReferenceResult{}}
+	missing := errors.New("missing reference")
+	for _, tc := range []struct {
+		err  error
+		want bool
+	}{
+		{nil, true}, {circular, true}, {fmt.Errorf("wrapped: %w", circular), true},
+		{errors.Join(circular, circular), true}, {errors.Join(circular, missing), false},
+		{fmt.Errorf("wrapped: %w", missing), false}, {&index.ResolvingError{}, false},
+	} {
+		if got := onlyCircular(tc.err); got != tc.want {
+			t.Fatalf("onlyCircular(%v) = %v, want %v", tc.err, got, tc.want)
+		}
+	}
+}
+
+func TestMergeParametersPreservesIdentityAndInput(t *testing.T) {
+	path := []Parameter{{Name: "id", In: "path", Required: true}, {Name: "id", In: "query"}}
+	operation := []Parameter{{Name: "id", In: "query", Description: "override"}, {Name: "id", In: "header"}}
+	before := slices.Clone(path)
+	want := []Parameter{path[0], operation[0], operation[1]}
+	if got := MergeParameters(path, operation); !reflect.DeepEqual(got, want) {
+		t.Fatalf("merged = %+v, want %+v", got, want)
+	}
+	if !reflect.DeepEqual(path, before) {
+		t.Fatal("merge mutated path parameters")
+	}
+}
+
+func TestSwaggerParameterMetadata(t *testing.T) {
+	source := `swagger: '2.0'
+info: {title: T, version: '1'}
+paths:
+  /x/{id}:
+    parameters:
+      - {name: id, in: path, required: true, type: array, items: {type: integer}, collectionFormat: csv}
+    get:
+      parameters:
+        - name: q
+          in: query
+          type: string
+          x-nullable: true
+          enum: [first, second]
+          minimum: 1
+          maximum: 9
+          minLength: 1
+          maxLength: 9
+          format: custom
+          pattern: '^[a-z]+$'
+        - {name: tags, in: header, type: array, items: {type: string}}
+      responses:
+        default: {description: failure, schema: {type: string}}
+`
+	s, ds := Load(t.Context(), LoadOptions{Inline: []byte(source)})
+	if s == nil || len(ds) != 0 {
+		t.Fatal(ds)
+	}
+	op := s.Paths[0].Operations[0]
+	p := op.Parameters[0]
+	if !p.Schema.Nullable || !reflect.DeepEqual(p.Schema.Enum, []any{"first", "second"}) {
+		t.Fatalf("parameter metadata: %+v", p.Schema)
+	}
+	want := []string{"minimum: 1", "maximum: 9", "minLength: 1", "maxLength: 9", "format: custom", "pattern: ^[a-z]+$"}
+	if !reflect.DeepEqual(p.Schema.Constraints, want) || s.Paths[0].Parameters[0].Style != "simple" || op.Parameters[1].Style != "simple" {
+		t.Fatalf("constraints or styles: %+v", s.Paths[0])
+	}
+	if len(op.Responses) != 1 || op.Responses[0].Status != "default" || op.Responses[0].Content[0].Schema.Types[0] != "string" {
+		t.Fatalf("default response: %+v", op.Responses)
+	}
+}
+
+func TestBoundedFSMetadataAndIndependentReaders(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "schema.yaml")
+	data := "type: string\n"
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f := &boundedFS{root: dir, max: 128}
+	f.SetRolodex(index.NewRolodex(index.CreateOpenAPIIndexConfig()))
+	opened, err := f.Open("schema.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+	m := opened.(*memoryFile)
+	node, err := m.GetContentAsYAMLNode()
+	if err != nil || node == nil || m.GetIndex() == nil || m.GetFullPath() != path || m.GetContent() != data || m.GetFileExtension() != index.ExtractFileType(path) || len(m.GetErrors()) != 0 {
+		t.Fatalf("file metadata: %+v, %v", m, err)
+	}
+	first := make([]byte, 4)
+	if _, err := io.ReadFull(m, first); err != nil {
+		t.Fatal(err)
+	}
+	cached, err := f.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cached.Close()
+	var copied bytes.Buffer
+	if _, err := io.Copy(&copied, cached); err != nil || copied.String() != data {
+		t.Fatalf("cached reader shares offset: %q, %v", copied.String(), err)
+	}
+	for _, name := range []string{"missing.yaml", "."} {
+		if _, err := f.Open(name); err == nil {
+			t.Fatalf("accepted invalid reference %q", name)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bad.yaml"), []byte("type: [}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Open("bad.yaml"); err == nil {
+		t.Fatal("accepted malformed YAML")
+	}
+	if got := componentName("no-fragment"); got != "" {
+		t.Fatalf("componentName = %q", got)
+	}
 }
 func TestSwagger(t *testing.T) {
 	s := fixture(t, "swagger")

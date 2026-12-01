@@ -804,3 +804,27 @@ func TestWriteFull(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDialNilContextAndEmptyToken(t *testing.T) {
+	_, err := (defaultDialer{}).Dial(nil, "ws://example.test", DialOptions{})
+	if err == nil || !strings.Contains(err.Error(), "nil Context") {
+		t.Fatalf("nil context: %v", err)
+	}
+	if isHTTPToken("") {
+		t.Fatal("empty token accepted")
+	}
+}
+
+type failedPongSocket struct{ *memorySocket }
+
+func (*failedPongSocket) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestPingResponseWriteFailure(t *testing.T) {
+	c, wire := memoryConn(serverFrame(9, true, []byte("ping")), 4096)
+	c.rwc = &failedPongSocket{wire}
+	defer c.CloseNow()
+	typ, data, err := c.Read(t.Context())
+	if !errors.Is(err, io.ErrClosedPipe) || typ != 0 || data != nil || !wire.closed {
+		t.Fatalf("Read = %v, %q, %v; closed = %v", typ, data, err, wire.closed)
+	}
+}

@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-func AssertNoGoroutineLeaks(t *testing.T) {
+func AssertNoGoroutineLeaks(t testing.TB) {
 	t.Helper()
 	deadline := time.Now().Add(200 * time.Millisecond)
 	for {
@@ -33,8 +33,12 @@ func leakedGoroutines() []string {
 		}
 		buf = make([]byte, len(buf)*2)
 	}
+	return parseLeakedGoroutines(string(buf))
+}
+
+func parseLeakedGoroutines(snapshot string) []string {
 	var leaks []string
-	for stack := range strings.SplitSeq(strings.TrimSpace(string(buf)), "\n\n") {
+	for stack := range strings.SplitSeq(strings.TrimSpace(snapshot), "\n\n") {
 		// Classify the entry function, not callers or the "created by" annotation.
 		frames, _, _ := strings.Cut(stack, "\ncreated by ")
 		lines := strings.Split(frames, "\n")

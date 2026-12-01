@@ -138,3 +138,84 @@ func ExampleNewClient_failover() {
 	// failed requests: 1
 	// healthy endpoint: true
 }
+
+func ExampleClient_With() {
+	transport := defgotest.NewMockTransport(defgotest.TextResponse(http.StatusOK, "ok"))
+	base := defgotest.NewClient(transport, defgo.WithHeaders(http.Header{"X-Tenant": {"base"}}))
+	derived := base.With(defgo.WithHeaders(http.Header{"X-Tenant": {"team"}}))
+	op := defgo.GET0[string, defgo.NoBody]("health", defgo.QuerySpec0[string, defgo.NoBody]{Path: "/health"})
+	for _, client := range []*defgo.Client{base, derived, base} {
+		out, err := op.Do(context.Background(), client)
+		if err != nil {
+			panic(err)
+		}
+		req, ok := transport.Last()
+		if !ok {
+			panic("request was not recorded")
+		}
+		fmt.Println(req.Headers.Get("X-Tenant"), out)
+	}
+	// Output:
+	// base ok
+	// team ok
+	// base ok
+}
+
+func ExampleWithAdapter() {
+	transport := defgotest.TextResponse(http.StatusOK, "adapter response")
+	client := defgotest.NewClient(defgotest.TextResponse(http.StatusOK, "default response"),
+		defgo.WithAdapter[http.RoundTripper](transport))
+	// Adapters are registered by their contract type and selected explicitly.
+	adapter, ok := defgo.AdapterOf[http.RoundTripper](client)
+	if !ok {
+		panic("HTTP adapter missing")
+	}
+	op := defgo.GET0[string, defgo.NoBody]("health", defgo.QuerySpec0[string, defgo.NoBody]{Path: "/health"})
+	out, err := op.Do(context.Background(), client, defgo.WithCallTransport(adapter))
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(out)
+	// Output: adapter response
+}
+
+func ExampleBind() {
+	transport := defgotest.NewMockTransport(defgotest.JSONResponse(http.StatusOK, Order{ID: "42"}))
+	client := defgotest.NewClient(transport)
+	op := defgo.GET("getOrder", defgo.QuerySpec[string, Order, OrderError]{
+		Path: "/orders/{id}",
+		Builder: func(id string) (defgo.QueryPlacement, error) {
+			return defgo.QueryPlacement{Path: map[string]string{"id": id}}, nil
+		},
+	})
+	getOrder := defgo.Bind(client, op, defgo.WithCallHeaders(http.Header{"X-View": {"summary"}}))
+	order, err := getOrder(context.Background(), "42", defgo.WithCallHeaders(http.Header{"X-View": {"detail"}}))
+	if err != nil {
+		panic(err)
+	}
+	req, ok := transport.Last()
+	if !ok {
+		panic("request was not recorded")
+	}
+	fmt.Println(order.ID, req.Path, req.Headers.Get("X-View"))
+	// Output: 42 /orders/42 detail
+}
+
+func ExampleWithCallTransport() {
+	client := defgotest.NewClient(defgotest.TextResponse(http.StatusOK, "default"))
+	alternate := defgotest.TextResponse(http.StatusOK, "alternate")
+	op := defgo.GET0[string, defgo.NoBody]("health", defgo.QuerySpec0[string, defgo.NoBody]{Path: "/health"})
+	out, err := op.Do(context.Background(), client, defgo.WithCallTransport(alternate))
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(out)
+	out, err = op.Do(context.Background(), client)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(out)
+	// Output:
+	// alternate
+	// default
+}

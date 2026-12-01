@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -12,6 +13,81 @@ func put(t *testing.T, dir, name, content string) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestReadFailures(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := read(filepath.Join(dir, "missing")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing file: %v", err)
+	}
+	if _, err := read(dir); err == nil {
+		t.Fatal("read accepted a directory")
+	}
+	path := filepath.Join(dir, "large_gen.go")
+	put(t, dir, "large_gen.go", "")
+	if err := os.Truncate(path, (64<<20)+1); err != nil {
+		t.Fatal(err)
+	}
+	result, err := Sync(dir, []GeneratedFile{{Name: "new_gen.go"}}, Options{})
+	if err == nil || !strings.Contains(err.Error(), "file exceeds 67108864 bytes") || len(result.Written) != 0 {
+		t.Fatalf("oversized existing file: %+v, %v", result, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "new_gen.go")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("preflight wrote a file: %v", err)
+	}
+}
+
+func TestSyncFilesystemErrors(t *testing.T) {
+	dir := t.TempDir()
+	loop := filepath.Join(dir, "loop")
+	if err := os.Symlink("loop", loop); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Sync(filepath.Join(loop, "sdk"), nil, Options{}); err == nil {
+		t.Fatal("accepted looping output path")
+	}
+	put(t, dir, "blocked", "protected")
+	// Lstat sees the missing ancestor; MkdirAll cleans the path and finds the file.
+	out := dir + "/missing/../blocked/sdk"
+	if _, err := Sync(out, []GeneratedFile{{Name: "a_gen.go"}}, Options{}); err == nil {
+		t.Fatal("accepted file as parent directory")
+	}
+	name := strings.Repeat("a", 256) + "_gen.go"
+	result, err := Sync(dir, []GeneratedFile{{Name: name}}, Options{})
+	if err == nil || len(result.Written) != 0 {
+		t.Fatalf("rename failure: %+v, %v", result, err)
+	}
+	if err := writeAtomic(filepath.Join(dir, "absent"), "a_gen.go", nil); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("create failure: %v", err)
+	}
+	leftovers, err := filepath.Glob(filepath.Join(dir, ".defgo-*"))
+	if err != nil || len(leftovers) != 0 {
+		t.Fatalf("temporary files leaked: %v, %v", leftovers, err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "blocked"))
+	if err != nil || string(data) != "protected" {
+		t.Fatalf("unmanaged file changed: %q, %v", data, err)
+	}
+}
+
+func TestSyncIgnoresUnwantedDirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "stale_gen.go"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	result, err := Sync(dir, nil, Options{Check: true})
+	if err != nil || len(result.Drifted) != 0 {
+		t.Fatalf("unowned directory counted as drift: %+v, %v", result, err)
+	}
+	result, err = Sync(dir, []GeneratedFile{{Name: "b_gen.go"}, {Name: "a_gen.go"}}, Options{Check: true})
+	drift, ok := errors.AsType[*DriftError](err)
+	if !ok || drift.Error() != "generated files have drifted: a_gen.go, b_gen.go" {
+		t.Fatalf("drift message: %v", err)
+	}
+	result.Drifted[0] = "changed"
+	if drift.Files[0] != "a_gen.go" {
+		t.Fatal("drift error aliases mutable result")
 	}
 }
 func TestSyncOwnershipAndDrift(t *testing.T) {

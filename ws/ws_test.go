@@ -2,11 +2,13 @@ package ws
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"iter"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -17,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/defjs/defgo"
@@ -1406,4 +1409,485 @@ func TestBindDefaultsAndOverrides(t *testing.T) {
 		t.Fatal("bound dialer did not override client")
 	}
 	s.Close()
+}
+
+// An independent JSON source can fail inside a streaming unmarshaler.
+type failedJSONReader struct{ err error }
+
+func (r failedJSONReader) Read([]byte) (int, error) { return 0, r.err }
+
+func TestDecodeCustomUnmarshalerErrors(t *testing.T) {
+	cause := errors.New("custom decoder failed")
+	for _, tc := range []struct {
+		name         string
+		unmarshalers *jsonv2.Unmarshalers
+		code         defgo.FaultCode
+		semantic     bool
+	}{
+		{"plain", jsonv2.UnmarshalFunc(func([]byte, *wireMessage) error { return cause }), defgo.FaultResStructMismatch, true},
+		{"streaming-plain", jsonv2.UnmarshalFromFunc(func(*jsontext.Decoder, *wireMessage) error { return cause }), defgo.FaultResStructMismatch, true},
+		{"streaming-io", jsonv2.UnmarshalFromFunc(func(*jsontext.Decoder, *wireMessage) error {
+			_, err := jsontext.NewDecoder(failedJSONReader{cause}).ReadValue()
+			return err
+		}), defgo.FaultResDecodeFailed, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := jsonv2.WithUnmarshalers(tc.unmarshalers)
+			var msg wireMessage
+			err := jsonv2.Unmarshal([]byte(`{}`), &msg, opts)
+			_, semantic := errors.AsType[*jsonv2.SemanticError](err)
+			if !errors.Is(err, cause) || semantic != tc.semantic {
+				t.Fatalf("Unmarshal = %T %v; semantic = %v", err, err, semantic)
+			}
+			if !tc.semantic && defgo.ClassifyJSONError(err) != "" {
+				t.Fatalf("I/O error unexpectedly classified: %v", err)
+			}
+			s := Session[wireMessage, string]{client: defgo.NewClient(defgo.WithJSONOptions(opts))}
+			got, err := s.decode([]byte(`{}`))
+			requireCode(t, err, tc.code)
+			if got != (wireMessage{}) || !errors.Is(err, cause) {
+				t.Fatalf("decode = %+v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestHeartbeatEncodingFailure(t *testing.T) {
+	assertNoGoroutineLeaks(t)
+	f := newFake()
+	s := fakeSession[string, any](t, f, WithHeartbeat(HeartbeatConfig[string, any]{
+		Interval: time.Millisecond, Timeout: time.Second,
+		Message: func() any { return make(chan int) }, IsAck: func(string) bool { return false },
+	}))
+	await(t, s.done)
+	requireCode(t, s.terminalErr, defgo.FaultNetUnreachable)
+	if len(f.writes) != 0 {
+		t.Fatal("unencodable heartbeat was written")
+	}
+}
+
+func TestHeartbeatCanceledBeforeWriteLock(t *testing.T) {
+	assertNoGoroutineLeaks(t)
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	f := newFake()
+	p := &activeConn{ctx: ctx, cancel: cancel, conn: f}
+	ping := make(chan struct{})
+	s := Session[string, string]{heartbeat: &HeartbeatConfig[string, string]{
+		Interval: time.Millisecond, Timeout: time.Second,
+		Message: func() string { close(ping); return "ping" },
+	}}
+	h := &heartbeatState{}
+	p.writeMu.Lock()
+	done := make(chan struct{})
+	go func() { s.heartbeatLoop(p, h); close(done) }()
+	<-ping // The tick was selected; the write lock still belongs to this test.
+	cancel(context.Canceled)
+	p.writeMu.Unlock()
+	await(t, done)
+	if len(f.writes) != 0 || h.waiting || h.timer != nil {
+		t.Fatal("canceled heartbeat armed a timer or wrote a frame")
+	}
+}
+
+func TestSessionStateErrors(t *testing.T) {
+	cause := errors.New("terminal failure")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, tc := range []struct {
+		name string
+		s    *Session[string, string]
+		code defgo.FaultCode
+	}{
+		{"canceled", &Session[string, string]{ctx: ctx}, defgo.FaultNetAborted},
+		{"terminal-error", &Session[string, string]{ctx: t.Context(), terminal: true, terminalErr: cause}, ""},
+		{"terminal-clean", &Session[string, string]{ctx: t.Context(), terminal: true}, defgo.FaultNetUnreachable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.s.Send(t.Context(), "message")
+			requireCode(t, err, tc.code)
+			if tc.name == "terminal-error" && err != cause {
+				t.Fatalf("terminal cause lost: %v", err)
+			}
+		})
+	}
+	var nilSession *Session[string, string]
+	requireCode(t, nilSession.Send(t.Context(), "message"), defgo.FaultReqBuildFailed)
+}
+
+type cancelOnValidate struct {
+	Value  string
+	cancel context.CancelFunc
+}
+
+func (v cancelOnValidate) Validate() error { v.cancel(); return nil }
+
+func TestSendCanceledDuringEncoding(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s := Session[string, cancelOnValidate]{client: defgo.NewClient()}
+	requireCode(t, s.Send(ctx, cancelOnValidate{cancel: cancel}), defgo.FaultNetAborted)
+}
+
+// Observe selection of the active connection without changing context semantics.
+type observedContext struct {
+	context.Context
+	once    sync.Once
+	checked chan struct{}
+}
+
+func (c *observedContext) Err() error {
+	err := c.Context.Err()
+	c.once.Do(func() { close(c.checked) })
+	return err
+}
+
+func TestSendRechecksAfterWriteLock(t *testing.T) {
+	for _, mode := range []string{"caller-canceled", "connection-swapped", "session-closed"} {
+		t.Run(mode, func(t *testing.T) {
+			assertNoGoroutineLeaks(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			oldCtx, oldCancel := context.WithCancelCause(t.Context())
+			defer oldCancel(nil)
+			observed := &observedContext{Context: oldCtx, checked: make(chan struct{})}
+			old, replacement := newFake(), newFake()
+			p := &activeConn{ctx: observed, cancel: oldCancel, conn: old}
+			q := &activeConn{ctx: t.Context(), conn: replacement}
+			s := Session[string, string]{ctx: t.Context(), active: p, ready: true}
+			p.writeMu.Lock()
+			sent := make(chan error, 1)
+			go func() { sent <- s.Send(ctx, "message") }()
+			<-observed.checked
+			// Taking mu proves Send selected p and released mu before we change state.
+			s.mu.Lock()
+			switch mode {
+			case "caller-canceled":
+				cancel()
+			case "connection-swapped":
+				s.active = q
+			case "session-closed":
+				s.closed = true
+			}
+			s.mu.Unlock()
+			p.writeMu.Unlock()
+			err := await(t, sent)
+			if mode == "connection-swapped" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := await(t, replacement.writes); string(got.data) != "message" {
+					t.Fatalf("replacement frame: %+v", got)
+				}
+			} else {
+				requireCode(t, err, defgo.FaultNetAborted)
+			}
+			if len(old.writes) != 0 {
+				t.Fatal("wrote on stale connection")
+			}
+		})
+	}
+}
+
+func TestSendWriteErrorCauses(t *testing.T) {
+	for _, mode := range []string{"caller-canceled", "clean-close"} {
+		t.Run(mode, func(t *testing.T) {
+			assertNoGoroutineLeaks(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			f := newFake()
+			f.write = func(context.Context, MessageType, []byte) error {
+				if mode == "caller-canceled" {
+					cancel()
+					return io.ErrClosedPipe
+				}
+				return CloseError{Code: StatusNormalClosure}
+			}
+			s := fakeSession[string, string](t, f)
+			want := defgo.FaultNetUnreachable
+			if mode == "caller-canceled" {
+				want = defgo.FaultNetAborted
+			}
+			requireCode(t, s.Send(ctx, "message"), want)
+			if mode == "clean-close" {
+				await(t, s.done)
+				if s.terminalErr != nil {
+					t.Fatal(s.terminalErr)
+				}
+			}
+		})
+	}
+}
+
+// Override reads and graceful close while reusing the fake's writes and forced close.
+type edgeConn struct {
+	*fakeConn
+	read     func(context.Context) (MessageType, []byte, error)
+	closeErr error
+}
+
+func (c *edgeConn) Read(ctx context.Context) (MessageType, []byte, error) { return c.read(ctx) }
+func (c *edgeConn) Close(int, string) error                               { return c.closeErr }
+
+func TestReadLoopStopsBeforeEnqueue(t *testing.T) {
+	for _, mode := range []string{"zero-type", "connection-canceled", "session-closed", "session-canceled"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			pctx, pcancel := context.WithCancelCause(t.Context())
+			defer pcancel(nil)
+			s := Session[string, string]{ctx: ctx, incoming: make(chan incomingMessage[string], 1)}
+			reads := 0
+			f := &edgeConn{fakeConn: newFake(), read: func(context.Context) (MessageType, []byte, error) {
+				reads++
+				if reads > 1 {
+					t.Fatal("readLoop did not stop")
+				}
+				switch mode {
+				case "zero-type":
+					return 0, nil, nil
+				case "connection-canceled":
+					pcancel(context.Canceled)
+				case "session-closed":
+					s.closed = true
+				case "session-canceled":
+					cancel()
+				}
+				return MessageText, []byte("ignored"), nil
+			}}
+			p := &activeConn{ctx: pctx, cancel: pcancel, conn: f}
+			s.readLoop(p, &heartbeatState{})
+			if len(s.incoming) != 0 {
+				t.Fatal("enqueued after cancellation or close")
+			}
+			if mode == "zero-type" && !errors.Is(context.Cause(pctx), errCleanClose) {
+				t.Fatalf("zero-type cause: %v", context.Cause(pctx))
+			}
+		})
+	}
+}
+
+func TestFlushStopsOnSessionState(t *testing.T) {
+	for _, closed := range []bool{false, true} {
+		t.Run(strconv.FormatBool(closed), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			f := newFake()
+			s := Session[string, string]{ctx: ctx, outgoing: []frame{{MessageText, []byte("first")}, {MessageText, []byte("second")}}}
+			writes := 0
+			f.write = func(context.Context, MessageType, []byte) error {
+				writes++
+				s.closed = closed
+				if !closed {
+					cancel()
+				}
+				return nil
+			}
+			err := s.flush(&activeConn{ctx: t.Context(), conn: f})
+			if closed {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				requireCode(t, err, defgo.FaultNetAborted)
+			}
+			if writes != 1 || len(s.outgoing) != 1 || s.ready {
+				t.Fatal("flush continued after shutdown")
+			}
+		})
+	}
+}
+
+func TestReconnectFlushWriteFailure(t *testing.T) {
+	assertNoGoroutineLeaks(t)
+	a, b, c := newFake(), newFake(), newFake()
+	b.write = func(context.Context, MessageType, []byte) error { return io.ErrClosedPipe }
+	dialing, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int64
+	d := WSDialerFunc(func(ctx context.Context, _ string, _ DialOptions) (DialResponse, error) {
+		switch calls.Add(1) {
+		case 1:
+			return DialResponse{Conn: a}, nil
+		case 2:
+			close(dialing)
+			select {
+			case <-release:
+				return DialResponse{Conn: b}, nil
+			case <-ctx.Done():
+				return DialResponse{}, ctx.Err()
+			}
+		default:
+			return DialResponse{Conn: c}, nil
+		}
+	})
+	s := fakeSession[string, string](t, a, WithDialer(d), WithRetry(fastRetry()), WithMaxOutgoingQueueSize(2))
+	a.fail(io.EOF)
+	await(t, dialing)
+	for _, msg := range []string{"first", "second"} {
+		if err := s.Send(t.Context(), msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(release)
+	for _, want := range []string{"first", "second"} {
+		if got := await(t, c.writes); string(got.data) != want {
+			t.Fatalf("got %q, want %q", got.data, want)
+		}
+	}
+	await(t, b.closed)
+	if calls.Load() != 3 {
+		t.Fatalf("attempts = %d", calls.Load())
+	}
+}
+
+func TestCloseFallsBackToCloseNow(t *testing.T) {
+	assertNoGoroutineLeaks(t)
+	f := newFake()
+	conn := &edgeConn{fakeConn: f, read: f.Read, closeErr: io.ErrClosedPipe}
+	op := DefineWebSocket0[string, string]("close", Spec0[string, string]{})
+	s, err := op.Connect(t.Context(), defgo.NewClient(defgo.WithEndpoint("http://fake.test")), WithDialer(WSDialerFunc(func(context.Context, string, DialOptions) (DialResponse, error) {
+		return DialResponse{Conn: conn}, nil
+	})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	await(t, f.closed)
+}
+
+func TestInvalidOperationContinuations(t *testing.T) {
+	for _, twice := range []bool{false, true} {
+		t.Run(strconv.FormatBool(twice), func(t *testing.T) {
+			assertNoGoroutineLeaks(t)
+			f := newFake()
+			var calls int
+			c := defgo.NewClient(defgo.WithEndpoint("http://fake.test"), defgo.WithInterceptors(defgo.OperationInterceptor(func(ctx context.Context, _ defgo.OperationInfo, next func(context.Context) error) error {
+				if !twice {
+					return next(nil)
+				}
+				if err := next(ctx); err != nil {
+					return err
+				}
+				return next(ctx)
+			})))
+			s, err := DefineWebSocket0[string, string]("continuation", Spec0[string, string]{}).Connect(t.Context(), c, WithDialer(WSDialerFunc(func(context.Context, string, DialOptions) (DialResponse, error) {
+				calls++
+				return DialResponse{Conn: f}, nil
+			})))
+			requireCode(t, err, defgo.FaultExtInterceptorFailed)
+			if s != nil {
+				t.Fatal("invalid continuation returned a session")
+			}
+			want := 0
+			if twice {
+				want = 1
+				await(t, f.closed)
+			}
+			if calls != want {
+				t.Fatalf("dial calls = %d, want %d", calls, want)
+			}
+		})
+	}
+}
+
+func TestNetworkFaultClassification(t *testing.T) {
+	fault := defgo.NewFault(defgo.FaultCapBufferExceeded, "limit", nil)
+	if got := networkFault(t.Context(), fault); got != fault {
+		t.Fatalf("fault replaced: %v", got)
+	}
+	err := &net.DNSError{Err: "timeout", IsTimeout: true}
+	got := networkFault(t.Context(), err)
+	requireCode(t, got, defgo.FaultNetTimeout)
+	if !errors.Is(got, err) {
+		t.Fatal("timeout cause lost")
+	}
+}
+
+func TestAttemptCanceledAndPickFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	s := Session[string, string]{ctx: ctx}
+	p, err := s.attempt()
+	requireCode(t, err, defgo.FaultNetAborted)
+	if p != nil || s.totalAttempt != 0 {
+		t.Fatal("attempt started after cancellation")
+	}
+	cause := errors.New("picker failed")
+	c := defgo.NewClient(defgo.WithEndpoint("http://fake.test"), defgo.WithBalancer(balancer.BalancerFunc(func(balancer.PickInfo) (balancer.PickResult, error) {
+		return balancer.PickResult{}, cause
+	})))
+	s.ctx, s.client, s.request = t.Context(), c, &defgo.WSRequest{}
+	p, err = s.attempt()
+	if p != nil || !errors.Is(err, cause) || s.totalAttempt != 1 {
+		t.Fatalf("attempt: %v, %v", p, err)
+	}
+}
+
+func TestInvalidWSContinuations(t *testing.T) {
+	for _, mode := range []string{"nil-context", "nil-request", "twice", "empty-protocol", "invalid-conn"} {
+		t.Run(mode, func(t *testing.T) {
+			assertNoGoroutineLeaks(t)
+			f := newFake()
+			calls := 0
+			c := defgo.NewClient(defgo.WithEndpoint("http://fake.test"), defgo.WithInterceptors(defgo.WSInterceptor(func(ctx context.Context, r *defgo.WSRequest, next defgo.WSNext) (*defgo.WSConnectionInfo, error) {
+				switch mode {
+				case "nil-context":
+					return next(nil, r)
+				case "nil-request":
+					return next(ctx, nil)
+				case "empty-protocol":
+					r.Subprotocols = []string{""}
+					return next(ctx, r)
+				case "invalid-conn":
+					return &defgo.WSConnectionInfo{Conn: struct{}{}}, nil
+				default:
+					if _, err := next(ctx, r); err != nil {
+						return nil, err
+					}
+					return next(ctx, r)
+				}
+			})))
+			s, err := DefineWebSocket0[string, string]("continuation", Spec0[string, string]{}).Connect(t.Context(), c, WithDialer(WSDialerFunc(func(context.Context, string, DialOptions) (DialResponse, error) {
+				calls++
+				return DialResponse{Conn: f}, nil
+			})))
+			want := defgo.FaultExtInterceptorFailed
+			if mode == "empty-protocol" {
+				want = defgo.FaultReqBuildFailed
+			}
+			requireCode(t, err, want)
+			if s != nil {
+				t.Fatal("invalid interceptor returned a session")
+			}
+			wantCalls := 0
+			if mode == "twice" {
+				wantCalls = 1
+				await(t, f.closed)
+			}
+			if calls != wantCalls {
+				t.Fatalf("dial calls = %d, want %d", calls, wantCalls)
+			}
+		})
+	}
+}
+
+func TestRetryCanceledDuringBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s := Session[string, string]{ctx: ctx, options: connectOptions{retry: &defgo.RetryOptions{MaxRetries: 1, BaseDelay: time.Hour, MaxDelay: time.Hour}}}
+		result := make(chan error, 1)
+		go func() { result <- s.retry(defgo.NewFault(defgo.FaultNetUnreachable, "offline", nil), 0) }()
+		synctest.Wait() // The retry is sleeping on its backoff timer.
+		select {
+		case err := <-result:
+			t.Fatalf("retry returned before cancellation: %v", err)
+		default:
+		}
+		cancel()
+		requireCode(t, <-result, defgo.FaultNetAborted)
+	})
 }

@@ -942,3 +942,115 @@ func BenchmarkP2C(b *testing.B) {
 		})
 	}
 }
+
+func TestPickFirstDuplicateMembers(t *testing.T) {
+	p := NewPickFirst(nil).(*pickFirst)
+	info := memberInfo("a", "a", "b", "b")
+	requirePick(t, p, info, "a").Done(unavailable)
+	requirePick(t, p, info, "b").Done(unavailable)
+	requirePick(t, p, info, "a")
+	if !slices.Equal(p.order, []string{"a", "b"}) || len(p.keys) != 2 {
+		t.Fatal(p.order, len(p.keys))
+	}
+}
+
+func TestAddBudgetTokensSaturates(t *testing.T) {
+	for _, tc := range []struct{ a, b, want int64 }{
+		{math.MinInt64, -1, math.MinInt64}, {math.MinInt64 + 1, -1, math.MinInt64},
+		{math.MaxInt64, 1, math.MaxInt64}, {math.MaxInt64 - 1, 1, math.MaxInt64},
+		{4, -3, 1}, {-4, 3, -1}, {0, 0, 0},
+	} {
+		if got := addBudgetTokens(tc.a, tc.b); got != tc.want {
+			t.Fatalf("add(%d, %d) = %d, want %d", tc.a, tc.b, got, tc.want)
+		}
+	}
+}
+
+func TestOutlierJitterBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		ratio, random float64
+		want          time.Duration
+	}{
+		{"NaN draw", .5, math.NaN(), time.Second},
+		{"negative draw", .5, -1, time.Second},
+		{"clamped penalty", 2, 2, 1500 * time.Millisecond},
+		{"NaN ratio", math.NaN(), .5, 1250 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := &strategyClock{}
+			o := newTestOutlier(clock, func(opts *OutlierOptions) {
+				opts.JitterRatio, opts.RandFloat = tc.ratio, func() float64 { return tc.random }
+				opts.MaxPenalty = 1500 * time.Millisecond
+			})
+			requirePick(t, o, memberInfo("a", "b"), "a").Done(unavailable)
+			if got := o.states["a"].Value.(*outlierState).until.Sub(clock.now()); got != tc.want {
+				t.Fatalf("penalty = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestOutlierNonMemberChild(t *testing.T) {
+	var events []string
+	o := OutlierDetection(BalancerFunc(func(PickInfo) (PickResult, error) {
+		return PickResult{Endpoint: "external", Start: func() { events = append(events, "start") }, End: func(DoneInfo) { events = append(events, "end") }, Done: func(DoneInfo) { events = append(events, "done") }}, nil
+	}), OutlierOptions{}).(*outlierDetection)
+	finishPick(requirePick(t, o, memberInfo("a"), "external"), unavailable)
+	if !slices.Equal(events, []string{"start", "end", "done"}) || len(o.states) != 1 || o.states["external"] != nil {
+		t.Fatal(events, o.states)
+	}
+}
+
+func TestP2CMissingCandidateState(t *testing.T) {
+	p := NewP2C(nil).(*p2c)
+	if _, err := p.pickCandidates(memberInfo("missing"), memberInfo("a").Members); !errors.Is(err, ErrNoCandidate) {
+		t.Fatal(err)
+	}
+	r, err := p.pickCandidates(memberInfo("missing", "a"), memberInfo("a").Members)
+	if err != nil || r.Endpoint != "a" {
+		t.Fatal(r, err)
+	}
+	finishPick(r, DoneInfo{})
+	if p.states["a"].Value.(*p2cState).pending.Load() != 0 {
+		t.Fatal("reservation leaked")
+	}
+}
+
+func TestWeightedRoundRobinScaleOverflow(t *testing.T) {
+	// Two minimum credits overflow when removing the large member changes scale.
+	r := NewWeightedRoundRobin([]WeightedEndpoint{{"large", math.MaxFloat64}, {"tiny", math.SmallestNonzeroFloat64}}, nil).(*weightedRoundRobin)
+	full := memberInfo("large", "tiny")
+	for range 2 {
+		requirePick(t, r, full, "large")
+	}
+	if r.current["tiny"].value != 2*math.SmallestNonzeroFloat64 {
+		t.Fatal("tiny member lost carried credit", r.current["tiny"])
+	}
+	for range 3 {
+		requirePick(t, r, memberInfo("tiny"), "tiny")
+		credit := r.current["tiny"]
+		if credit.value != math.MaxFloat64 || math.IsNaN(credit.residual) || math.IsInf(credit.residual, 0) {
+			t.Fatalf("unbounded credit: %+v", credit)
+		}
+	}
+}
+
+func TestPickFirstReorderedPrimaryStartsFailback(t *testing.T) {
+	clock := &strategyClock{}
+	p := NewPickFirst(&PickFirstOptions{Now: clock.now, Failback: time.Second}).(*pickFirst)
+	requirePick(t, p, memberInfo("a", "b"), "a")
+	clock.advance(time.Second)
+	reordered := memberInfo("b", "a")
+	requirePick(t, p, reordered, "a")
+	if !p.away || !p.leftPrimaryAt.Equal(clock.now()) {
+		t.Fatal(p.away, p.leftPrimaryAt)
+	}
+	clock.advance(time.Second - time.Nanosecond)
+	requirePick(t, p, reordered, "a")
+	clock.advance(time.Nanosecond)
+	requirePick(t, p, reordered, "b")
+	if p.away {
+		t.Fatal("failback did not clear away state")
+	}
+}

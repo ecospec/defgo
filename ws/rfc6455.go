@@ -104,9 +104,8 @@ func (d defaultDialer) Dial(ctx context.Context, u string, o DialOptions) (DialR
 	}
 	req.Header.Del("Host")
 	var nonce [16]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
-		return result, err
-	}
+	// crypto/rand.Read fills the buffer or terminates the process.
+	_, _ = rand.Read(nonce[:])
 	key := base64.StdEncoding.EncodeToString(nonce[:])
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("Upgrade", "websocket")
@@ -274,9 +273,7 @@ func (c *rfc6455Conn) writeFrame(opcode byte, data []byte) error {
 		return io.ErrClosedPipe
 	}
 	var key [4]byte
-	if _, err := rand.Read(key[:]); err != nil {
-		return err
-	}
+	_, _ = rand.Read(key[:])
 	headerLen := 2
 	switch {
 	case len(data) > 65535:

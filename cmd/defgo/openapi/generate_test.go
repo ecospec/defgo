@@ -47,6 +47,19 @@ func TestConfigAndGenerate(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadConfigReadAndDocumentErrors(t *testing.T) {
+	if _, err := LoadConfig(t.TempDir()); err == nil {
+		t.Fatal("accepted directory as config")
+	}
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("input: first.yaml\n---\ninput: second.yaml\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), "exactly one YAML document") {
+		t.Fatalf("multiple documents: %v", err)
+	}
+}
 func TestInvalidConfigAndGeneration(t *testing.T) {
 	for _, data := range []string{"", `{"oops":true}`, `{"input":`, "input: [broken", strings.Repeat(" ", (1<<20)+1)} {
 		path := filepath.Join(t.TempDir(), "config")

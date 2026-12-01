@@ -63,6 +63,10 @@ func (appendedValue) AppendText(b []byte) ([]byte, error) { return append(b, "te
 type pointerCycle *pointerCycle
 type mapCycle map[string]mapCycle
 
+type textChannels []chan int
+
+func (textChannels) MarshalText() ([]byte, error) { return []byte("channels"), nil }
+
 type model struct {
 	Patch          defgo.Patch[Order] `json:"patch"`
 	PatchNumber    defgo.Patch[int64] `json:"patchNumber,string"`
@@ -785,6 +789,52 @@ func TestAdditionalErrorPropagation(t *testing.T) {
 	huge := strings.Repeat("x", 1<<16)
 	mustError(t, (orderedObject{{huge, nil}}).MarshalJSONTo(jsontext.NewEncoder(brokenWriter{})))
 	mustError(t, (orderedObject{{"bad", make(chan int)}}).MarshalJSONTo(jsontext.NewEncoder(io.Discard)))
+}
+
+func TestBoundParameterSchemaError(t *testing.T) {
+	type Input struct {
+		Channels textChannels `query:"channels"`
+	}
+	// Binding accepts the text marshaler; export still inspects the slice element.
+	meta, err := bind.Describe[Input]("/")
+	must(t, err)
+	if len(meta.Params) != 1 || meta.Params[0].Type != reflect.TypeFor[textChannels]() {
+		t.Fatalf("unexpected parameter metadata: %#v", meta.Params)
+	}
+	d := NewDocument("T", "1")
+	before, err := d.JSON()
+	must(t, err)
+	err = AddRequest(d, bind.GET[Input, defgo.NoBody, defgo.NoBody]("channels", "/"))
+	mustError(t, err)
+	same(t, err.Error(), "openapiexport: unsupported type chan int")
+	after, err := d.JSON()
+	must(t, err)
+	if !bytes.Equal(before, after) {
+		t.Fatal("failed parameter export mutated document")
+	}
+}
+
+func TestOrderedObjectDuplicateName(t *testing.T) {
+	err := (orderedObject{{"name", 1}, {"name", 2}}).MarshalJSONTo(jsontext.NewEncoder(io.Discard))
+	mustError(t, err)
+	if !strings.Contains(err.Error(), `duplicate object member name "name"`) {
+		t.Fatalf("expected duplicate member error, got %v", err)
+	}
+}
+
+func TestUnexportedAnonymousScalar(t *testing.T) {
+	type hiddenScalar int
+	type Output struct {
+		hiddenScalar
+		Visible string `json:"visible"`
+	}
+	d := NewDocument("T", "1")
+	must(t, AddRequest0(d, defgo.GET0[Output, defgo.NoBody]("output", defgo.QuerySpec0[Output, defgo.NoBody]{Path: "/"})))
+	same(t, at(t, decode(t, d), "components", "schemas", "Output"), schema{
+		"type":       "object",
+		"properties": schema{"visible": schema{"type": "string"}},
+		"required":   []string{"visible"},
+	})
 }
 
 type EmbedA struct {

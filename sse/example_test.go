@@ -3,6 +3,7 @@ package sse_test
 import (
 	"context"
 	"fmt"
+	"net/url"
 
 	"github.com/defjs/defgo"
 	"github.com/defjs/defgo/defgotest"
@@ -53,4 +54,37 @@ func ExamplePOST() {
 	// Output:
 	// progress: 50%
 	// deployed
+}
+
+func ExampleWithClientTransport() {
+	client := defgotest.NewClient(nil, sse.WithClientTransport(
+		defgotest.SSEResponse(defgotest.SSEFrame{Data: "client transport"})))
+	op := sse.GET("feed", sse.QuerySpec[string, string, defgo.NoBody]{
+		Path: "/feed", Events: sse.NewEventMux[string]().OnText("", func(text string) string { return text }),
+		Builder: func(topic string) (defgo.QueryPlacement, error) {
+			return defgo.QueryPlacement{Query: url.Values{"topic": {topic}}}, nil
+		},
+	})
+	feed := sse.Bind(client, op)
+	for _, options := range [][]sse.OpenOption{
+		nil,
+		{sse.WithTransport(defgotest.SSEResponse(defgotest.SSEFrame{Data: "per-call transport"}))},
+	} {
+		stream, err := feed(context.Background(), "orders", options...)
+		if err != nil {
+			panic(err)
+		}
+		for event, err := range stream.Events() {
+			if err != nil {
+				panic(err)
+			}
+			fmt.Println(event)
+		}
+		if err := stream.Close(); err != nil {
+			panic(err)
+		}
+	}
+	// Output:
+	// client transport
+	// per-call transport
 }

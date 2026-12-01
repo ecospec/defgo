@@ -80,7 +80,9 @@ func (r *roundRobin) Pick(info PickInfo) (PickResult, error) {
 	if n == len(info.Members) {
 		return PickResult{Endpoint: info.Members[i].URL}, nil
 	}
-	for _, member := range info.Members {
+	// The selected nonempty member exists because i is in [0, n).
+	for j := 0; ; j++ {
+		member := info.Members[j]
 		if member.URL != "" {
 			if i == 0 {
 				return PickResult{Endpoint: member.URL}, nil
@@ -88,7 +90,6 @@ func (r *roundRobin) Pick(info PickInfo) (PickResult, error) {
 			i--
 		}
 	}
-	return PickResult{}, ErrNoCandidate
 }
 
 func (r *weightedRoundRobin) Pick(info PickInfo) (PickResult, error) {

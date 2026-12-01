@@ -514,3 +514,59 @@ func TestRefreshFailureCanRecoverOnLaterCall(t *testing.T) {
 		t.Fatal(resp, err, attempts)
 	}
 }
+
+func TestRefreshingBearerDelayedUnauthorized(t *testing.T) {
+	for _, failed := range []bool{false, true} {
+		t.Run(fmt.Sprint(failed), func(t *testing.T) {
+			var refreshes atomic.Int32
+			refreshErr := errors.New("refresh unavailable")
+			interceptor := RefreshingBearerHTTP(
+				WithTokenReader(func() string { return "old" }),
+				WithTokenRefresher(func(context.Context, string) (string, error) {
+					refreshes.Add(1)
+					if failed {
+						return "", refreshErr
+					}
+					return "new", nil
+				}),
+			)
+			entered, release := make(chan struct{}), make(chan struct{})
+			done := make(chan error, 1)
+			next := func(_ context.Context, req *defgo.HTTPRequest) (*defgo.HTTPResponse, error) {
+				status := 200
+				if req.Headers.Get("Authorization") == "Bearer old" {
+					status = 401
+				}
+				return defgo.MakeResponse(status, nil, nil), nil
+			}
+			go func() {
+				first := true
+				resp, err := interceptor(t.Context(), &defgo.HTTPRequest{Replayable: true}, func(ctx context.Context, req *defgo.HTTPRequest) (*defgo.HTTPResponse, error) {
+					if first {
+						first = false
+						close(entered)
+						<-release
+					}
+					return next(ctx, req)
+				})
+				if err == nil && resp.Status != 200 {
+					err = fmt.Errorf("status = %d", resp.Status)
+				}
+				done <- err
+			}()
+			<-entered
+			_, ownerErr := interceptor(t.Context(), &defgo.HTTPRequest{Replayable: true}, next)
+			close(release)
+			delayedErr := <-done
+			if errors.Is(ownerErr, refreshErr) != failed || errors.Is(delayedErr, refreshErr) != failed {
+				t.Fatalf("owner = %v, delayed = %v", ownerErr, delayedErr)
+			}
+			if !failed && (ownerErr != nil || delayedErr != nil) {
+				t.Fatalf("%v, %v", ownerErr, delayedErr)
+			}
+			if refreshes.Load() != 1 {
+				t.Fatalf("refreshes = %d", refreshes.Load())
+			}
+		})
+	}
+}

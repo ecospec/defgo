@@ -423,11 +423,7 @@ func (op *EventStreamOp[In, Event, Err]) OpenMeta(ctx context.Context, client *d
 		stop := context.AfterFunc(streamCtx, func() { opened.Close() })
 		stream.mu.Lock()
 		stream.stop = stop
-		closed := stream.closed
 		stream.mu.Unlock()
-		if closed {
-			stop()
-		}
 		return nil
 	})
 	if err == nil && stream == nil {
@@ -471,9 +467,8 @@ func prepareBody(body any, opts jsonv2.Options) (p preparedBody, err error) {
 		if err = v.Build(w); err != nil {
 			return p, buildFault("multipart build failed", err)
 		}
-		if err = w.Close(); err != nil {
-			return p, buildFault("multipart close failed", err)
-		}
+		// The writer and every part write only to bytes.Buffer, which cannot fail.
+		_ = w.Close()
 		p.data, p.contentType = buf.Bytes(), w.FormDataContentType()
 	default:
 		if err = validate(nil, body); err != nil {

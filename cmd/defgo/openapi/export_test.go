@@ -65,6 +65,13 @@ var hidden = defgo.GET0[Payload, APIError]("hidden", defgo.QuerySpec0[Payload, A
 
 func TestExport(t *testing.T) {
 	dir := exportTestModule(t, exportContracts)
+	sums, err := os.ReadFile("../go.sum")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go.sum"), sums, 0644); err != nil {
+		t.Fatal(err)
+	}
 	out := filepath.Join(t.TempDir(), "nested", "openapi.json")
 	result, err := Export(t.Context(), ExportConfig{Package: dir, Output: out, Title: "Shop \"API\"", Version: "2", Description: "Orders\nAPI", Servers: []string{"https://api.example.com", "https://backup.example.com"}})
 	if err != nil {
@@ -119,6 +126,40 @@ func TestExport(t *testing.T) {
 	model, err := doc.BuildV3Model()
 	if err != nil || model == nil {
 		t.Fatalf("model: %v", err)
+	}
+}
+
+func TestExportGoListErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name, dir string
+		args      []string
+		want      string
+	}{
+		{"invalid JSON", t.TempDir(), []string{"version"}, "decode go [version]"},
+		{"failed command", t.TempDir(), []string{"defgo-invalid-command"}, "unknown command"},
+		{"missing directory", filepath.Join(t.TempDir(), "missing"), []string{"version"}, "no such file or directory"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := exportGoList[exportPackage](t.Context(), tc.dir, tc.args...); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+	if _, err := Export(t.Context(), ExportConfig{Dir: filepath.Join(t.TempDir(), "missing"), Package: "."}); err == nil {
+		t.Fatal("accepted missing package directory")
+	}
+}
+
+func TestExportRequiresLocalExporter(t *testing.T) {
+	dir := exportTestModule(t, `package defgo
+type Request0[O, E any] struct{}
+var Operation = Request0[int, int]{}
+`)
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module github.com/defjs/defgo\ngo 1.27\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Export(t.Context(), ExportConfig{Package: dir}); err == nil || !strings.Contains(err.Error(), "cannot locate local github.com/defjs/defgo/openapiexport") {
+		t.Fatalf("missing exporter: %v", err)
 	}
 }
 

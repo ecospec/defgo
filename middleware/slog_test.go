@@ -424,3 +424,24 @@ func TestHTTPTraceDurations(t *testing.T) {
 		}
 	})
 }
+
+func TestHTTPTraceResolvedURLAndFragment(t *testing.T) {
+	for _, rawURL := range []string{"", "https://example.test/base/feed?keep=visible&token=secret-token#section"} {
+		var b bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&b, nil))
+		_, err := HTTPTraceInterceptor(logger)(t.Context(), &defgo.HTTPRequest{Method: "GET", BaseEndpoint: "https://example.test/base", Path: "/feed", Query: url.Values{"token": {"secret-token"}, "keep": {"visible"}}}, func(context.Context, *defgo.HTTPRequest) (*defgo.HTTPResponse, error) {
+			return &defgo.HTTPResponse{Status: 200, URL: rawURL}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertNoSecrets(t, b.String())
+		want := "https://example.test/base/feed?keep=visible&token=REDACTED"
+		if rawURL != "" {
+			want += "#section"
+		}
+		if got := logRecord(t, &b)["url"]; got != want {
+			t.Fatalf("url = %v; want %s", got, want)
+		}
+	}
+}

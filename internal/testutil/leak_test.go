@@ -1,6 +1,7 @@
 package testutil
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"strings"
@@ -66,4 +67,42 @@ func TestLargeStackSnapshot(t *testing.T) {
 		t.Fatalf("snapshot truncated: found %d of 400 goroutines", count)
 	}
 	AssertNoGoroutineLeaks(t)
+}
+
+type leakReporter struct {
+	testing.TB
+	reports []string
+}
+
+func (r *leakReporter) Errorf(format string, args ...any) {
+	r.reports = append(r.reports, fmt.Sprintf(format, args...))
+}
+
+func TestLeakFailureReport(t *testing.T) {
+	stop, started, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		close(started)
+		<-stop
+	}()
+	<-started
+	defer func() { close(stop); <-done }()
+	reporter := &leakReporter{TB: t}
+	AssertNoGoroutineLeaks(reporter)
+	if len(reporter.reports) != 1 || !strings.Contains(reporter.reports[0], "leaked goroutines:\n") || !strings.Contains(reporter.reports[0], "TestLeakFailureReport.func1") {
+		t.Fatalf("missing leak report: %q", reporter.reports)
+	}
+}
+
+func TestParseLeakedGoroutines(t *testing.T) {
+	leak := "goroutine 7 [chan receive]:\nexample.worker()\n\tworker.go:12\ncreated by testing.tRunner in goroutine 1\n\ttesting.go:1"
+	for _, short := range []string{"", "goroutine 1 [running]:", "goroutine 1 [running]:\ntruncated"} {
+		if got := parseLeakedGoroutines(short); len(got) != 0 {
+			t.Fatalf("short stack classified as leak: %q", got)
+		}
+		got := parseLeakedGoroutines(short + "\n\n" + leak)
+		if len(got) != 1 || got[0] != leak {
+			t.Fatalf("lost full stack after short stack: %q", got)
+		}
+	}
 }
