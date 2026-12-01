@@ -5,5 +5,4 @@ use (
 	./bench
 	./cmd/defgo
 	./oteldefgo
-	./ws
 )

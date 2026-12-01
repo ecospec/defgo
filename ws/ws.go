@@ -13,9 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode"
 
-	"github.com/coder/websocket"
 	"github.com/defjs/defgo"
 	"github.com/defjs/defgo/balancer"
 )
@@ -53,43 +51,6 @@ func (f WSDialerFunc) Dial(ctx context.Context, u string, o DialOptions) (DialRe
 	return f(ctx, u, o)
 }
 
-type coderConn struct{ *websocket.Conn }
-
-func (c coderConn) Read(ctx context.Context) (MessageType, []byte, error) {
-	typ, data, err := c.Conn.Read(ctx)
-	return MessageType(typ), data, err
-}
-func (c coderConn) Write(ctx context.Context, typ MessageType, data []byte) error {
-	return c.Conn.Write(ctx, websocket.MessageType(typ), data)
-}
-func (c coderConn) Close(code int, reason string) error {
-	return c.Conn.Close(websocket.StatusCode(code), reason)
-}
-
-type defaultDialer struct{ client *defgo.Client }
-
-func (d defaultDialer) Dial(ctx context.Context, u string, o DialOptions) (DialResponse, error) {
-	conn, resp, err := websocket.Dial(ctx, u, &websocket.DialOptions{HTTPHeader: o.Headers, Subprotocols: o.Subprotocols, HTTPClient: o.HTTPClient})
-	result := DialResponse{}
-	if resp != nil {
-		result.Status, result.Headers = resp.StatusCode, resp.Header.Clone()
-	}
-	if err != nil {
-		if resp != nil {
-			if resp.Body != nil {
-				_ = defgo.DrainAndClose(resp.Body, d.client.MaxDrainBytes())
-			}
-			return result, defgo.NewFault(defgo.FaultHTTPStatus, "websocket upgrade rejected", err).WithMeta(defgo.ResponseMeta{Status: result.Status, Headers: result.Headers})
-		}
-		return result, networkFault(ctx, err)
-	}
-	if limit := d.client.MaxResponseBytes(); limit > 0 {
-		conn.SetReadLimit(limit)
-	}
-	result.Conn, result.Subprotocol = coderConn{conn}, conn.Subprotocol()
-	return result, nil
-}
-
 type Spec[In, InMsg, OutMsg any] struct {
 	Path                 string
 	Meta                 map[string]any
@@ -120,12 +81,21 @@ type ReconnectInfo struct {
 	Err           error
 }
 type WebSocketOp[In, InMsg, OutMsg any] struct {
+	_          [0]func()
+	_          [0]*In
+	_          [0]*InMsg
+	_          [0]*OutMsg
+	_          struct{}
 	name       string
 	spec       Spec[In, InMsg, OutMsg]
 	template   *defgo.PathTemplate
 	compileErr error
 }
 type WebSocketOp0[InMsg, OutMsg any] struct {
+	_  [0]func()
+	_  [0]*InMsg
+	_  [0]*OutMsg
+	_  struct{}
 	op *WebSocketOp[defgo.NoBody, InMsg, OutMsg]
 }
 
@@ -175,6 +145,30 @@ type connectOptions struct {
 }
 type ConnectOption func(*connectOptions)
 
+// WithClientDialer sets the default dialer for this client and its derived clients.
+func WithClientDialer(d WSDialer) defgo.ClientOption {
+	if isNil(d) {
+		return func(*defgo.Client) {}
+	}
+	return defgo.WithAdapter[WSDialer](d)
+}
+
+// Bind captures a client and defaults; per-call options take precedence.
+func Bind[In, InMsg, OutMsg any](client *defgo.Client, op *WebSocketOp[In, InMsg, OutMsg], defaults ...ConnectOption) func(context.Context, In, ...ConnectOption) (*Session[InMsg, OutMsg], error) {
+	defaults = slices.Clone(defaults)
+	return func(ctx context.Context, in In, opts ...ConnectOption) (*Session[InMsg, OutMsg], error) {
+		return op.Connect(ctx, client, in, slices.Concat(defaults, opts)...)
+	}
+}
+
+// Bind0 captures a client and defaults for an operation without input.
+func Bind0[InMsg, OutMsg any](client *defgo.Client, op *WebSocketOp0[InMsg, OutMsg], defaults ...ConnectOption) func(context.Context, ...ConnectOption) (*Session[InMsg, OutMsg], error) {
+	defaults = slices.Clone(defaults)
+	return func(ctx context.Context, opts ...ConnectOption) (*Session[InMsg, OutMsg], error) {
+		return op.Connect(ctx, client, slices.Concat(defaults, opts)...)
+	}
+}
+
 func WithDialer(d WSDialer) ConnectOption { return func(o *connectOptions) { o.dialer = d } }
 func WithSubprotocols(p ...string) ConnectOption {
 	p = slices.Clone(p)
@@ -212,10 +206,8 @@ func validateProtocols(protocols []string) error {
 		if p == "" || seen[p] {
 			return buildFault("empty or duplicate websocket subprotocol", nil)
 		}
-		for _, r := range p {
-			if unicode.IsSpace(r) || unicode.IsControl(r) {
-				return buildFault("invalid websocket subprotocol", nil)
-			}
+		if !isHTTPToken(p) {
+			return buildFault("invalid websocket subprotocol", nil)
 		}
 		seen[p] = true
 	}
@@ -247,6 +239,9 @@ func (o *WebSocketOp[In, InMsg, OutMsg]) Connect(ctx context.Context, c *defgo.C
 		return nil, err
 	}
 	cfg := connectOptions{dialer: defaultDialer{c}, headers: c.BaseHeaders(), subprotocols: slices.Clone(o.spec.Subprotocols), retry: c.RetryConfig(), incoming: o.spec.MaxIncomingQueueSize, outgoing: o.spec.MaxOutgoingQueueSize, onReconnect: o.spec.OnReconnect}
+	if dialer, ok := defgo.AdapterOf[WSDialer](c); ok {
+		cfg.dialer = dialer
+	}
 	mergeHeaders(cfg.headers, p.Headers)
 	if o.spec.Reconnect != nil {
 		cfg.retry = o.spec.Reconnect
@@ -373,7 +368,7 @@ func networkFault(ctx context.Context, err error) error {
 var errCleanClose = errors.New("websocket closed normally")
 
 func connectionFault(err error) error {
-	if websocket.CloseStatus(err) == websocket.StatusNormalClosure || errors.Is(err, errCleanClose) {
+	if CloseStatus(err) == StatusNormalClosure || errors.Is(err, errCleanClose) {
 		return errCleanClose
 	}
 	if defgo.CodeOf(err) != "" {
@@ -384,7 +379,7 @@ func connectionFault(err error) error {
 func pickCode(err error, policy *defgo.RetryOptions, status int) balancer.PickFaultCode {
 	switch defgo.CodeOf(err) {
 	case defgo.FaultNetUnreachable:
-		if code := websocket.CloseStatus(err); code == websocket.StatusServiceRestart || code == websocket.StatusTryAgainLater {
+		if code := CloseStatus(err); code == StatusServiceRestart || code == StatusTryAgainLater {
 			return balancer.PickFaultUnavailable
 		}
 		return balancer.PickFaultUnreachable

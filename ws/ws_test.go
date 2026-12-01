@@ -19,7 +19,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/coder/websocket"
 	"github.com/defjs/defgo"
 	"github.com/defjs/defgo/balancer"
 )
@@ -198,7 +197,7 @@ func TestRealTypedRoundTrip(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests <- r.Clone(r.Context())
 		w.Header().Set("X-Upgrade", "accepted")
-		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"chat"}})
+		conn, err := acceptTestSocket(t, w, r, "chat")
 		if err != nil {
 			return
 		}
@@ -219,7 +218,7 @@ func TestRealTypedRoundTrip(t *testing.T) {
 			return
 		}
 		_ = conn.Write(r.Context(), typ, data)
-		_ = conn.Close(websocket.StatusNormalClosure, "")
+		_ = conn.Close(StatusNormalClosure, "")
 	}))
 	t.Cleanup(server.Close)
 	client := defgo.NewClient(defgo.WithEndpoint(server.URL+"/api"), defgo.WithHeaders(http.Header{"X-Base": {"base"}}), defgo.WithRetry(defgo.RetryOptions{NoRetries: true, AttemptTimeout: time.Second}))
@@ -291,7 +290,7 @@ func heartbeat() HeartbeatConfig[wireMessage, wireMessage] {
 func heartbeatServer(t *testing.T, blackhole bool) *httptest.Server {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := websocket.Accept(w, r, nil)
+		conn, err := acceptTestSocket(t, w, r, "")
 		if err != nil {
 			return
 		}
@@ -304,10 +303,10 @@ func heartbeatServer(t *testing.T, blackhole bool) *httptest.Server {
 			if blackhole {
 				continue
 			}
-			if err = conn.Write(r.Context(), websocket.MessageText, []byte(`{"type":"pong"}`)); err != nil {
+			if err = conn.Write(r.Context(), MessageText, []byte(`{"type":"pong"}`)); err != nil {
 				return
 			}
-			if err = conn.Write(r.Context(), websocket.MessageText, []byte(`{"type":"chat","text":"hi"}`)); err != nil {
+			if err = conn.Write(r.Context(), MessageText, []byte(`{"type":"chat","text":"hi"}`)); err != nil {
 				return
 			}
 		}
@@ -564,7 +563,7 @@ func TestInterceptorsReconnectAndContext(t *testing.T) {
 	}
 	t.Cleanup(func() { s.Close() })
 	r1 := await(t, seen)
-	a.fail(websocket.CloseError{Code: websocket.StatusServiceRestart})
+	a.fail(CloseError{Code: StatusServiceRestart})
 	await(t, event)
 	r2 := await(t, seen)
 	if r1.BaseEndpoint != "http://one.test/base" || r2.BaseEndpoint != "http://two.test/base" || r1.Path != "/socket" || r1.Attempt != 1 || r2.Attempt != 2 || r1.CorrelationID == "" || r1.CorrelationID != r2.CorrelationID || operations.Load() != 1 {
@@ -631,7 +630,7 @@ func TestRealHTTPUpgradeRetry(t *testing.T) {
 					http.Error(w, "busy", status)
 					return
 				}
-				conn, err := websocket.Accept(w, r, nil)
+				conn, err := acceptTestSocket(t, w, r, "")
 				if err != nil {
 					return
 				}
@@ -668,13 +667,13 @@ func TestRealTLSAndReadLimit(t *testing.T) {
 	assertNoGoroutineLeaks(t)
 	payload := strings.Repeat("x", 64<<10)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := websocket.Accept(w, r, nil)
+		conn, err := acceptTestSocket(t, w, r, "")
 		if err != nil {
 			return
 		}
 		defer conn.CloseNow()
-		_ = conn.Write(r.Context(), websocket.MessageText, []byte(payload))
-		_ = conn.Close(websocket.StatusNormalClosure, "")
+		_ = conn.Write(r.Context(), MessageText, []byte(payload))
+		_ = conn.Close(StatusNormalClosure, "")
 	}))
 	t.Cleanup(server.Close)
 	c := defgo.NewClient(defgo.WithEndpoint(server.URL), defgo.WithTransport(server.Client().Transport))
@@ -747,7 +746,7 @@ func TestIterationAndCancellation(t *testing.T) {
 				}
 			case "clean-drain", "error-drain":
 				if mode == "clean-drain" {
-					f.fail(websocket.CloseError{Code: 1000})
+					f.fail(CloseError{Code: 1000})
 				} else {
 					f.fail(io.EOF)
 				}
@@ -807,7 +806,7 @@ func TestDecodeAndValidation(t *testing.T) {
 	for _, text := range []string{`{"value":`, `{"value":"no"}`, `{"value":-1}`, `{"value":2}`} {
 		f.message(text)
 	}
-	f.fail(websocket.CloseError{Code: 1000})
+	f.fail(CloseError{Code: 1000})
 	codes := []defgo.FaultCode{defgo.FaultResDecodeFailed, defgo.FaultResStructMismatch, defgo.FaultResStructMismatch, ""}
 	n := 0
 	for msg, err := range s.Messages() {
@@ -919,7 +918,7 @@ func TestConnectValidation(t *testing.T) {
 	}
 }
 func TestPhysicalConnectionAccounting(t *testing.T) {
-	for _, code := range []websocket.StatusCode{1000, 1001, 1006, 1012, 1013} {
+	for _, code := range []StatusCode{1000, 1001, 1006, 1012, 1013} {
 		t.Run(strconv.Itoa(int(code)), func(t *testing.T) {
 			assertNoGoroutineLeaks(t)
 			a, b := newFake(), newFake()
@@ -962,7 +961,7 @@ func TestPhysicalConnectionAccounting(t *testing.T) {
 				t.Error(events)
 			}
 			mu.Unlock()
-			a.fail(websocket.CloseError{Code: code})
+			a.fail(CloseError{Code: code})
 			if code == 1000 {
 				await(t, s.done)
 			} else {
@@ -1284,4 +1283,127 @@ func TestInterceptorFailureAfterDialClosesSocket(t *testing.T) {
 	_, err := DefineWebSocket0[string, string]("panic", Spec0[string, string]{}).Connect(testContext(t), c, WithDialer(fakeDialer(f)))
 	requireCode(t, err, defgo.FaultExtInterceptorFailed)
 	await(t, f.closed)
+}
+
+func TestClientDialerPrecedenceAndIsolation(t *testing.T) {
+	assertNoGoroutineLeaks(t)
+	var calls []string
+	dialer := func(name string) WSDialer {
+		return WSDialerFunc(func(context.Context, string, DialOptions) (DialResponse, error) {
+			calls = append(calls, name)
+			return DialResponse{Conn: newFake(), Status: 101}, nil
+		})
+	}
+	base := defgo.NewClient(defgo.WithEndpoint("http://example.test"), WithClientDialer(dialer("base")))
+	child := base.With(WithClientDialer(dialer("child")))
+	generic := base.With(defgo.WithAdapter[WSDialer](dialer("generic")))
+	op := DefineWebSocket0[string, string]("adapters", Spec0[string, string]{})
+	for _, tc := range []struct {
+		client *defgo.Client
+		opts   []ConnectOption
+		want   string
+	}{
+		{base, nil, "base"}, {child, nil, "child"}, {base, nil, "base"}, {generic, nil, "generic"},
+		{child, []ConnectOption{WithDialer(dialer("call"))}, "call"},
+		{base.With(WithClientDialer(nil)), nil, "base"},
+		{base.With(WithClientDialer(WSDialerFunc(nil))), nil, "base"},
+	} {
+		s, err := op.Connect(testContext(t), tc.client, tc.opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Close()
+		if calls[len(calls)-1] != tc.want {
+			t.Fatal(calls)
+		}
+	}
+	for _, d := range []WSDialer{nil, WSDialerFunc(nil)} {
+		_, err := op.Connect(testContext(t), base, WithDialer(d))
+		requireCode(t, err, defgo.FaultReqBuildFailed)
+	}
+	// Both nil forms preserve the real default engine when no adapter exists.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := acceptTestSocket(t, w, r, "")
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.CloseNow()
+		_, _, _ = conn.Read(r.Context())
+	}))
+	t.Cleanup(server.Close)
+	for _, d := range []WSDialer{nil, WSDialerFunc(nil)} {
+		client := defgo.NewClient(defgo.WithEndpoint(server.URL), WithClientDialer(d))
+		s, err := op.Connect(testContext(t), client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := s.Info().Conn.(*rfc6455Conn); !ok {
+			t.Fatal("default engine not selected")
+		}
+		s.Close()
+	}
+}
+
+func TestBindDefaultsAndOverrides(t *testing.T) {
+	assertNoGoroutineLeaks(t)
+	var seen []DialOptions
+	d := WSDialerFunc(func(_ context.Context, _ string, o DialOptions) (DialResponse, error) {
+		seen = append(seen, o)
+		return DialResponse{Conn: newFake(), Status: 101}, nil
+	})
+	client := defgo.NewClient(defgo.WithEndpoint("http://example.test"), WithClientDialer(d))
+	defaults := []ConnectOption{WithHeaders(http.Header{"X-Bind": {"default"}}), WithSubprotocols("default")}
+	op := DefineWebSocket[int, string, string]("input", Spec[int, string, string]{Path: "/:id", Builder: func(in int) (defgo.WSPlacement, error) {
+		return defgo.WSPlacement{Path: map[string]string{"id": strconv.Itoa(in)}}, nil
+	}})
+	bound := Bind(client, op, defaults...)
+	bound0 := Bind0(client, DefineWebSocket0[string, string]("zero", Spec0[string, string]{}), defaults...)
+	defaults[0] = WithHeaders(http.Header{"X-Bind": {"mutated"}})
+	defaults[1] = WithSubprotocols("mutated")
+	for _, override := range []bool{false, true, false} {
+		var opts []ConnectOption
+		want := "default"
+		if override {
+			want = "call"
+			opts = []ConnectOption{WithHeaders(http.Header{"X-Bind": {"call"}}), WithSubprotocols("call")}
+		}
+		s, err := bound(testContext(t), 42, opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasSuffix(s.Info().URL, "/42") {
+			t.Fatal(s.Info().URL)
+		}
+		s.Close()
+		s, err = bound0(testContext(t), opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Close()
+		for _, got := range seen[len(seen)-2:] {
+			if got.Headers.Get("X-Bind") != want || !slices.Equal(got.Subprotocols, []string{want}) {
+				t.Fatalf("%+v want %s", got, want)
+			}
+		}
+	}
+	// Per-call dialers override bound defaults, which override the client adapter.
+	defaultConn, callConn := newFake(), newFake()
+	withDefault := Bind0(client, DefineWebSocket0[string, string]("dialer", Spec0[string, string]{}), WithDialer(fakeDialer(defaultConn)))
+	s, err := withDefault(testContext(t), WithDialer(fakeDialer(callConn)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Info().Conn != callConn {
+		t.Fatal("per-call dialer did not override default")
+	}
+	s.Close()
+	s, err = withDefault(testContext(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Info().Conn != defaultConn {
+		t.Fatal("bound dialer did not override client")
+	}
+	s.Close()
 }
