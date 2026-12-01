@@ -1,0 +1,43 @@
+openapi: 3.1.0
+info: {title: Modern, version: '1'}
+paths:
+  /stream:
+    get:
+      operationId: watch
+      responses:
+        '200': {description: stream, content: {text/event-stream: {schema: {type: string}}}}
+components:
+  schemas:
+    Data:
+      type: object
+      properties:
+        maybe: {type: [string, 'null']}
+        fixed: {const: ready}
+        count: {anyOf: [{type: integer, format: int64}, {type: 'null'}]}
+        when: {type: string, format: date-time}
+        tuple: {type: array, prefixItems: [{type: string}, {type: integer}], items: false}
+        score: {type: number, exclusiveMinimum: 1.5, exclusiveMaximum: 9.5}
+        flexible: {type: [string, integer, 'null']}
+        truth: {const: true}
+        zero: {const: 0}
+        nothing: {const: null}
+    CategoryNode:
+      type: object
+      required: [parent, children, meta]
+      properties:
+        parent: {$ref: '#/components/schemas/CategoryNode'}
+        children: {type: array, items: {$ref: '#/components/schemas/CategoryNode'}}
+        meta: {type: object, additionalProperties: {$ref: '#/components/schemas/CategoryNode'}}
+    Tree:
+      type: object
+      required: [children]
+      properties:
+        children: {type: array, items: {$ref: '#/components/schemas/Tree'}}
+    A:
+      type: object
+      required: [b]
+      properties: {b: {$ref: '#/components/schemas/B'}}
+    B:
+      type: object
+      required: [a]
+      properties: {a: {$ref: '#/components/schemas/A'}}

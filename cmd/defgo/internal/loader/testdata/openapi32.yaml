@@ -1,0 +1,48 @@
+openapi: 3.2.0
+info: {title: Future, version: '1'}
+paths:
+  /events:
+    get:
+      operationId: events
+      responses:
+        '200':
+          description: stream
+          content:
+            text/event-stream:
+              schema: {type: string}
+              itemSchema:
+                oneOf:
+                  - {$ref: '#/components/schemas/Created'}
+                  - {$ref: '#/components/schemas/Deleted'}
+                discriminator:
+                  propertyName: type
+                  mapping: {created: '#/components/schemas/Created', deleted: '#/components/schemas/Deleted'}
+  /search:
+    additionalOperations:
+      QUERY:
+        operationId: search
+        parameters:
+          - name: filter
+            in: querystring
+            required: true
+            content:
+              application/x-www-form-urlencoded:
+                schema: {type: object, properties: {q: {type: string}}}
+        responses: {'204': {description: ok}}
+  /unsupported:
+    query:
+      operationId: badSearch
+      parameters:
+        - {name: filter, in: querystring, content: {application/json: {schema: {type: object}}}}
+      responses: {'204': {description: ok}}
+  /mixed:
+    get:
+      operationId: mixedSearch
+      parameters:
+        - {name: q, in: query, schema: {type: string}}
+        - {name: filter, in: querystring, content: {application/x-www-form-urlencoded: {schema: {type: object}}}}
+      responses: {'204': {description: ok}}
+components:
+  schemas:
+    Created: {type: object, properties: {type: {const: created}, id: {type: string}}}
+    Deleted: {type: object, properties: {type: {const: deleted}, id: {type: string}}}
