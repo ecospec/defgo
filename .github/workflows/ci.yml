@@ -13,7 +13,22 @@ jobs:
   guardrails:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s dotglob nullglob
+          rm -rf ./*
+          git init --object-format=sha256
+          if [ -n "${GH_TOKEN:-}" ]; then
+            git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\r\n')" \
+              fetch --no-tags --depth=1 "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" "+${GITHUB_SHA}:refs/remotes/origin/ci"
+          else
+            git fetch --no-tags --depth=1 "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" "+${GITHUB_SHA}:refs/remotes/origin/ci"
+          fi
+          git checkout -qf FETCH_HEAD
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27'
@@ -83,7 +98,22 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s dotglob nullglob
+          rm -rf ./*
+          git init --object-format=sha256
+          if [ -n "${GH_TOKEN:-}" ]; then
+            git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\r\n')" \
+              fetch --no-tags --depth=1 "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" "+${GITHUB_SHA}:refs/remotes/origin/ci"
+          else
+            git fetch --no-tags --depth=1 "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" "+${GITHUB_SHA}:refs/remotes/origin/ci"
+          fi
+          git checkout -qf FETCH_HEAD
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27'
@@ -176,7 +206,22 @@ jobs:
   fuzz:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s dotglob nullglob
+          rm -rf ./*
+          git init --object-format=sha256
+          if [ -n "${GH_TOKEN:-}" ]; then
+            git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\r\n')" \
+              fetch --no-tags --depth=1 "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" "+${GITHUB_SHA}:refs/remotes/origin/ci"
+          else
+            git fetch --no-tags --depth=1 "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" "+${GITHUB_SHA}:refs/remotes/origin/ci"
+          fi
+          git checkout -qf FETCH_HEAD
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27'
