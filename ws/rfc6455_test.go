@@ -808,7 +808,7 @@ func TestDialNilContextAndEmptyToken(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "nil Context") {
 		t.Fatalf("nil context: %v", err)
 	}
-	if isHTTPToken("") {
+	if internalwire.ValidToken("") {
 		t.Fatal("empty token accepted")
 	}
 }

@@ -2,19 +2,20 @@ package main
 
 import (
 	"bytes"
+	"encoding/json/jsontext"
 	"fmt"
+	"go/ast"
+	"go/format"
 	"go/parser"
 	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
-
-	"github.com/ecospec/defgo/cmd/defgo/internal/diag"
-	"github.com/ecospec/defgo/cmd/defgo/internal/params"
 )
 
 func TestGeneratedSDK(t *testing.T) {
@@ -26,12 +27,12 @@ func TestGeneratedSDK(t *testing.T) {
 		name, path, test string
 		strict           bool
 	}{
-		{"swagger", "internal/loader/testdata/swagger.yaml", "testdata/swagger_test.txt", false},
+		{"swagger", "testdata/swagger.yaml", "testdata/swagger_test.txt", false},
 		{"orders", "testdata/orders.yaml", "testdata/orders_test.txt", true},
 		{"llm", "testdata/llm.yaml", "testdata/llm_test.txt", true},
-		{"oas31", "internal/loader/testdata/openapi31.yaml", "", true},
-		{"m31_orders", "internal/loader/testdata/openapi30.yaml", "", true},
-		{"m31_future", "internal/loader/testdata/openapi32.yaml", "", false},
+		{"oas31", "testdata/openapi31.yaml", "", true},
+		{"m31_orders", "testdata/openapi30.yaml", "", true},
+		{"m31_future", "testdata/openapi32.yaml", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -59,17 +60,17 @@ func TestGeneratedSDK(t *testing.T) {
 				}
 				assertRedLines(t, file.Name, file.Content)
 			}
-			hasDiag := func(code diag.Code) bool {
-				return slices.ContainsFunc(result.Diagnostics, func(d diag.Diagnostic) bool { return d.Code == code })
+			hasDiag := func(code diagCode) bool {
+				return slices.ContainsFunc(result.Diagnostics, func(d diagnostic) bool { return d.Code == code })
 			}
 			switch tc.name {
 			case "orders", "swagger":
-				if !hasDiag(diag.CLI_UNSUPPORTED_PARAM_STYLE) {
-					t.Fatalf("%s expected %s warning, got %v", tc.name, diag.CLI_UNSUPPORTED_PARAM_STYLE, result.Diagnostics)
+				if !hasDiag(CLI_UNSUPPORTED_PARAM_STYLE) {
+					t.Fatalf("%s expected %s warning, got %v", tc.name, CLI_UNSUPPORTED_PARAM_STYLE, result.Diagnostics)
 				}
 			case "llm":
-				if !hasDiag(diag.CLI_UNSUPPORTED_QUERYSTRING_PARAM) {
-					t.Fatalf("%s expected %s warning, got %v", tc.name, diag.CLI_UNSUPPORTED_QUERYSTRING_PARAM, result.Diagnostics)
+				if !hasDiag(CLI_UNSUPPORTED_QUERYSTRING_PARAM) {
+					t.Fatalf("%s expected %s warning, got %v", tc.name, CLI_UNSUPPORTED_QUERYSTRING_PARAM, result.Diagnostics)
 				}
 			}
 			writeTestFile(t, dir, "go.mod", fmt.Sprintf("module example.com/e2esdk\n\ngo 1.27\n\nrequire github.com/ecospec/defgo v0.0.0\nreplace github.com/ecospec/defgo => %s\n", strconv.Quote(root)))
@@ -161,7 +162,7 @@ func TestMethods(t *testing.T){
 `)
 	for _, method := range []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "QUERY", "TRACE"} {
 		for _, hasInput := range []bool{false, true} {
-			name := "Call" + params.GoName(method)
+			name := "Call" + goName(method)
 			if !hasInput {
 				name += "Empty"
 			}
@@ -217,5 +218,141 @@ func TestMethods(t *testing.T){
 			t.Fatalf("go %v: %v\n%s", args, err, output)
 		}
 		t.Log(string(output))
+	}
+}
+
+func TestEmitFixtures(t *testing.T) {
+	for _, name := range []string{"swagger", "openapi30", "openapi31", "openapi32"} {
+		t.Run(name, func(t *testing.T) {
+			bundle, ds, fatal := loadAndLower(t.Context(), genConfig{
+				Input:            "testdata/" + name + ".yaml",
+				StrictRequired:   true,
+				ErrorStrategy:    errorStrategyUnion,
+				Mixed2xxStrategy: mixed2xxSplit,
+			})
+			if bundle == nil || fatal {
+				t.Fatal(ds)
+			}
+			first, err := emit(bundle, "sdk")
+			if err != nil {
+				t.Fatal(err)
+			}
+			second, err := emit(bundle, "sdk")
+			if err != nil || !reflect.DeepEqual(first, second) {
+				t.Fatal("nondeterministic", err)
+			}
+			for _, file := range first {
+				formatted, err := format.Source(file.Content)
+				if err != nil || !bytes.Equal(formatted, file.Content) {
+					t.Fatal(file.Name, err)
+				}
+			}
+		})
+	}
+}
+
+func TestEmittedSchemaEdgeCodecs(t *testing.T) {
+	text := &schemaDecl{Kind: kindScalar, GoTypeHint: "string"}
+	flag := &schemaDecl{Name: "Flag", ComponentName: "Flag", Kind: kindAlias, Alias: &schemaDecl{Kind: kindScalar, GoTypeHint: "bool"}}
+	wide := &schemaDecl{Name: "Wide", Kind: kindObject, StrictRequired: true, Additional: text}
+	for i := range 65 {
+		key := fmt.Sprintf("f%d", i)
+		wide.Fields = append(wide.Fields, objectField{GoName: fmt.Sprintf("F%d", i), WireName: key, Required: true, Schema: text})
+		wide.RequiredKeys = append(wide.RequiredKeys, key)
+	}
+	wide.RequiredKeys = append(wide.RequiredKeys, "extra")
+	required := &schemaDecl{Name: "Required", Kind: kindObject, StrictRequired: true, RequiredKeys: []string{"name"}, Fields: []objectField{{GoName: "Name", WireName: "name", Required: true, Schema: text}}}
+	plain := &schemaDecl{Name: "Plain", Kind: kindObject, Fields: []objectField{{GoName: "Note", WireName: "note", Required: true, Schema: text}}}
+	joined := &schemaDecl{Name: "Joined", Kind: kindIntersection, Members: []intersectionMember{{Schema: required, PointerPromoted: true}, {Schema: plain}}}
+	union := &schemaDecl{Name: "Choice", Kind: kindUnion, Variants: []unionVariant{
+		{Schema: &schemaDecl{Kind: kindScalar, GoTypeHint: "int64"}},
+		{Schema: &schemaDecl{Kind: kindArray, Element: text}},
+		{Schema: &schemaDecl{Kind: kindMap, Element: text}},
+		{Schema: flag},
+	}}
+	tagged := &schemaDecl{Name: "Tagged", Kind: kindObject, Fields: []objectField{{GoName: "Tick", WireName: "back`tick", Required: true, Schema: text}}}
+	enum := &schemaDecl{Name: "Number", Kind: kindEnum, EnumValues: []enumMember{{GoName: "Number", Num: true, Raw: jsontext.Value("1")}, {GoName: "Null", Raw: jsontext.Value("null")}}}
+	files, err := emit(&irBundle{Schemas: []*schemaDecl{flag, wide, required, plain, joined, union, tagged, enum, {Name: "Unknown"}}}, "sdk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	files = append(files, generatedFile{Name: "go.mod", Content: []byte("module example.com/emitted\ngo 1.27\n")}, generatedFile{Name: "codecs_test.go", Content: []byte(`package sdk
+import (
+ jsonv2 "encoding/json/v2"
+ "fmt"
+ "reflect"
+ "strings"
+ "testing"
+)
+func TestWideRequired(t *testing.T) {
+ values := map[string]string{"extra":"required", "unknown":"retained"}
+ for i := range 65 {values[fmt.Sprintf("f%d",i)]="present"}
+ raw,err:=jsonv2.Marshal(values);if err!=nil{t.Fatal(err)}
+ var value Wide
+ if err:=jsonv2.Unmarshal(raw,&value);err!=nil{t.Fatal(err)}
+ if value.F64!="present" || !reflect.DeepEqual(value.AdditionalProperties,map[string]string{"extra":"required","unknown":"retained"}){t.Fatalf("%+v",value)}
+ for _,key:=range []string{"f64","extra"} {
+  delete(values,key);raw,err=jsonv2.Marshal(values);if err!=nil{t.Fatal(err)}
+  if err:=jsonv2.Unmarshal(raw,&value);err==nil||!strings.Contains(err.Error(),key){t.Fatalf("missing %s: %v",key,err)}
+  values[key]="present"
+ }
+}
+func TestUnionWrappers(t *testing.T) {
+ for _,tc:=range []struct{raw string;want any}{{"42",ChoiceCase1{Value:42}},{"[\"x\"]",ChoiceCase2{Value:[]string{"x"}}},{"{\"a\":\"x\"}",ChoiceCase3{Value:map[string]string{"a":"x"}}},{"true",ChoiceCase4{Value:true}}} {
+  var value Choice
+  if err:=jsonv2.Unmarshal([]byte(tc.raw),&value);err!=nil{t.Fatal(err)}
+  if !reflect.DeepEqual(value.Value,tc.want){t.Fatalf("got %#v, want %#v",value.Value,tc.want)}
+  raw,err:=jsonv2.Marshal(value);if err!=nil||string(raw)!=tc.raw{t.Fatalf("round trip: %s, %v",raw,err)}
+ }
+}
+func TestIntersectionAndTags(t *testing.T) {
+ var value Joined
+ if err:=jsonv2.Unmarshal([]byte("{\"name\":\"ok\",\"note\":\"n\"}"),&value);err!=nil{t.Fatal(err)}
+ if value.Required==nil||value.Name!="ok"||value.Note!="n"{t.Fatalf("%+v",value)}
+ raw,err:=jsonv2.Marshal(value);if err!=nil{t.Fatal(err)}
+ var fields map[string]string
+ if err:=jsonv2.Unmarshal(raw,&fields);err!=nil||!reflect.DeepEqual(fields,map[string]string{"name":"ok","note":"n"}){t.Fatalf("%s, %v",raw,err)}
+ tag:=reflect.TypeFor[Tagged]().Field(0).Tag.Get("json")
+ if tag!="back"+string(rune(96))+"tick"{t.Fatalf("tag escaping: %q",tag)}
+ if Number2!=1{t.Fatal(Number2)}
+}
+`)})
+	for _, file := range files {
+		if err := os.WriteFile(filepath.Join(dir, file.Name), file.Content, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.CommandContext(t.Context(), "go", "test", "-count=1", ".")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("generated codecs: %v\n%s", err, output)
+	}
+}
+
+func TestDocsAndTags(t *testing.T) {
+	d := &schemaDecl{Name: "Record", FileKey: "shared", Kind: kindObject, Description: "Record describes a thing.", Fields: []objectField{{GoName: "When", WireName: "when", Required: true, Description: "When the thing happened.", Constraints: []string{"format: date-time"}, Schema: &schemaDecl{Kind: kindScalar, GoTypeHint: "time.Time"}}}}
+	files, err := emit(&irBundle{Schemas: []*schemaDecl{d}}, "sdk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := parser.ParseFile(token.NewFileSet(), "", files[0].Content, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, decl := range f.Decls {
+		if gen, ok := decl.(*ast.GenDecl); ok && gen.Tok == token.TYPE {
+			if gen.Doc == nil || !strings.Contains(gen.Doc.Text(), "Record describes") {
+				t.Fatal("missing type doc")
+			}
+			field := gen.Specs[0].(*ast.TypeSpec).Type.(*ast.StructType).Fields.List[0]
+			if field.Doc == nil || !strings.Contains(field.Doc.Text(), "Remarks: OpenAPI constraints") {
+				t.Fatalf("field doc misplaced: %s", files[0].Content)
+			}
+			if field.Tag.Value != "`json:\"when\"`" {
+				t.Fatal(field.Tag.Value)
+			}
+		}
 	}
 }

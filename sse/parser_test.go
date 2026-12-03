@@ -49,6 +49,10 @@ func TestParserWHATWG(t *testing.T) {
 		{"reset event without data", "event: custom\n\ndata: x\n\n", []RawEvent{{Event: "message", Data: "x"}}, ""},
 		{"retry", "retry: 123\n\ndata: a\n\nretry: +1\nretry: １\nretry: 1x\nretry:\ndata: b\n\nretry: 0\ndata: c\n\n", []RawEvent{{Event: "message", Data: "a", Retry: 123 * time.Millisecond, HasRetry: true}, {Event: "message", Data: "b", Retry: 123 * time.Millisecond, HasRetry: true}, {Event: "message", Data: "c", HasRetry: true}}, ""},
 		{"retry overflow", "retry: 999999999999999999999999999999999999\ndata: x\n\n", []RawEvent{{Event: "message", Data: "x", Retry: time.Duration(math.MaxInt64/int64(time.Millisecond)) * time.Millisecond, HasRetry: true}}, ""},
+		{"invalid utf8", "data: a\xffb\n\n", []RawEvent{{Event: "message", Data: "a\ufffdb"}}, ""},
+		{"split utf8 and long unknown", "longunknown: x\nlongunknown\ndata: café\n\n", []RawEvent{{Event: "message", Data: "café"}}, ""},
+		{"leading newline before BOM", "\n\xef\xbb\xbfdata: ignored\n\ndata: kept\n\n", []RawEvent{{Event: "message", Data: "kept"}}, ""},
+		{"BOM only first line", "\xef\xbb\xbf\n\ndata: kept\n\n", []RawEvent{{Event: "message", Data: "kept"}}, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -115,4 +119,52 @@ func TestParserLimitsAndErrors(t *testing.T) {
 	if defaultMaxBufferSize != 64*1024 {
 		t.Fatal("wrong default")
 	}
+
+	// Data + non-nil error returned on the same Read delivers complete events before error.
+	r = newReader(dataWithErrReader{data: []byte("data: ok\n\ndata: tail"), err: sentinel}, 0)
+	if ev, err := r.next(); err != nil || ev.Data != "ok" {
+		t.Fatalf("got %+v %v", ev, err)
+	}
+	if _, err := r.next(); !errors.Is(err, sentinel) {
+		t.Fatalf("expected sentinel, got %v", err)
+	}
+
+	// 100 consecutive empty (0, nil) reads yield io.ErrNoProgress.
+	r = newReader(&emptyReadsReader{empty: 100}, 0)
+	if _, err := r.next(); !errors.Is(err, io.ErrNoProgress) {
+		t.Fatalf("expected ErrNoProgress, got %v", err)
+	}
+	// Fewer than 100 empty reads recover cleanly once data arrives.
+	r = newReader(&emptyReadsReader{empty: 3, data: "data: recovered\n\n"}, 0)
+	if ev, err := r.next(); err != nil || ev.Data != "recovered" {
+		t.Fatalf("got %+v %v", ev, err)
+	}
+}
+
+type dataWithErrReader struct {
+	data []byte
+	err  error
+}
+
+func (r dataWithErrReader) Read(p []byte) (int, error) {
+	n := copy(p, r.data)
+	return n, r.err
+}
+
+type emptyReadsReader struct {
+	empty int
+	data  string
+}
+
+func (r *emptyReadsReader) Read(p []byte) (int, error) {
+	if r.empty > 0 {
+		r.empty--
+		return 0, nil
+	}
+	if r.data == "" {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
 }

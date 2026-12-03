@@ -1,155 +1,261 @@
 package sse
 
 import (
-	"bufio"
 	"bytes"
+	"cmp"
 	"fmt"
 	"io"
 	"math"
-	"strings"
+	"slices"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ecospec/defgo"
 )
 
 const defaultMaxBufferSize = 64 * 1024
 
+var errBufferFault = fmt.Errorf("%w: SSE buffer limit exceeded", defgo.ErrBodyTooLarge)
+
 // RawEvent is a parsed SSE event before decoding by an EventMux.
 type RawEvent struct {
-	ID       string
-	Event    string
-	Data     string
-	Retry    time.Duration
-	HasRetry bool
+	ID, Event, Data string
+	Retry           time.Duration
+	HasRetry        bool
 }
 
-// reader parses one SSE connection. It is consumed by a single goroutine.
 type reader struct {
-	onID                     func(string)
-	input                    *bufio.Reader
-	max                      int
-	first                    bool
-	skipLF                   bool
-	lastID, pendingID, event string
-	data                     []byte
-	hasData                  bool
-	retry                    time.Duration
-	hasRetry                 bool
-	terminal                 error
+	onID                                                 func([]byte)
+	src                                                  io.Reader
+	buf                                                  [4096]byte
+	pos, end, max                                        int
+	eofErr                                               error
+	first, skipLF, hasData, hasRetry, bufValid, bufHasCR bool
+	event, prevEv                                        string
+	data, lineBuf, lastID, pendingID                     []byte
+	retry                                                time.Duration
+	terminal                                             error
 }
 
 func newReader(r io.Reader, maxBufferSize int) *reader {
 	if maxBufferSize <= 0 {
 		maxBufferSize = defaultMaxBufferSize
 	}
-	return &reader{input: bufio.NewReader(r), max: maxBufferSize, first: true}
+	return &reader{src: r, max: maxBufferSize, first: true}
 }
 
-func (r *reader) lastEventID() string { return r.lastID }
+func (r *reader) lastEventID() string { return string(r.lastID) }
 
-func bufferFault() error {
-	return fmt.Errorf("%w: SSE buffer limit exceeded", defgo.ErrBodyTooLarge)
+func (r *reader) setID(id string) {
+	if id != "" {
+		r.lastID = append(r.lastID[:0], id...)
+		r.pendingID = append(r.pendingID[:0], id...)
+	}
 }
 
-func (r *reader) line() (string, error) {
-	var line []byte
-	for {
-		b, err := r.input.ReadByte()
+func (r *reader) refill() error {
+	if r.eofErr != nil {
+		r.pos, r.end = 0, 0
+		return r.eofErr
+	}
+	for range 100 {
+		n, err := r.src.Read(r.buf[:])
+		if n > 0 {
+			chunk := r.buf[:n]
+			r.pos, r.end, r.eofErr = 0, n, err
+			r.bufValid = utf8.Valid(chunk)
+			r.bufHasCR = bytes.IndexByte(chunk, '\r') >= 0
+			return nil
+		}
 		if err != nil {
-			return "", err
+			r.pos, r.end = 0, 0
+			return err
 		}
-		if r.skipLF {
+	}
+	r.pos, r.end = 0, 0
+	return io.ErrNoProgress
+}
+
+func (r *reader) readLine() ([]byte, bool, error) {
+	r.lineBuf = r.lineBuf[:0]
+	lineValid := true
+	for {
+		if r.pos == r.end {
+			if err := r.refill(); err != nil {
+				return nil, false, err
+			}
+		}
+		avail := r.buf[r.pos:r.end]
+		if r.skipLF && avail[0] == '\n' {
 			r.skipLF = false
-			if b == '\n' {
-				continue
+			r.pos++
+			continue
+		}
+		r.skipLF = false
+		nl := bytes.IndexByte(avail, '\n')
+		if r.bufHasCR {
+			scan := avail
+			if nl >= 0 {
+				scan = avail[:nl]
+			}
+			if cr := bytes.IndexByte(scan, '\r'); cr >= 0 {
+				nl, r.skipLF = cr, true
 			}
 		}
-		if b == '\r' || b == '\n' {
-			r.skipLF = b == '\r'
-			if r.first {
-				line = bytes.TrimPrefix(line, []byte{0xef, 0xbb, 0xbf})
-				r.first = false
-			}
-			return string(bytes.Runes(line)), nil
+		n := len(avail)
+		if nl >= 0 {
+			n = nl
 		}
-		if len(line) >= r.max {
-			return "", bufferFault()
+		if len(r.lineBuf)+n > r.max {
+			return nil, false, errBufferFault
 		}
-		line = append(line, b)
+		if nl < 0 {
+			lineValid = lineValid && r.bufValid
+			r.lineBuf = append(r.lineBuf, avail...)
+			r.pos = r.end
+			continue
+		}
+		r.pos += n + 1
+		if len(r.lineBuf) == 0 {
+			return avail[:n], r.bufValid, nil
+		}
+		r.lineBuf = append(r.lineBuf, avail[:n]...)
+		return r.lineBuf, lineValid && r.bufValid, nil
 	}
 }
 
 func (r *reader) next() (RawEvent, error) {
+	ev, err := r.nextRaw()
+	if err == nil {
+		ev.ID, ev.Data = string(r.lastID), string(r.data)
+	}
+	return ev, err
+}
+
+func findColon(line []byte) int {
+	limit := min(len(line), 8)
+	for i := range limit {
+		if line[i] == ':' {
+			return i
+		}
+	}
+	if len(line) > 8 {
+		return findColonSlow(line)
+	}
+	return -1
+}
+
+func findColonSlow(line []byte) int {
+	if j := bytes.IndexByte(line[8:], ':'); j >= 0 {
+		return 8 + j
+	}
+	return -1
+}
+
+func hasNUL(b []byte) bool {
+	if len(b) <= 8 {
+		return slices.Contains(b, 0)
+	}
+	return bytes.IndexByte(b, 0) >= 0
+}
+
+func (r *reader) nextRaw() (RawEvent, error) {
+	if r.terminal != nil {
+		return RawEvent{}, r.terminal
+	}
+	r.data = r.data[:0]
 	for {
-		if r.terminal != nil {
-			return RawEvent{}, r.terminal
-		}
-		line, err := r.line()
-		if err != nil {
-			r.terminal = err
-			return RawEvent{}, err
-		}
-		if line == "" {
-			r.lastID = r.pendingID
-			if r.onID != nil {
-				r.onID(r.lastID)
+		var line []byte
+		var valid bool
+		if r.pos < r.end && !r.skipLF && !r.bufHasCR {
+			avail := r.buf[r.pos:r.end]
+			if avail[0] == '\n' {
+				r.pos++
+				r.first = false
+				goto emptyLine
 			}
-			raw := RawEvent{ID: r.lastID, Event: r.event, Data: string(r.data), Retry: r.retry, HasRetry: r.hasRetry}
-			if raw.Event == "" {
-				raw.Event = "message"
+			if nl := bytes.IndexByte(avail, '\n'); nl >= 0 && nl <= r.max {
+				r.pos += nl + 1
+				line, valid = avail[:nl], r.bufValid
+				goto parseLine
 			}
-			emit := r.hasData
-			r.data, r.hasData, r.event = r.data[:0], false, ""
-			if emit {
-				return raw, nil
+		}
+		{
+			var err error
+			if line, valid, err = r.readLine(); err != nil {
+				r.terminal = err
+				return RawEvent{}, err
+			}
+		}
+	parseLine:
+		if r.first {
+			r.first = false
+			if len(line) >= 3 && line[0] == 0xef && line[1] == 0xbb && line[2] == 0xbf {
+				line = line[3:]
+			}
+		}
+		if len(line) > 0 {
+			if line[0] == ':' {
+				continue
+			}
+			if !valid && !utf8.Valid(line) {
+				line = []byte(string(bytes.Runes(line)))
+			}
+			var field, value []byte
+			if colon := findColon(line); colon > 0 {
+				field, value = line[:colon], line[colon+1:]
+				if len(value) > 0 && value[0] == ' ' {
+					value = value[1:]
+				}
+			} else {
+				field = line
+			}
+			switch string(field) {
+			case "data":
+				if rem := r.max - len(r.data); len(value) > rem || (r.hasData && len(value) == rem) {
+					r.terminal = errBufferFault
+					return RawEvent{}, r.terminal
+				}
+				if r.hasData {
+					r.data = append(r.data, '\n')
+				}
+				r.data, r.hasData = append(r.data, value...), true
+			case "event":
+				if string(value) != r.prevEv {
+					r.prevEv = string(value)
+				}
+				r.event = r.prevEv
+			case "id":
+				if !hasNUL(value) {
+					r.pendingID = append(r.pendingID[:0], value...)
+				}
+			case "retry":
+				const maxMS = math.MaxInt64 / int64(time.Millisecond)
+				var ms int64
+				for _, c := range value {
+					if c < '0' || c > '9' {
+						ms = -1
+						break
+					}
+					ms = min(maxMS, ms*10+int64(c-'0'))
+				}
+				if len(value) > 0 && ms >= 0 {
+					r.retry, r.hasRetry = time.Duration(ms)*time.Millisecond, true
+				}
 			}
 			continue
 		}
-		field, value, _ := strings.Cut(line, ":")
-		value = strings.TrimPrefix(value, " ")
-		switch field {
-		case "data":
-			extra := len(value)
-			if r.hasData {
-				extra++
+	emptyLine:
+		if !bytes.Equal(r.pendingID, r.lastID) {
+			r.lastID = append(r.lastID[:0], r.pendingID...)
+			if r.onID != nil {
+				r.onID(r.lastID)
 			}
-			if extra > r.max-len(r.data) {
-				r.terminal = bufferFault()
-				return RawEvent{}, r.terminal
-			}
-			if r.hasData {
-				r.data = append(r.data, '\n')
-			}
-			r.data = append(r.data, value...)
-			r.hasData = true
-		case "event":
-			r.event = value
-		case "id":
-			if !strings.ContainsRune(value, '\x00') {
-				r.pendingID = value
-			}
-		case "retry":
-			if value == "" {
-				continue
-			}
-			const maxMS = int64(math.MaxInt64) / int64(time.Millisecond)
-			var ms int64
-			valid := true
-			for i := range len(value) {
-				if value[i] < '0' || value[i] > '9' {
-					valid = false
-					break
-				}
-				digit := int64(value[i] - '0')
-				if ms > (maxMS-digit)/10 {
-					ms = maxMS
-				} else {
-					ms = ms*10 + digit
-				}
-			}
-			if valid {
-				r.retry, r.hasRetry = time.Duration(ms)*time.Millisecond, true
-			}
+		}
+		ev, emit := cmp.Or(r.event, "message"), r.hasData
+		r.hasData, r.event = false, ""
+		if emit {
+			return RawEvent{Event: ev, Retry: r.retry, HasRetry: r.hasRetry}, nil
 		}
 	}
 }

@@ -3,13 +3,13 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/ecospec/defgo/cmd/defgo/internal/fssync"
 )
 
 const minimal = "openapi: 3.1.0\ninfo: {title: Test, version: '1'}\npaths: {'/ping': {get: {operationId: ping, responses: {'204': {description: ok}}}}}\n"
@@ -67,7 +67,7 @@ max-bytes: 4096
 			}
 			cfg.Package = "changed"
 			result, err = generate(t.Context(), cfg)
-			if _, ok := errors.AsType[*fssync.DriftError](err); !ok || len(result.Sync.Drifted) != 1 {
+			if _, ok := errors.AsType[*driftError](err); !ok || len(result.Sync.Drifted) != 1 {
 				t.Fatal(result, err)
 			}
 		})
@@ -122,5 +122,73 @@ func TestInvalidConfigAndGeneration(t *testing.T) {
 	}
 	if _, err := generate(nil, genConfig{}); err == nil {
 		t.Fatal("nil context")
+	}
+}
+
+func TestDiagnostic(t *testing.T) {
+	d := diagnostic{Code: CLI_OPENAPI_INVALID, Severity: severityError, Message: "bad schema", Location: "#/x", Pos: sourcePos{File: "api.yaml", Line: 7, Column: 3}}
+	want := "api.yaml:7:3 #/x: error CLI_OPENAPI_INVALID: bad schema"
+	if d.String() != want || d.Error() != want {
+		t.Fatalf("got %q", d.String())
+	}
+	d.Pos = sourcePos{}
+	d.Location = ""
+	if d.String() != "error CLI_OPENAPI_INVALID: bad schema" {
+		t.Fatal(d.String())
+	}
+	w := diagnostic{Code: CLI_UNSUPPORTED_PARAM_STYLE, Severity: severityWarning, Message: "unsupported style"}
+	if w.String() != "warning CLI_UNSUPPORTED_PARAM_STYLE: unsupported style" {
+		t.Fatal(w.String())
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestGenerateHooksAndLoweringFailure(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	writeTestFile(t, dir, "config.yaml", "input: api.yaml\noutput: sdk\n")
+
+	t.Run("absPath error", func(t *testing.T) {
+		oldAbs := absPath
+		defer func() { absPath = oldAbs }()
+		absPath = func(string) (string, error) { return "", errors.New("abs failed") }
+		if _, err := loadConfig(cfgPath); err == nil || !strings.Contains(err.Error(), "abs failed") {
+			t.Fatalf("loadConfig abs error = %v", err)
+		}
+	})
+
+	nanSpec := minimal + "components:\n  schemas:\n    NonFinite: {const: .nan}\n"
+	res, err := generate(t.Context(), genConfig{Inline: []byte(nanSpec), Output: dir})
+	if err == nil || !strings.Contains(err.Error(), "OpenAPI lowering failed") || len(res.Diagnostics) == 0 {
+		t.Fatalf("lowering error = %+v, %v", res, err)
+	}
+
+	t.Run("emitFiles error", func(t *testing.T) {
+		oldEmit := emitFiles
+		defer func() { emitFiles = oldEmit }()
+		emitFiles = func(*irBundle, string) ([]generatedFile, error) { return nil, errors.New("emit failed") }
+		if _, err := generate(t.Context(), genConfig{Inline: []byte(minimal), Output: dir}); err == nil || !strings.Contains(err.Error(), "emit failed") {
+			t.Fatalf("emit hook error = %v", err)
+		}
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	_, err = generate(ctx, genConfig{
+		Input:  "http://spec.example.test/api.yaml",
+		Output: dir,
+		RoundTripper: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+			cancel()
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(minimal)),
+			}, nil
+		}),
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("post-emit canceled ctx error = %v", err)
 	}
 }

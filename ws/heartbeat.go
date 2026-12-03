@@ -1,109 +1,71 @@
 package ws
 
 import (
+	"cmp"
 	"errors"
-	"fmt"
 	"sync"
 	"time"
 )
 
+// HeartbeatConfig configures application-level keepalive frames and ACK matching.
 type HeartbeatConfig[InMsg, OutMsg any] struct {
-	Interval time.Duration
-	Timeout  time.Duration
-	Message  func() OutMsg
-	IsAck    func(InMsg) bool
+	Interval, Timeout time.Duration
+	Message           func() OutMsg
+	IsAck             func(InMsg) bool
+}
+type heartbeatState struct {
+	mu      sync.Mutex
+	timer   *time.Timer
+	gen     uint64
+	waiting bool
 }
 
 func (h *HeartbeatConfig[InMsg, OutMsg]) normalize() error {
-	if h.Message == nil || h.IsAck == nil || h.Interval < 0 || h.Timeout < 0 {
+	if h.Interval, h.Timeout = cmp.Or(h.Interval, 30*time.Second), cmp.Or(h.Timeout, 10*time.Second); h.Message == nil || h.IsAck == nil || h.Interval < 0 || h.Timeout < 0 {
 		return errors.New("ws: invalid websocket heartbeat")
-	}
-	if h.Interval == 0 {
-		h.Interval = 30 * time.Second
-	}
-	if h.Timeout == 0 {
-		h.Timeout = 10 * time.Second
 	}
 	return nil
 }
-func (s *Session[InMsg, OutMsg]) isAck(msg InMsg) (ack bool, err error) {
-	defer recoverError(&err)
-	return s.heartbeat.IsAck(msg), nil
-}
-func (s *Session[InMsg, OutMsg]) ping() (f frame, err error) {
-	defer recoverError(&err)
-	f, err = s.encode(s.heartbeat.Message())
-	if err != nil {
-		err = fmt.Errorf("ws: heartbeat encoding failed: %w", err)
-	}
-	return f, err
-}
-
-type heartbeatState struct {
-	mu         sync.Mutex
-	timer      *time.Timer
-	generation uint64
-	waiting    bool
-	callbacks  sync.WaitGroup
-}
-
 func (h *heartbeatState) ack() {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.waiting = false
-	if h.timer != nil && h.timer.Stop() {
-		h.callbacks.Done()
+	if h.mu.Lock(); h.timer != nil {
+		h.timer.Stop()
 	}
-	h.timer = nil
-}
-func (h *heartbeatState) arm(p *activeConn, timeout time.Duration) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.waiting = true
-	h.generation++
-	generation := h.generation
-	h.callbacks.Add(1)
-	h.timer = time.AfterFunc(timeout, func() {
-		defer h.callbacks.Done()
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		if h.waiting && h.generation == generation {
-			p.cancel(errors.New("ws: websocket heartbeat timeout"))
-		}
-	})
+	h.waiting, h.timer = false, nil
+	h.mu.Unlock()
 }
 func (s *Session[InMsg, OutMsg]) heartbeatLoop(p *activeConn, h *heartbeatState) {
 	ticker := time.NewTicker(s.heartbeat.Interval)
-	defer ticker.Stop()
-	defer func() { h.ack(); h.callbacks.Wait() }()
-	for {
+	defer func() { ticker.Stop(); h.ack() }()
+	for p.ctx.Err() == nil {
 		select {
 		case <-p.ctx.Done():
 			return
 		case <-ticker.C:
-			h.mu.Lock()
-			waiting := h.waiting
-			h.mu.Unlock()
-			if waiting {
-				continue
-			}
-			f, err := s.ping()
-			if err != nil {
-				p.cancel(err)
-				return
-			}
-			p.writeMu.Lock()
-			if p.ctx.Err() != nil {
-				p.writeMu.Unlock()
-				return
-			}
-			// Arm before writing; readLoop disarms immediately, even while Write is blocked.
-			h.arm(p, s.heartbeat.Timeout)
-			err = p.write(p.ctx, f)
-			p.writeMu.Unlock()
-			if err != nil {
-				p.cancel(connectionErr(err))
-				return
+			if h.mu.Lock(); !h.waiting {
+				h.mu.Unlock()
+				f, err := s.ping()
+				if err == nil {
+					if p.writeMu.Lock(); p.ctx.Err() == nil {
+						h.mu.Lock()
+						h.waiting, h.gen = true, h.gen+1
+						gen := h.gen
+						h.timer = time.AfterFunc(s.heartbeat.Timeout, func() {
+							if h.mu.Lock(); h.waiting && h.gen == gen {
+								p.cancel(errors.New("ws: websocket heartbeat timeout"))
+							}
+							h.mu.Unlock()
+						})
+						h.mu.Unlock()
+						err = p.write(p.ctx, f)
+					}
+					p.writeMu.Unlock()
+				}
+				if err != nil {
+					p.cancel(connectionErr(err))
+					return
+				}
+			} else {
+				h.mu.Unlock()
 			}
 		}
 	}

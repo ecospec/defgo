@@ -127,8 +127,12 @@ func TestClientRuntimeBridgeAndDefaults(t *testing.T) {
 		t.Fatal("expected custom Transport")
 	}
 	cr := wire.ExtractClient(c)
-	if cr == nil || len(cr.Endpoints) != 1 || cr.Retry == nil || len(cr.Middleware) != 1 || len(cr.AttemptMiddleware) != 1 {
-		t.Fatalf("unexpected ClientRuntime: %+v", cr)
+	if cr == nil || cr != c.rt || wire.ExtractClient(c) != cr || len(cr.Endpoints) != 1 || cr.Retry == nil || len(cr.Middleware) != 1 || len(cr.AttemptMiddleware) != 1 {
+		t.Fatalf("unexpected cached ClientRuntime: %+v", cr)
+	}
+	derived := c.With(WithEndpoints("http://two"))
+	if dcr := wire.ExtractClient(derived); dcr == nil || dcr == cr || len(dcr.Endpoints) != 2 {
+		t.Fatalf("derived ClientRuntime should be isolated and cached: %+v", dcr)
 	}
 	if cfg := cr.Retry.Budget; cfg == nil || !cfg.Disabled || cfg.PercentCanRetry != .5 || cfg.MinRetriesPerSecond != 3 || cfg.TTL != time.Second || cfg.Now != nil || cr.RetryBudget != c.budget {
 		t.Fatalf("unexpected runtime retry budget: %+v", cfg)

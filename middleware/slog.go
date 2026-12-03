@@ -1,8 +1,11 @@
 package middleware
 
 import (
+	"cmp"
+	"crypto/tls"
 	"errors"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
@@ -13,131 +16,109 @@ import (
 	"time"
 
 	"github.com/ecospec/defgo"
+	"github.com/ecospec/defgo/internal/wire"
 )
 
 type slogOptions struct {
-	level, errorLevel                    slog.Level
-	sensitiveHeaders, sensitiveQueryKeys []string
-	includeHeaders, includeMeta          bool
+	level, errorLevel           slog.Level
+	headers, queryKeys          map[string]struct{}
+	includeHeaders, includeMeta bool
 }
-
-// SlogOption configures Slog and HTTPTrace middlewares.
 type SlogOption func(*slogOptions)
 
-// WithSlogLevel overrides the log level used for successful calls.
-func WithSlogLevel(level slog.Level) SlogOption {
-	return func(o *slogOptions) { o.level = level }
-}
-
-// WithSlogErrorLevel overrides the log level used when an error occurs.
+func WithSlogLevel(level slog.Level) SlogOption { return func(o *slogOptions) { o.level = level } }
 func WithSlogErrorLevel(level slog.Level) SlogOption {
 	return func(o *slogOptions) { o.errorLevel = level }
 }
-
-// WithSlogSensitiveHeaders appends extra header names whose values are redacted.
-func WithSlogSensitiveHeaders(keys ...string) SlogOption {
-	keys = slices.Clone(keys)
-	return func(o *slogOptions) { o.sensitiveHeaders = append(o.sensitiveHeaders, keys...) }
-}
-
-// WithSlogSensitiveQueryKeys appends extra query parameter keys whose values are redacted.
-func WithSlogSensitiveQueryKeys(keys ...string) SlogOption {
-	keys = slices.Clone(keys)
-	return func(o *slogOptions) { o.sensitiveQueryKeys = append(o.sensitiveQueryKeys, keys...) }
-}
-
-// WithSlogIncludeHeaders controls whether redacted request headers are included in HTTPTrace logs.
-func WithSlogIncludeHeaders(include bool) SlogOption {
-	return func(o *slogOptions) { o.includeHeaders = include }
-}
-
-// WithSlogIncludeMeta controls whether redacted CallInfo.Meta fields are included in Slog logs.
-func WithSlogIncludeMeta(include bool) SlogOption {
-	return func(o *slogOptions) { o.includeMeta = include }
-}
-
-func newSlogOptions(opts []SlogOption) slogOptions {
-	o := slogOptions{
-		level:          slog.LevelInfo,
-		errorLevel:     slog.LevelError,
-		includeHeaders: true,
-		includeMeta:    true,
+func WithSlogIncludeHeaders(b bool) SlogOption             { return func(o *slogOptions) { o.includeHeaders = b } }
+func WithSlogIncludeMeta(b bool) SlogOption                { return func(o *slogOptions) { o.includeMeta = b } }
+func WithSlogSensitiveHeaders(keys ...string) SlogOption   { return lowerKeysOpt(true, keys) }
+func WithSlogSensitiveQueryKeys(keys ...string) SlogOption { return lowerKeysOpt(false, keys) }
+func lowerKeysOpt(hdr bool, keys []string) SlogOption {
+	set := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		set[strings.ToLower(k)] = struct{}{}
 	}
+	return func(o *slogOptions) {
+		dst := &o.queryKeys
+		if hdr {
+			dst = &o.headers
+		}
+		if *dst == nil {
+			*dst = make(map[string]struct{}, len(set))
+		}
+		maps.Copy(*dst, set)
+	}
+}
+func Slog(logger *slog.Logger, opts ...SlogOption) defgo.Middleware {
+	return makeSlog(logger, opts, false)
+}
+func HTTPTrace(logger *slog.Logger, opts ...SlogOption) defgo.Middleware {
+	return makeSlog(logger, opts, true)
+}
+func makeSlog(logger *slog.Logger, opts []SlogOption, traceAttempt bool) defgo.Middleware {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	o := slogOptions{level: slog.LevelInfo, errorLevel: slog.LevelError, includeHeaders: true, includeMeta: true}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&o)
 		}
 	}
-	return o
-}
-
-// Slog returns an outer logical middleware logging one structured record per
-// operation call with redacted URLs, query parameters, and CallInfo metadata.
-func Slog(logger *slog.Logger, opts ...SlogOption) defgo.Middleware {
-	if logger == nil {
-		logger = slog.Default()
-	}
-	o := newSlogOptions(opts)
 	return func(next http.RoundTripper) http.RoundTripper {
 		return defgo.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
-			start := time.Now()
-			resp, err := next.RoundTrip(req)
-			duration := time.Since(start)
-			level := o.level
+			ctx := req.Context()
+			okEnabled := logger.Enabled(ctx, o.level)
+			if !okEnabled && !logger.Enabled(ctx, o.errorLevel) {
+				return next.RoundTrip(req)
+			}
+			start, callReq := time.Now(), req
+			var trace *slogTrace
+			if traceAttempt {
+				trace = slogTracePool.Get().(*slogTrace)
+				defer releaseSlogTrace(trace)
+				callReq = req.Clone(httptrace.WithClientTrace(ctx, &trace.ct))
+			}
+			resp, err := next.RoundTrip(callReq)
+			dur, level, enabled := time.Since(start), o.level, okEnabled
 			if err != nil {
 				level = o.errorLevel
+				enabled = (o.level == o.errorLevel && okEnabled) || logger.Enabled(ctx, o.errorLevel)
 			}
-			ctx := req.Context()
-			if !logger.Enabled(ctx, level) {
+			if !enabled {
 				return resp, err
 			}
-			info, _ := defgo.CallInfoFromContext(ctx)
+			info, _ := wire.PeekCallInfo(ctx)
 			path := info.Path
 			if path == "" && req.URL != nil {
 				path = req.URL.Path
 			}
-			method := info.Method
-			if method == "" {
-				method = req.Method
-			}
-			attrs := []slog.Attr{
-				slog.Duration("duration", duration),
-				slog.String("path", o.redactURL(path)),
-			}
-			if info.Kind != "" {
-				attrs = append(attrs, slog.String("kind", info.Kind))
-			}
-			if opName := slogOperationName(info.Meta); opName != "" {
-				attrs = append(attrs, slog.String("operation", opName))
-			}
-			if method != "" {
-				attrs = append(attrs, slog.String("method", method))
-			}
-			if info.CorrelationID != "" {
-				attrs = append(attrs, slog.String("correlation_id", info.CorrelationID))
-			}
-			status := 0
-			endpoint := info.Endpoint
-			rawURL := ""
+			status, attempt, endpoint, rawURL, msg, method, kind, op := 0, info.Attempt, info.Endpoint, "", "defgo.http.attempt", req.Method, "", ""
 			if resp != nil {
 				status = resp.StatusCode
 				if resp.Request != nil && resp.Request.URL != nil {
 					rawURL = resp.Request.URL.String()
 				}
 			}
-			attempt := info.Attempt
-			if httpErr, ok := errors.AsType[*defgo.HTTPError](err); ok {
-				if httpErr.StatusCode > 0 {
-					status = httpErr.StatusCode
+			if traceAttempt {
+				if rawURL == "" && req.URL != nil {
+					rawURL = req.URL.String()
 				}
-				if httpErr.Attempt > 0 {
-					attempt = httpErr.Attempt
+			} else {
+				msg, method, kind = "defgo.operation", cmp.Or(info.Method, req.Method), info.Kind
+				if op, _ = info.Meta["name"].(string); op == "" {
+					op, _ = info.Meta["operationId"].(string)
 				}
-				if httpErr.Endpoint != "" {
-					endpoint = httpErr.Endpoint
+				if he, ok := errors.AsType[*defgo.HTTPError](err); ok {
+					status, attempt, endpoint, rawURL = cmp.Or(he.StatusCode, status), cmp.Or(he.Attempt, attempt), cmp.Or(he.Endpoint, endpoint), cmp.Or(he.URL, rawURL)
 				}
-				if httpErr.URL != "" {
-					rawURL = httpErr.URL
+			}
+			var buf [12]slog.Attr
+			attrs := append(buf[:0], slog.Duration("duration", dur), slog.String("path", o.redactURL(path)))
+			for _, kv := range [6][2]string{{"kind", kind}, {"operation", op}, {"method", method}, {"correlation_id", info.CorrelationID}, {"endpoint", o.redactURL(endpoint)}, {"url", o.redactURL(rawURL)}} {
+				if kv[1] != "" {
+					attrs = append(attrs, slog.String(kv[0], kv[1]))
 				}
 			}
 			if status > 0 {
@@ -146,223 +127,161 @@ func Slog(logger *slog.Logger, opts ...SlogOption) defgo.Middleware {
 			if attempt > 0 {
 				attrs = append(attrs, slog.Int("attempt", attempt))
 			}
-			if endpoint != "" {
-				attrs = append(attrs, slog.String("endpoint", o.redactURL(endpoint)))
-			}
-			if rawURL != "" {
-				attrs = append(attrs, slog.String("url", o.redactURL(rawURL)))
-			}
-			if o.includeMeta && len(info.Meta) > 0 {
+			if traceAttempt {
+				if o.includeHeaders && len(req.Header) > 0 {
+					attrs = append(attrs, o.headerAttrs(req.Header))
+				}
+				attrs = append(attrs, o.traceAttrs(trace))
+			} else if o.includeMeta && len(info.Meta) > 0 {
 				attrs = append(attrs, slog.Attr{Key: "meta", Value: o.metaValue(info.Meta, 0)})
 			}
-			attrs = o.appendError(attrs, err)
-			logger.LogAttrs(ctx, level, "defgo.operation", attrs...)
-			return resp, err
-		})
-	}
-}
-
-// HTTPTrace returns an attempt-level middleware attaching net/http/httptrace
-// client phase timings and logging each transport attempt with redacted credentials.
-func HTTPTrace(logger *slog.Logger, opts ...SlogOption) defgo.Middleware {
-	if logger == nil {
-		logger = slog.Default()
-	}
-	o := newSlogOptions(opts)
-	return func(next http.RoundTripper) http.RoundTripper {
-		return defgo.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
-			start := time.Now()
-			trace, snapshot := newSlogTrace()
-			tracedReq := req.Clone(httptrace.WithClientTrace(req.Context(), trace))
-			resp, err := next.RoundTrip(tracedReq)
-			duration := time.Since(start)
-			level := o.level
 			if err != nil {
-				level = o.errorLevel
+				attrs = append(attrs, slog.String("error", o.redactText(err.Error())))
 			}
-			ctx := req.Context()
-			if !logger.Enabled(ctx, level) {
-				return resp, err
-			}
-			attrs := []slog.Attr{slog.Duration("duration", duration)}
-			info, _ := defgo.CallInfoFromContext(ctx)
-			rawURL := ""
-			if req.URL != nil {
-				rawURL = req.URL.String()
-			}
-			if resp != nil && resp.Request != nil && resp.Request.URL != nil {
-				rawURL = resp.Request.URL.String()
-			}
-			path := info.Path
-			if path == "" && req.URL != nil {
-				path = req.URL.Path
-			}
-			attrs = append(attrs, slog.String("method", req.Method), slog.String("path", o.redactURL(path)))
-			if info.Attempt > 0 {
-				attrs = append(attrs, slog.Int("attempt", info.Attempt))
-			}
-			if info.CorrelationID != "" {
-				attrs = append(attrs, slog.String("correlation_id", info.CorrelationID))
-			}
-			if info.Endpoint != "" {
-				attrs = append(attrs, slog.String("endpoint", o.redactURL(info.Endpoint)))
-			}
-			if rawURL != "" {
-				attrs = append(attrs, slog.String("url", o.redactURL(rawURL)))
-			}
-			if o.includeHeaders && len(req.Header) > 0 {
-				attrs = append(attrs, o.headerAttrs(req.Header))
-			}
-			if resp != nil {
-				attrs = append(attrs, slog.Int("status", resp.StatusCode))
-			}
-			attrs = append(attrs, o.traceAttrs(snapshot()))
-			attrs = o.appendError(attrs, err)
-			logger.LogAttrs(ctx, level, "defgo.http.attempt", attrs...)
+			logger.LogAttrs(ctx, level, msg, attrs...)
 			return resp, err
 		})
 	}
 }
 
-func slogOperationName(meta map[string]any) string {
-	for _, key := range []string{"name", "operationId"} {
-		if name, ok := meta[key].(string); ok && name != "" {
-			return name
+var sensitiveKeys = map[string]bool{"token": true, "bearer": true, "jwt": true, "key": true, "apikey": true, "secret": true, "password": true, "passwd": true, "pwd": true, "pass": true, "auth": true, "authorization": true, "sig": true, "signature": true, "cookie": true, "set-cookie": true, "awsaccesskeyid": true, "x-amz-credential": true, "x-goog-credential": true}
+
+func slogSensitiveKey(key string, a, b map[string]struct{}) bool {
+	if strings.ContainsAny(key, "%+") {
+		if decoded, err := url.QueryUnescape(key); err == nil {
+			key = decoded
 		}
 	}
-	return ""
-}
-
-func (o slogOptions) appendError(attrs []slog.Attr, err error) []slog.Attr {
-	if err != nil {
-		attrs = append(attrs, slog.String("error", o.redactText(err.Error())))
-	}
-	return attrs
-}
-
-func slogSensitiveKey(key string, extra []string) bool {
-	if decoded, err := url.QueryUnescape(key); err == nil {
-		key = decoded
-	}
 	key = strings.ToLower(key)
-	switch key {
-	case "token", "bearer", "jwt", "key", "apikey", "secret", "password", "passwd", "pwd", "pass", "auth", "authorization", "sig", "signature", "cookie", "set-cookie", "awsaccesskeyid", "x-amz-credential", "x-goog-credential":
+	if _, ok := a[key]; ok {
 		return true
 	}
-	for _, suffix := range []string{"_token", "-token", "_secret", "-secret", "_key", "-key", "_sig", "-sig", "_signature", "-signature", "_auth", "-auth", "_password", "-password"} {
-		if strings.HasSuffix(key, suffix) {
+	if _, ok := b[key]; ok || sensitiveKeys[key] {
+		return true
+	}
+	if i := strings.LastIndexAny(key, "_-"); i >= 0 {
+		switch key[i+1:] {
+		case "token", "secret", "key", "sig", "signature", "auth", "password":
 			return true
 		}
 	}
-	return slices.ContainsFunc(extra, func(k string) bool { return strings.EqualFold(key, k) })
+	return false
 }
-
-func (o slogOptions) redactQuery(raw string) string {
-	var out strings.Builder
-	for len(raw) > 0 {
-		end := strings.IndexAny(raw, "&;")
-		if end < 0 {
-			end = len(raw)
-		}
-		part := raw[:end]
-		key, _, _ := strings.Cut(part, "=")
-		if slogSensitiveKey(key, o.sensitiveQueryKeys) {
-			out.WriteString(key + "=REDACTED")
-		} else {
-			out.WriteString(o.redactText(part))
-		}
-		if end == len(raw) {
-			break
-		}
-		out.WriteByte(raw[end])
-		raw = raw[end+1:]
-	}
-	return out.String()
+func appendSpan(b []byte, s string, flushed, start, end int, repA, repB string) ([]byte, int) {
+	b = append(b, s[flushed:start]...)
+	b = append(b, repA...)
+	b = append(b, repB...)
+	return b, end
 }
-
 func (o slogOptions) redactURL(raw string) string {
-	// Work on the original spelling so malformed escapes cannot bypass redaction.
-	var out strings.Builder
+	if strings.IndexByte(raw, '?') < 0 && (strings.IndexByte(raw, '@') < 0 || !strings.Contains(raw, "//")) {
+		return raw
+	}
+	head, tail, hasQ := strings.Cut(raw, "?")
+	var stack [256]byte
+	b := stack[:0]
+	flushed := 0
+	if strings.IndexByte(head, '@') >= 0 {
+		for off := 0; off < len(head); {
+			rel := strings.Index(head[off:], "//")
+			if rel < 0 {
+				break
+			}
+			authStart, end := off+rel+2, len(head)
+			if i := strings.IndexAny(head[authStart:], "/#"); i >= 0 {
+				end = authStart + i
+			}
+			if _, host, ok := strings.CutLast(head[authStart:end], "@"); ok {
+				b, flushed = appendSpan(b, raw, flushed, authStart, end, "REDACTED:REDACTED@", host)
+			}
+			off = end
+		}
+	}
+	if hasQ {
+		qEnd := len(raw)
+		if frag := strings.IndexByte(tail, '#'); frag >= 0 {
+			qEnd = len(head) + 1 + frag
+		}
+		for i := len(head) + 1; i < qEnd; {
+			end := qEnd
+			if sep := strings.IndexAny(raw[i:qEnd], "&;"); sep >= 0 {
+				end = i + sep
+			}
+			part := raw[i:end]
+			if key, _, _ := strings.Cut(part, "="); slogSensitiveKey(key, o.queryKeys, nil) {
+				b, flushed = appendSpan(b, raw, flushed, i, end, key, "=REDACTED")
+			} else if rep := o.redactText(part); rep != part {
+				b, flushed = appendSpan(b, raw, flushed, i, end, rep, "")
+			}
+			i = end + 1
+		}
+	}
+	if flushed == 0 {
+		return raw
+	}
+	b = append(b, raw[flushed:]...)
+	return string(b)
+}
+func isSchemeChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '.' || c == '-'
+}
+func (o slogOptions) redactText(text string) string {
+	if !strings.Contains(text, "//") || (strings.IndexByte(text, '@') < 0 && strings.IndexByte(text, '?') < 0) {
+		return text
+	}
+	var stack [256]byte
+	b := stack[:0]
+	flushed, off := 0, 0
 	for {
-		start := strings.Index(raw, "//")
-		if start < 0 {
-			out.WriteString(raw)
+		rel := strings.Index(text[off:], "//")
+		if rel < 0 {
 			break
 		}
-		out.WriteString(raw[:start+2])
-		raw = raw[start+2:]
-		end := strings.IndexAny(raw, "/?#")
-		if end < 0 {
-			end = len(raw)
-		}
-		authority := raw[:end]
-		if _, host, ok := strings.CutLast(authority, "@"); ok {
-			authority = "REDACTED:REDACTED@" + host
-		}
-		out.WriteString(authority)
-		raw = raw[end:]
-	}
-	raw, fragment, hasFragment := strings.Cut(out.String(), "#")
-	base, query, hasQuery := strings.Cut(raw, "?")
-	if hasQuery {
-		base += "?" + o.redactQuery(query)
-	}
-	if hasFragment {
-		base += "#" + fragment
-	}
-	return base
-}
-
-func (o slogOptions) redactText(text string) string {
-	var out strings.Builder
-	for {
-		start := strings.Index(text, "//")
-		if start < 0 {
-			out.WriteString(text)
-			return out.String()
-		}
-		if start > 0 && text[start-1] == ':' {
-			start--
-			for start > 0 && strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-", rune(text[start-1])) {
-				start--
+		start, end := off+rel, len(text)
+		if start > off && text[start-1] == ':' {
+			for start--; start > off && isSchemeChar(text[start-1]); start-- {
 			}
 		}
-		end := start + strings.Index(text[start:], "//") + 2
-		for end < len(text) && !strings.ContainsRune(" \t\r\n\"'<>`", rune(text[end])) {
-			end++
+		if i := strings.IndexAny(text[off+rel+2:], " \t\r\n\"'<>`"); i >= 0 {
+			end = off + rel + 2 + i
 		}
-		out.WriteString(text[:start])
-		out.WriteString(o.redactURL(text[start:end]))
-		text = text[end:]
+		if start == 0 && end == len(text) {
+			return o.redactURL(text)
+		}
+		if rep := o.redactURL(text[start:end]); rep != text[start:end] {
+			b, flushed = appendSpan(b, text, flushed, start, end, rep, "")
+		}
+		off = end
 	}
+	if flushed == 0 {
+		return text
+	}
+	b = append(b, text[flushed:]...)
+	return string(b)
 }
-
 func (o slogOptions) headerAttrs(headers http.Header) slog.Attr {
 	attrs := make([]slog.Attr, 0, len(headers))
 	for key, values := range headers {
-		sensitive := slogSensitiveKey(key, o.sensitiveHeaders)
-		for _, part := range []string{"key", "token", "secret", "signature", "auth"} {
-			sensitive = sensitive || strings.Contains(strings.ToLower(key), part)
+		low, val := strings.ToLower(key), "REDACTED"
+		if !slogSensitiveKey(low, o.headers, nil) && !strings.Contains(low, "key") && !strings.Contains(low, "token") &&
+			!strings.Contains(low, "secret") && !strings.Contains(low, "signature") && !strings.Contains(low, "auth") {
+			val = o.redactText(strings.Join(values, ", "))
 		}
-		value := "REDACTED"
-		if !sensitive {
-			value = o.redactText(strings.Join(values, ", "))
-		}
-		attrs = append(attrs, slog.String(key, value))
+		attrs = append(attrs, slog.String(key, val))
 	}
 	return slog.GroupAttrs("headers", attrs...)
 }
-
 func (o slogOptions) metaValue(value any, depth int) slog.Value {
-	// Redact beyond eight levels to bound cycles.
 	if depth >= 8 {
 		return slog.StringValue("REDACTED")
 	}
 	switch v := value.(type) {
+	case string:
+		return slog.StringValue(o.redactText(v))
 	case map[string]any:
 		attrs := make([]slog.Attr, 0, len(v))
-		for key, item := range v {
-			attrs = append(attrs, o.metaAttr(key, item, depth+1))
+		for k, item := range v {
+			attrs = append(attrs, o.metaAttr(k, item, depth+1))
 		}
 		return slog.GroupValue(attrs...)
 	case []any:
@@ -372,11 +291,11 @@ func (o slogOptions) metaValue(value any, depth int) slog.Value {
 		}
 		return slog.GroupValue(attrs...)
 	case []string:
-		values := slices.Clone(v)
-		for i := range values {
-			values[i] = o.redactText(values[i])
+		vals := slices.Clone(v)
+		for i := range vals {
+			vals[i] = o.redactText(vals[i])
 		}
-		return slog.AnyValue(values)
+		return slog.AnyValue(vals)
 	}
 	v := slog.AnyValue(value).Resolve()
 	switch v.Kind() {
@@ -384,23 +303,19 @@ func (o slogOptions) metaValue(value any, depth int) slog.Value {
 		return slog.StringValue(o.redactText(v.String()))
 	case slog.KindGroup:
 		attrs := make([]slog.Attr, 0, len(v.Group()))
-		for _, attr := range v.Group() {
-			attrs = append(attrs, o.metaAttr(attr.Key, attr.Value, depth+1))
+		for _, a := range v.Group() {
+			attrs = append(attrs, o.metaAttr(a.Key, a.Value, depth+1))
 		}
 		return slog.GroupValue(attrs...)
 	case slog.KindAny:
-		if v.Any() == nil {
-			return v
+		if v.Any() != nil {
+			return slog.StringValue("REDACTED")
 		}
-		// Opaque objects may hide credentials in custom formatters; use scalar or group LogValues.
-		return slog.StringValue("REDACTED")
-	default:
-		return v
 	}
+	return v
 }
-
 func (o slogOptions) metaAttr(key string, value any, depth int) slog.Attr {
-	if slogSensitiveKey(key, o.sensitiveQueryKeys) || slogSensitiveKey(key, o.sensitiveHeaders) {
+	if slogSensitiveKey(key, o.headers, o.queryKeys) {
 		return slog.String(key, "REDACTED")
 	}
 	return slog.Attr{Key: key, Value: o.metaValue(value, depth)}
@@ -412,89 +327,110 @@ type slogPhase struct {
 	done     bool
 	err      error
 }
+type slogTrace struct {
+	mu       sync.Mutex
+	phases   [4]slogPhase
+	conn     httptrace.GotConnInfo
+	gotConn  bool
+	connects map[[2]string]time.Time
+	baseCT   httptrace.ClientTrace
+	ct       httptrace.ClientTrace
+}
 
-func (p *slogPhase) finish(start time.Time, err error) {
-	if !start.IsZero() {
+var slogTracePool = sync.Pool{
+	New: func() any {
+		t := &slogTrace{connects: make(map[[2]string]time.Time, 2)}
+		t.baseCT = httptrace.ClientTrace{
+			DNSStart:             t.dnsStart,
+			DNSDone:              t.dnsDone,
+			ConnectStart:         t.connectStart,
+			ConnectDone:          t.connectDone,
+			TLSHandshakeStart:    t.tlsStart,
+			TLSHandshakeDone:     t.tlsDone,
+			GotConn:              t.onGotConn,
+			WroteHeaders:         t.wroteHeaders,
+			GotFirstResponseByte: t.gotFirstByte,
+		}
+		t.ct = t.baseCT
+		return t
+	},
+}
+
+func (t *slogTrace) finish(i int, start time.Time, err error) {
+	if p := &t.phases[i]; !start.IsZero() {
 		p.duration += time.Since(start)
 		p.done = true
 	}
 	if err != nil {
-		p.err = err
+		t.phases[i].err = err
 	}
 }
-
-type slogTrace struct {
-	dns, connect, tls, ttfb slogPhase
-	conn                    httptrace.GotConnInfo
-	gotConn                 bool
+func (t *slogTrace) begin(i int) {
+	t.mu.Lock()
+	t.phases[i].start = time.Now()
+	t.mu.Unlock()
 }
-
-func newSlogTrace() (*httptrace.ClientTrace, func() slogTrace) {
-	var mu sync.Mutex
-	var data slogTrace
-	connects := make(map[[2]string]time.Time)
-	trace := &httptrace.ClientTrace{
-		DNSStart: func(httptrace.DNSStartInfo) { mu.Lock(); defer mu.Unlock(); data.dns.start = time.Now() },
-		DNSDone: func(info httptrace.DNSDoneInfo) {
-			mu.Lock()
-			defer mu.Unlock()
-			data.dns.finish(data.dns.start, info.Err)
-		},
-		ConnectStart: func(network, addr string) {
-			mu.Lock()
-			defer mu.Unlock()
-			connects[[2]string{network, addr}] = time.Now()
-		},
-		ConnectDone: func(network, addr string, err error) {
-			mu.Lock()
-			defer mu.Unlock()
-			key := [2]string{network, addr}
-			data.connect.finish(connects[key], err)
-			delete(connects, key)
-		},
-		TLSHandshakeStart: func() { mu.Lock(); defer mu.Unlock(); data.tls.start = time.Now() },
-		GotConn:           func(info httptrace.GotConnInfo) { mu.Lock(); defer mu.Unlock(); data.conn = info; data.gotConn = true },
-		WroteHeaders:      func() { mu.Lock(); defer mu.Unlock(); data.ttfb.start = time.Now() },
-		GotFirstResponseByte: func() {
-			mu.Lock()
-			defer mu.Unlock()
-			if !data.ttfb.done {
-				data.ttfb.finish(data.ttfb.start, nil)
-			}
-		},
+func (t *slogTrace) end(i int, err error) {
+	t.mu.Lock()
+	t.finish(i, t.phases[i].start, err)
+	t.mu.Unlock()
+}
+func (t *slogTrace) dnsStart(httptrace.DNSStartInfo) { t.begin(0) }
+func (t *slogTrace) dnsDone(i httptrace.DNSDoneInfo) { t.end(0, i.Err) }
+func (t *slogTrace) connectStart(n, a string) {
+	t.mu.Lock()
+	t.connects[[2]string{n, a}] = time.Now()
+	t.mu.Unlock()
+}
+func (t *slogTrace) connectDone(n, a string, err error) {
+	t.mu.Lock()
+	k := [2]string{n, a}
+	t.finish(1, t.connects[k], err)
+	delete(t.connects, k)
+	t.mu.Unlock()
+}
+func (t *slogTrace) tlsStart()                                { t.begin(2) }
+func (t *slogTrace) tlsDone(_ tls.ConnectionState, err error) { t.end(2, err) }
+func (t *slogTrace) onGotConn(i httptrace.GotConnInfo) {
+	t.mu.Lock()
+	t.conn, t.gotConn = i, true
+	t.mu.Unlock()
+}
+func (t *slogTrace) wroteHeaders() { t.begin(3) }
+func (t *slogTrace) gotFirstByte() {
+	t.mu.Lock()
+	if !t.phases[3].done {
+		t.finish(3, t.phases[3].start, nil)
 	}
-	setSlogTraceDone(&trace.TLSHandshakeDone, func(err error) { mu.Lock(); defer mu.Unlock(); data.tls.finish(data.tls.start, err) })
-	return trace, func() slogTrace { mu.Lock(); defer mu.Unlock(); return data }
+	t.mu.Unlock()
 }
-
-// Infer the unused TLS state type to keep imports limited to tracing APIs.
-func setSlogTraceDone[T any](hook *func(T, error), done func(error)) {
-	*hook = func(_ T, err error) { done(err) }
+func releaseSlogTrace(t *slogTrace) {
+	t.mu.Lock()
+	t.phases = [4]slogPhase{}
+	t.conn = httptrace.GotConnInfo{}
+	t.gotConn = false
+	t.ct = t.baseCT
+	clear(t.connects)
+	t.mu.Unlock()
+	slogTracePool.Put(t)
 }
-
-func (o slogOptions) traceAttrs(data slogTrace) slog.Attr {
-	var attrs []slog.Attr
-	for _, phase := range []struct {
-		name  string
-		value slogPhase
-	}{{"dns", data.dns}, {"connect", data.connect}, {"tls", data.tls}, {"ttfb", data.ttfb}} {
-		if phase.value.done {
-			key := phase.name + "_duration"
-			if phase.name == "ttfb" {
-				key = "ttfb"
-			}
-			attrs = append(attrs, slog.Duration(key, phase.value.duration))
+func (o slogOptions) traceAttrs(t *slogTrace) slog.Attr {
+	t.mu.Lock()
+	phases, conn, gotConn := t.phases, t.conn, t.gotConn
+	t.mu.Unlock()
+	durKeys, errKeys := [4]string{"dns_duration", "connect_duration", "tls_duration", "ttfb"}, [4]string{"dns_error", "connect_error", "tls_error", "ttfb_error"}
+	var buf [12]slog.Attr
+	attrs := buf[:0]
+	for i, p := range phases {
+		if p.done {
+			attrs = append(attrs, slog.Duration(durKeys[i], p.duration))
 		}
-		if phase.value.err != nil {
-			attrs = append(attrs, slog.String(phase.name+"_error", o.redactText(phase.value.err.Error())))
+		if p.err != nil {
+			attrs = append(attrs, slog.String(errKeys[i], o.redactText(p.err.Error())))
 		}
 	}
-	if data.gotConn {
-		attrs = append(attrs,
-			slog.Bool("conn_reused", data.conn.Reused),
-			slog.Bool("conn_was_idle", data.conn.WasIdle),
-			slog.Duration("conn_idle_time", data.conn.IdleTime),
-		)
+	if gotConn {
+		attrs = append(attrs, slog.Bool("conn_reused", conn.Reused), slog.Bool("conn_was_idle", conn.WasIdle), slog.Duration("conn_idle_time", conn.IdleTime))
 	}
 	return slog.GroupAttrs("trace", attrs...)
 }

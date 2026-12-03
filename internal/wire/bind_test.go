@@ -842,3 +842,189 @@ func TestFormAndMultipartBodies(t *testing.T) {
 		t.Fatal("expected WriteField error on failing writer")
 	}
 }
+
+type OptProjSub struct {
+	Opt int `json:"opt,omitzero"`
+}
+
+func TestBindCoverageBranches(t *testing.T) {
+	fnZero, noop, err := CompileOp[struct{}]("/", "GET", BodyTypes{})
+	if err != nil || !noop {
+		t.Fatalf("CompileOp noop = %v, %v", noop, err)
+	}
+	if _, err := fnZero(struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	fnNoopType, err := compileType(reflect.TypeFor[struct{}](), "/", "GET", BodyTypes{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fnNoopType(reflect.ValueOf(struct{}{})); err != nil {
+		t.Fatal(err)
+	}
+	type nonAddrIn struct {
+		ID string `path:"id"`
+	}
+	fnNonAddr, err := compileType(reflect.TypeFor[nonAddrIn](), "/{id}", "GET", BodyTypes{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, err := fnNonAddr(reflect.ValueOf(nonAddrIn{ID: "7"})); err != nil || p.Path["id"] != "7" {
+		t.Fatalf("compileType nonAddr = %+v, %v", p, err)
+	}
+	fnPtrType, err := compileType(reflect.TypeFor[*nonAddrIn](), "/{id}", "GET", BodyTypes{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fnPtrType(reflect.ValueOf((*nonAddrIn)(nil))); err == nil {
+		t.Fatal("expected nil ptr input error")
+	}
+	if p, err := fnPtrType(reflect.ValueOf(&nonAddrIn{ID: "8"})); err != nil || p.Path["id"] != "8" {
+		t.Fatalf("compileType ptr = %+v, %v", p, err)
+	}
+
+	type optProjIn struct {
+		*OptProjSub
+		Keep string `json:"keep"`
+	}
+	p := compileAndBuild(t, "/", "POST", optProjIn{Keep: "ok"})
+	b, _ := jsonv2.Marshal(p.Body)
+	if string(b) != `{"keep":"ok"}` {
+		t.Fatalf("proj body = %s", b)
+	}
+
+	// Control character in scalar cookie directly hits applyPlacement error
+	buildError(t, "/", "GET", struct {
+		C string `cookie:"c"`
+	}{"bad\x00"}, "control character")
+
+	// Zero float32 / uint32 omitted scalar, int16 scalar, omitted zero TextMarshaler, nil JSON ptr body
+	p = compileAndBuild(t, "/", "POST", struct {
+		F float32          `query:"f,omitzero"`
+		U uint32           `query:"u,omitzero"`
+		S int16            `query:"s"`
+		A netip.Addr       `query:"a,omitzero"`
+		B *struct{ X int } `body:"json"`
+	}{S: -7})
+	if p.Query.Get("s") != "-7" || len(p.Query) != 1 || p.Body != nil {
+		t.Fatalf("unexpected query/body: %+v", p)
+	}
+
+	checkBad[struct {
+		B map[int]string `body:"multipart"`
+	}](t, "/", "POST", "invalid multipart body")
+
+	// Recursive pointer inside multipart type hits multipart errMsg
+	type recMP *recMP
+	checkBad[struct {
+		B map[string]recMP `body:"multipart"`
+	}](t, "/", "POST", "recursive multipart")
+
+	// Empty slice omitted with query,omitzero and empty binary []byte omitted with multipart,omitzero
+	p = compileAndBuild(t, "/", "POST", struct {
+		Tags []string `query:"tags,omitzero"`
+		B    struct {
+			File []byte `json:"file,omitzero"`
+		} `body:"multipart"`
+	}{})
+	if len(p.Query) != 0 {
+		t.Fatalf("expected empty query, got %+v", p.Query)
+	}
+	mw := multipart.NewWriter(&bytes.Buffer{})
+	if err := p.Body.(testBuiltMultipart).Build(mw); err != nil {
+		t.Fatal(err)
+	}
+	_ = mw.Close()
+
+	// Invalid form struct error inside compileBody and error inside evalKV
+	checkBad[struct {
+		B struct {
+			Bad chan int `form:"bad"`
+		} `body:"form"`
+	}](t, "/", "POST", "unsupported parameter")
+	type rawBadStr struct {
+		S string `body:"raw"`
+	}
+	_ = rawBadStr{}
+	buildError(t, "/", "POST", struct {
+		S string `body:"json"`
+	}{string([]byte{0xff})}, "UTF-8")
+
+	// CompileDirect coverage: repeated slots, >8 segments, query slice + omitted, header single + multi, cookie + control err, %2f rawPath=false, body modes
+	type directIn struct {
+		ID   string   `path:"id"`
+		Q    int      `query:"q"`
+		Tags []string `query:"tags,omitzero"`
+		H    []string `header:"X-Multi"`
+		C    string   `cookie:"sid"`
+		Body struct {
+			Name string `json:"name"`
+		} `body:"json"`
+	}
+	buildDir, noopDir, err := CompileDirect[directIn]("/a/{id}/b/c/d/e/f/g/{id}", "POST", testBodies)
+	if err != nil || noopDir {
+		t.Fatalf("CompileDirect = %v, %v", noopDir, err)
+	}
+	inDir := directIn{ID: "x y", Tags: []string{"t1", "t2"}, H: []string{"h1", "h2"}, C: "v"}
+	inDir.Body.Name = "ok"
+	dp, err := buildDir(inDir)
+	if err != nil || dp.Path != "/a/x%20y/b/c/d/e/f/g/x%20y" || !dp.RawPath || dp.Query != "q=0&tags=t1&tags=t2" || len(dp.Headers["X-Multi"]) != 2 || dp.Headers.Get("Cookie") != "sid=v" {
+		t.Fatalf("direct build = %+v, %v", dp, err)
+	}
+	if dpEsc, err := buildDir(directIn{ID: "a/b"}); err != nil || dpEsc.RawPath {
+		t.Fatalf("expected rawPath=false for %%2F: %+v, %v", dpEsc, err)
+	}
+	if _, err := buildDir(directIn{ID: "."}); err == nil {
+		t.Fatal("expected dot path error in CompileDirect")
+	}
+	if _, err := buildDir(directIn{ID: "ok", C: "\n"}); err == nil {
+		t.Fatal("expected cookie control error in CompileDirect")
+	}
+	buildDirNoop, noopTrue, err := CompileDirect[struct{}]("/ping", "GET", testBodies)
+	if err != nil || !noopTrue {
+		t.Fatalf("CompileDirect noop = %v, %v", noopTrue, err)
+	}
+	if dpZero, err := buildDirNoop(struct{}{}); err != nil || dpZero.Path != "" {
+		t.Fatalf("CompileDirect noop build = %+v, %v", dpZero, err)
+	}
+	buildDirPtrVal, _, err := CompileDirect[struct {
+		Body ptrValBody `body:"json"`
+	}]("/", "POST", testBodies)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dpPV, err := buildDirPtrVal(struct {
+		Body ptrValBody `body:"json"`
+	}{Body: ptrValBody{X: 7}}); err != nil || dpPV.Body != (ptrValBody{X: 7}) {
+		t.Fatalf("CompileDirect ptrValBody = %+v, %v", dpPV, err)
+	}
+	buildDirCustom, _, err := CompileDirect[struct {
+		Body string `body:"json"`
+	}]("/", "POST", testBodies)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dpCust, err := buildDirCustom(struct {
+		Body string `body:"json"`
+	}{Body: "hi"}); err != nil || string(dpCust.Body.(jsontext.Value)) != `"hi"` {
+		t.Fatalf("CompileDirect custom body = %+v, %v", dpCust, err)
+	}
+	badPtrCookie := "\x00"
+	buildDirSmall, _, err := CompileDirect[struct {
+		ID string  `path:"id"`
+		C  *string `cookie:"sid"`
+	}]("/{id}", "GET", testBodies)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := buildDirSmall(struct {
+		ID string  `path:"id"`
+		C  *string `cookie:"sid"`
+	}{ID: "ok", C: &badPtrCookie}); err == nil {
+		t.Fatal("expected encodeParam error on ptr cookie")
+	}
+}
+
+type ptrValBody struct{ X int }
+
+func (*ptrValBody) Validate() error { return nil }

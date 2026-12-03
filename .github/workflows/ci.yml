@@ -127,7 +127,6 @@ jobs:
                 exit 0
               fi
               threshold=100
-              if [ "$module" = cmd/defgo ]; then threshold=90; fi
               if ! awk -v threshold="$threshold" -v module="$module" '
                 FNR == NR {
                   packages[++count] = $0

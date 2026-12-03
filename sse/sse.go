@@ -4,7 +4,7 @@
 package sse
 
 import (
-	"bytes"
+	"cmp"
 	"context"
 	jsonv2 "encoding/json/v2"
 	"errors"
@@ -12,7 +12,6 @@ import (
 	"io"
 	"iter"
 	"maps"
-	"math/rand/v2"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -29,13 +28,12 @@ import (
 	"github.com/ecospec/defgo/internal/wire"
 )
 
+var validatorType = reflect.TypeFor[defgo.Validator]()
+
 func wireBodyTypes() wire.BodyTypes {
 	return wire.BodyTypes{
-		Stream:    reflect.TypeFor[defgo.StreamBody](),
-		Multipart: reflect.TypeFor[defgo.MultipartBody](),
-		MakeMultipart: func(build func(*multipart.Writer) error) any {
-			return defgo.MultipartBody{Build: build}
-		},
+		Stream: reflect.TypeFor[defgo.StreamBody](), Multipart: reflect.TypeFor[defgo.MultipartBody](),
+		MakeMultipart: func(build func(*multipart.Writer) error) any { return defgo.MultipartBody{Build: build} },
 	}
 }
 
@@ -48,52 +46,75 @@ type InvalidEvent struct {
 
 // EventMux maps incoming SSE event names to typed decoders producing Event.
 type EventMux[Event any] struct {
-	handlers map[string]func(RawEvent, jsonv2.Options) (Event, string, error)
+	fastName string
+	fastFn   func([]byte, jsonv2.Options, any) (Event, string, error)
+	fastPool *sync.Pool
+	handlers map[string]func([]byte, jsonv2.Options, any) (Event, string, error)
 	fallback func(RawEvent) (Event, error)
 }
 
 // NewEventMux creates an empty EventMux for Event.
 func NewEventMux[Event any]() *EventMux[Event] { return &EventMux[Event]{} }
 
-func eventName(name string) string {
-	if name == "" {
-		return "message"
+func (m *EventMux[Event]) on(name string, fn func([]byte, jsonv2.Options, any) (Event, string, error), pool *sync.Pool) *EventMux[Event] {
+	name = cmp.Or(name, "message")
+	if m.handlers == nil {
+		m.handlers = make(map[string]func([]byte, jsonv2.Options, any) (Event, string, error))
+		m.fastName, m.fastFn, m.fastPool = name, fn, pool
+	} else if name == m.fastName {
+		m.fastFn, m.fastPool = fn, pool
 	}
-	return name
+	m.handlers[name] = fn
+	return m
 }
 
 // OnJSON registers a JSON decoder and Validator check for SSE event name.
 // Empty name matches the default SSE "message" event type.
 func (m *EventMux[Event]) OnJSON[Payload any](name string, mapFn func(Payload) Event) *EventMux[Event] {
-	if m.handlers == nil {
-		m.handlers = make(map[string]func(RawEvent, jsonv2.Options) (Event, string, error))
-	}
-	m.handlers[eventName(name)] = func(raw RawEvent, opts jsonv2.Options) (out Event, reason string, err error) {
-		var payload Payload
-		if err = jsonv2.Unmarshal([]byte(raw.Data), &payload, opts); err != nil {
-			return out, "decode-failed", err
+	pt := reflect.TypeFor[Payload]()
+	chkPtr := pt.Kind() != reflect.Pointer && reflect.PointerTo(pt).Implements(validatorType)
+	chkVal := pt.Kind() == reflect.Interface || pt.Implements(validatorType)
+	pool := &sync.Pool{New: func() any { return new(Payload) }}
+	return m.on(name, func(data []byte, opts jsonv2.Options, scratch any) (out Event, reason string, err error) {
+		var p *Payload
+		if scratch != nil {
+			p = scratch.(*Payload)
+		} else {
+			p = pool.Get().(*Payload)
 		}
-		if err = validateValue(&payload); err != nil {
-			return out, "validation-failed", err
+		if opts == nil {
+			err = jsonv2.Unmarshal(data, p)
+		} else {
+			err = jsonv2.Unmarshal(data, p, opts)
 		}
-		if err = validateValue(payload); err != nil {
-			return out, "validation-failed", err
+		if err != nil {
+			reason = "decode-failed"
+		} else {
+			if chkPtr {
+				err = wire.ValidateValue(p)
+			}
+			if err == nil && chkVal {
+				err = wire.ValidateValue(*p)
+			}
+			if err != nil {
+				reason = "validation-failed"
+			} else {
+				out = mapFn(*p)
+			}
 		}
-		return mapFn(payload), "", nil
-	}
-	return m
+		var zero Payload
+		*p = zero
+		if scratch == nil {
+			pool.Put(p)
+		}
+		return out, reason, err
+	}, pool)
 }
 
 // OnText registers a plain-text mapper for SSE event name.
 // Empty name matches the default SSE "message" event type.
 func (m *EventMux[Event]) OnText(name string, mapFn func(string) Event) *EventMux[Event] {
-	if m.handlers == nil {
-		m.handlers = make(map[string]func(RawEvent, jsonv2.Options) (Event, string, error))
-	}
-	m.handlers[eventName(name)] = func(raw RawEvent, _ jsonv2.Options) (Event, string, error) {
-		return mapFn(raw.Data), "", nil
-	}
-	return m
+	return m.on(name, func(data []byte, _ jsonv2.Options, _ any) (Event, string, error) { return mapFn(string(data)), "", nil }, nil)
 }
 
 // OnDefault registers a fallback handler for event names without an explicit handler.
@@ -102,30 +123,18 @@ func (m *EventMux[Event]) OnDefault(fn func(RawEvent) (Event, error)) *EventMux[
 	return m
 }
 
-func (m *EventMux[Event]) decode(raw RawEvent, opts jsonv2.Options) (out Event, reason string, err error) {
-	if h := m.handlers[eventName(raw.Event)]; h != nil {
-		return h(raw, opts)
+func (m *EventMux[Event]) decode(raw RawEvent, id, data []byte, opts jsonv2.Options) (out Event, reason string, err error) {
+	if h := m.handlers[raw.Event]; h != nil {
+		return h(data, opts, nil)
 	}
-	if m.fallback != nil {
-		out, err = m.fallback(raw)
-		if err != nil {
-			return out, "decode-failed", err
-		}
-		return out, "", nil
+	if m.fallback == nil {
+		return out, "unhandled-event", nil
 	}
-	return out, "unhandled-event", nil
-}
-
-func validateValue(value any) error {
-	if v, ok := value.(defgo.Validator); ok && v != nil {
-		rv := reflect.ValueOf(value)
-		if rv.Kind() != reflect.Pointer || !rv.IsNil() {
-			if err := v.Validate(); err != nil {
-				return fmt.Errorf("sse: validation failed: %w", err)
-			}
-		}
+	raw.ID, raw.Data = string(id), string(data)
+	if out, err = m.fallback(raw); err != nil {
+		return out, "decode-failed", err
 	}
-	return nil
+	return out, "", nil
 }
 
 type opOptions struct {
@@ -154,20 +163,14 @@ func WithMeta(meta map[string]any) Option {
 
 // WithEvents binds the EventMux used to decode SSE frames into Event.
 func WithEvents[Event any](mux *EventMux[Event]) Option {
-	return func(o *opOptions) {
-		o.hasEvents = true
-		o.events = mux
-	}
+	return func(o *opOptions) { o.hasEvents, o.events = true, mux }
 }
 
 // WithBufferSize sets the default maximum SSE frame buffer size in bytes.
-func WithBufferSize(size int) Option {
-	return func(o *opOptions) { o.maxBufferSize = size }
-}
+func WithBufferSize(size int) Option { return func(o *opOptions) { o.maxBufferSize = size } }
 
 type opCore[In, Event any] struct {
-	method        string
-	path          string
+	method, path  string
 	meta          map[string]any
 	maxBufferSize int
 	template      *wire.PathTemplate
@@ -202,24 +205,18 @@ func New[In, Event any](method, path string, opts ...Option) (*EventStreamOp[In,
 	}
 	var events *EventMux[Event]
 	if o.hasEvents {
-		m, ok := o.events.(*EventMux[Event])
-		if !ok {
+		var ok bool
+		if events, ok = o.events.(*EventMux[Event]); !ok {
 			return nil, fmt.Errorf("sse: WithEvents type %T does not match Event %s", o.events, reflect.TypeFor[Event]())
 		}
-		events = m
 	}
 	build, err := wire.Compile[In](path, upper, wireBodyTypes())
 	if err != nil {
 		return nil, err
 	}
 	return &EventStreamOp[In, Event]{core: &opCore[In, Event]{
-		method:        upper,
-		path:          path,
-		meta:          maps.Clone(o.meta),
-		maxBufferSize: o.maxBufferSize,
-		template:      pt,
-		events:        events,
-		build:         build,
+		method: upper, path: path, meta: o.meta, maxBufferSize: o.maxBufferSize,
+		template: pt, events: events, build: build,
 	}}, nil
 }
 
@@ -300,281 +297,57 @@ func WithOnInvalidEvent(fn func(InvalidEvent)) OpenOption {
 }
 
 // WithLastEventID seeds the initial Last-Event-ID request header.
-func WithLastEventID(id string) OpenOption {
-	return func(o *openOptions) { o.lastID = id }
-}
+func WithLastEventID(id string) OpenOption { return func(o *openOptions) { o.lastID = id } }
 
 // WithMaxBufferSize overrides the maximum SSE frame buffer size in bytes for this call.
-func WithMaxBufferSize(size int) OpenOption {
-	return func(o *openOptions) { o.maxBufferSize = size }
-}
+func WithMaxBufferSize(size int) OpenOption { return func(o *openOptions) { o.maxBufferSize = size } }
 
 // WithHeaders merges additional headers onto the open and reconnect requests.
 func WithHeaders(h http.Header) OpenOption {
 	h = h.Clone()
-	return func(o *openOptions) { mergeHeaders(o.headers, h) }
+	return func(o *openOptions) {
+		if o.headers == nil {
+			o.headers = make(http.Header, len(h))
+		}
+		wire.MergeHeaders(o.headers, h)
+	}
 }
 
 // WithRetry overrides the client retry policy for opening and reconnecting this SSE stream.
 func WithRetry(opts defgo.RetryOptions) OpenOption {
-	// Extract normalized wire retry policy using a temporary ephemeral client option.
-	temp := defgo.NewClient(defgo.WithRetry(opts))
-	rt := wire.ExtractClient(temp)
-	var budget *wire.RetryBudget
+	var fn func(wire.RetryDecisionInput) (bool, error)
+	if opts.ShouldRetry != nil {
+		sr := opts.ShouldRetry
+		fn = func(in wire.RetryDecisionInput) (yes bool, err error) {
+			defer func() {
+				if p := recover(); p != nil {
+					err = fmt.Errorf("sse: retry hook panic: %v", p)
+				}
+			}()
+			return sr(defgo.RetryContext{
+				Kind: in.Kind, Attempt: in.Attempt, Cause: in.Cause, Retryable: in.Retryable,
+				Method: in.Method, Endpoint: in.Endpoint, Status: in.Status,
+				Headers: in.Headers, RetryAfter: in.RetryAfter, HasRetryAfter: in.HasRetryAfter,
+			})
+		}
+	}
+	var bc *wire.RetryBudgetConfig
 	if opts.Budget != nil {
-		budget = rt.RetryBudget
-	}
-	return func(o *openOptions) {
-		o.retry = cloneWireRetry(rt.Retry)
-		o.budget = budget
-	}
-}
-
-func cloneWireRetry(r *wire.RetryPolicy) *wire.RetryPolicy {
-	c := *r
-	c.Methods = slices.Clone(r.Methods)
-	c.StatusCodes = slices.Clone(r.StatusCodes)
-	if r.Budget != nil {
-		c.Budget = new(*r.Budget)
-	}
-	return &c
-}
-
-func mergeHeaders(dst, src http.Header) {
-	for k, v := range src {
-		dst[http.CanonicalHeaderKey(k)] = slices.Clone(v)
-	}
-}
-
-type cleanupClosers struct {
-	mu      sync.Mutex
-	closers []io.Closer
-}
-
-func (c *cleanupClosers) add(cl io.Closer) {
-	c.mu.Lock()
-	c.closers = append(c.closers, cl)
-	c.mu.Unlock()
-}
-
-func (c *cleanupClosers) closeAll() {
-	c.mu.Lock()
-	list := slices.Clone(c.closers)
-	c.closers = nil
-	c.mu.Unlock()
-	for _, cl := range list {
-		_ = cl.Close()
-	}
-}
-
-type onceCloseTracker struct {
-	mu     sync.Mutex
-	rc     io.ReadCloser
-	closed bool
-}
-
-func (t *onceCloseTracker) Read(p []byte) (int, error) { return t.rc.Read(p) }
-func (t *onceCloseTracker) Close() error {
-	t.mu.Lock()
-	if t.closed {
-		t.mu.Unlock()
-		return nil
-	}
-	t.closed = true
-	t.mu.Unlock()
-	return t.rc.Close()
-}
-
-type preparedBody struct {
-	contentType   string
-	contentLength int64
-	first         io.ReadCloser
-	getBody       func() (io.ReadCloser, error)
-}
-
-func buildMultipartBytes(v defgo.MultipartBody) ([]byte, string, error) {
-	var buf bytes.Buffer
-	w := multipart.NewWriter(&buf)
-	if err := v.Build(w); err != nil {
-		return nil, "", fmt.Errorf("sse: multipart build failed: %w", err)
-	}
-	_ = w.Close()
-	return buf.Bytes(), w.FormDataContentType(), nil
-}
-
-func prepareBody(body any, jsonOpts jsonv2.Options, cleanup *cleanupClosers) (preparedBody, error) {
-	switch v := body.(type) {
-	case nil:
-		return preparedBody{}, nil
-	case string:
-		data := []byte(v)
-		return preparedBody{
-			contentType:   "text/plain; charset=utf-8",
-			contentLength: int64(len(data)),
-			first:         io.NopCloser(bytes.NewReader(data)),
-			getBody:       func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data)), nil },
-		}, nil
-	case []byte:
-		data := bytes.Clone(v)
-		return preparedBody{
-			contentType:   "application/octet-stream",
-			contentLength: int64(len(data)),
-			first:         io.NopCloser(bytes.NewReader(data)),
-			getBody:       func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data)), nil },
-		}, nil
-	case url.Values:
-		data := []byte(v.Encode())
-		return preparedBody{
-			contentType:   "application/x-www-form-urlencoded",
-			contentLength: int64(len(data)),
-			first:         io.NopCloser(bytes.NewReader(data)),
-			getBody:       func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data)), nil },
-		}, nil
-	case defgo.MultipartBody:
-		if v.Build == nil {
-			return preparedBody{}, errors.New("sse: multipart builder cannot be nil")
-		}
-		data, ct, err := buildMultipartBytes(v)
-		if err != nil {
-			return preparedBody{}, err
-		}
-		return preparedBody{
-			contentType:   ct,
-			contentLength: int64(len(data)),
-			first:         io.NopCloser(bytes.NewReader(data)),
-			getBody: func() (io.ReadCloser, error) {
-				b, _, err := buildMultipartBytes(v)
-				if err != nil {
-					return nil, err
-				}
-				return io.NopCloser(bytes.NewReader(b)), nil
-			},
-		}, nil
-	case defgo.StreamBody:
-		return prepareStreamBody(v, cleanup)
-	default:
-		if err := validateValue(body); err != nil {
-			return preparedBody{}, err
-		}
-		data, err := jsonv2.Marshal(body, jsonOpts)
-		if err != nil {
-			return preparedBody{}, fmt.Errorf("sse: marshal request JSON: %w", err)
-		}
-		return preparedBody{
-			contentType:   "application/json",
-			contentLength: int64(len(data)),
-			first:         io.NopCloser(bytes.NewReader(data)),
-			getBody:       func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data)), nil },
-		}, nil
-	}
-}
-
-func prepareStreamBody(v defgo.StreamBody, cleanup *cleanupClosers) (preparedBody, error) {
-	if v.Reader == nil && v.Rewind == nil {
-		return preparedBody{}, errors.New("sse: StreamBody requires Reader or Rewind")
-	}
-	if v.Rewind != nil {
-		var first io.ReadCloser
-		if v.Reader != nil {
-			tracked := &onceCloseTracker{rc: v.Reader}
-			cleanup.add(tracked)
-			first = tracked
-		} else {
-			r, err := v.Rewind()
-			if r != nil {
-				tracked := &onceCloseTracker{rc: r}
-				cleanup.add(tracked)
-				first = tracked
-			}
-			if err != nil {
-				return preparedBody{}, fmt.Errorf("sse: StreamBody.Rewind failed: %w", err)
-			}
-			if first == nil {
-				return preparedBody{}, errors.New("sse: StreamBody.Rewind returned nil reader")
-			}
-		}
-		rewind := v.Rewind
-		return preparedBody{
-			contentType:   v.ContentType,
-			contentLength: v.ContentLength,
-			first:         first,
-			getBody: func() (io.ReadCloser, error) {
-				r, err := rewind()
-				if r != nil {
-					tracked := &onceCloseTracker{rc: r}
-					cleanup.add(tracked)
-					r = tracked
-				}
-				if err != nil {
-					return nil, fmt.Errorf("sse: StreamBody.Rewind failed: %w", err)
-				}
-				if r == nil {
-					return nil, errors.New("sse: StreamBody.Rewind returned nil reader")
-				}
-				return r, nil
-			},
-		}, nil
-	}
-	underlying := &onceCloseTracker{rc: v.Reader}
-	cleanup.add(underlying)
-	if seeker, ok := v.Reader.(io.Seeker); ok {
-		offset, err := seeker.Seek(0, io.SeekCurrent)
-		if err == nil {
-			return preparedBody{
-				contentType:   v.ContentType,
-				contentLength: v.ContentLength,
-				first:         io.NopCloser(v.Reader),
-				getBody: func() (io.ReadCloser, error) {
-					if _, err := seeker.Seek(offset, io.SeekStart); err != nil {
-						return nil, fmt.Errorf("%w: %w", defgo.ErrStreamNotSeekable, err)
-					}
-					return io.NopCloser(v.Reader), nil
-				},
-			}, nil
+		bc = &wire.RetryBudgetConfig{
+			Disabled: opts.Budget.Disabled, PercentCanRetry: opts.Budget.PercentCanRetry,
+			MinRetriesPerSecond: opts.Budget.MinRetriesPerSecond, TTL: opts.Budget.TTL,
 		}
 	}
-	return preparedBody{
-		contentType:   v.ContentType,
-		contentLength: v.ContentLength,
-		first:         underlying,
-		getBody:       nil,
-	}, nil
-}
-
-func applyMiddlewares(base http.RoundTripper, list []func(http.RoundTripper) http.RoundTripper) http.RoundTripper {
-	rt := base
-	for _, mw := range slices.Backward(list) {
-		rt = mw(rt)
+	r := wire.NormalizeRetryPolicy(wire.RetryPolicy{
+		MaxRetries: opts.MaxRetries, NoRetries: opts.NoRetries, BaseDelay: opts.BaseDelay, MaxDelay: opts.MaxDelay,
+		Factor: opts.Factor, Jitter: opts.Jitter, MaxRetryAfter: opts.MaxRetryAfter, AttemptTimeout: opts.AttemptTimeout,
+		Methods: opts.Methods, StatusCodes: opts.StatusCodes, IgnoreRetryAfter: opts.IgnoreRetryAfter, ShouldRetry: fn, Budget: bc,
+	})
+	var budget *wire.RetryBudget
+	if bc != nil {
+		budget = wire.NewRetryBudget(r.Budget)
 	}
-	return rt
-}
-
-func logicalBaseURL(endpoints []string, resolve func(string, string, url.Values, bool) (*url.URL, error), relPath string, query url.Values) *url.URL {
-	for _, ep := range endpoints {
-		if u, err := resolve(ep, relPath, query, false); err == nil {
-			return u
-		}
-	}
-	resolved, _ := wire.ResolveRequestURL(&url.URL{Scheme: "https", Host: "defgo.local", Path: "/"}, relPath, query)
-	return resolved
-}
-
-func isTimeoutErr(err error) bool {
-	if errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
-	var te interface{ Timeout() bool }
-	return errors.As(err, &te) && te.Timeout()
-}
-
-func classifyAttempt(parentCtx context.Context, err error) (bool, balancer.PickFaultCode) {
-	if parentCtx.Err() != nil {
-		return false, balancer.PickFaultOK
-	}
-	if isTimeoutErr(err) {
-		return true, balancer.PickFaultTimeout
-	}
-	return true, balancer.PickFaultUnreachable
+	return func(o *openOptions) { o.retry, o.budget = wire.CloneRetryPolicy(r), budget }
 }
 
 type connection struct {
@@ -592,13 +365,13 @@ func (c *connection) close(code balancer.PickFaultCode, cause error) error {
 	return c.closeWithDrain(0, code, cause)
 }
 
-func (c *connection) closeWithDrain(drainLimit int64, code balancer.PickFaultCode, cause error) error {
+func (c *connection) closeWithDrain(drain int64, code balancer.PickFaultCode, cause error) error {
 	c.once.Do(func() {
 		if c.cancel != nil {
 			c.cancel(context.Canceled)
 		}
 		if c.body != nil {
-			c.err = wire.DrainAndClose(c.body, drainLimit)
+			c.err = wire.DrainAndClose(c.body, drain)
 		}
 		if c.finish != nil {
 			c.finish(balancer.DoneInfo{Attempted: c.attempted, Status: c.status, Code: code, Err: cause})
@@ -608,92 +381,81 @@ func (c *connection) closeWithDrain(drainLimit int64, code balancer.PickFaultCod
 }
 
 type dialer struct {
-	cr            *wire.ClientRuntime
-	transport     http.RoundTripper
-	baseReq       *http.Request
-	meta          map[string]any
-	relPath       string
-	correlationID string
-	policy        *wire.RetryPolicy
-	budget        *wire.RetryBudget
-	replayable    bool
-	max           int
-	attempt       int
-	firstConsumed bool
-
-	mu         sync.Mutex
-	latestConn *connection
-	latestMeta defgo.ResponseMeta
+	cr                        *wire.ClientRuntime
+	transport                 http.RoundTripper
+	baseReq                   *http.Request
+	meta                      map[string]any
+	relPath, correlationID    string
+	policy                    *wire.RetryPolicy
+	budget                    *wire.RetryBudget
+	replayable, firstConsumed bool
+	max, attempt              int
 }
 
 func (d *dialer) eligible() bool {
-	return d.policy != nil && !d.policy.NoRetries && d.policy.MaxRetries > 0 && d.replayable && slices.Contains(d.policy.Methods, d.baseReq.Method)
+	return d.replayable && wire.EligibleForRetry(d.policy, d.baseReq.Method)
 }
 
-func (d *dialer) waitRetry(ctx context.Context, meta defgo.ResponseMeta, cause error, retries int, serverDelay time.Duration, hasDelay bool) (yes bool, err error) {
+func (d *dialer) waitRetry(ctx context.Context, meta defgo.ResponseMeta, cause error, retries int, serverDelay time.Duration, hasDelay bool) (bool, error) {
 	if ctx.Err() != nil {
 		return false, context.Cause(ctx)
 	}
 	if !d.eligible() || retries >= d.policy.MaxRetries {
 		return false, nil
 	}
-	p := d.policy
-	var status int
-	var retryable bool
-	httpErr, isHTTP := errors.AsType[*defgo.HTTPError](cause)
-	if isHTTP {
-		status = httpErr.StatusCode
-		retryable = slices.Contains(p.StatusCodes, status)
+	p, status, retryable := d.policy, 0, false
+	if he, ok := errors.AsType[*defgo.HTTPError](cause); ok {
+		status, retryable = he.StatusCode, slices.Contains(p.StatusCodes, he.StatusCode)
 	} else {
-		attempted, _ := classifyAttempt(ctx, cause)
-		retryable = attempted
+		retryable, _ = wire.ClassifyAttempt(ctx, cause)
 	}
-	delay := wire.BackoffDelay(retries, p.BaseDelay, p.MaxDelay, p.Factor, p.Jitter, rand.Float64)
+	delay, ra, hasRA, exceeds := wire.EvalRetryDelay(p, retries, status, meta.Headers)
 	if hasDelay {
-		delay = serverDelay
+		delay, exceeds = serverDelay, false
 	}
-	var ra time.Duration
-	var hasRA bool
-	if isHTTP && !hasDelay && !p.IgnoreRetryAfter && (status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable) {
-		var exceeds bool
-		ra, hasRA, exceeds = wire.ParseRetryAfter(meta.Headers.Get("Retry-After"), time.Now(), p.MaxRetryAfter, p.Jitter, rand.Float64)
-		if exceeds {
-			return false, nil
-		}
-		if hasRA {
-			delay = ra
-		}
+	if exceeds {
+		return false, nil
 	}
 	if p.ShouldRetry != nil {
-		retryable, err = p.ShouldRetry(wire.RetryDecisionInput{
-			Kind:          "sse",
-			Attempt:       retries + 1,
-			Cause:         cause,
-			Retryable:     retryable,
-			Method:        d.baseReq.Method,
-			Endpoint:      meta.Endpoint,
-			Status:        status,
-			Headers:       meta.Headers.Clone(),
-			RetryAfter:    ra,
-			HasRetryAfter: hasRA,
-		})
-		if err != nil {
+		var err error
+		if retryable, err = p.ShouldRetry(wire.RetryDecisionInput{
+			Kind: "sse", Attempt: retries + 1, Cause: cause, Retryable: retryable, Method: d.baseReq.Method,
+			Endpoint: meta.Endpoint, Status: status, Headers: meta.Headers.Clone(), RetryAfter: ra, HasRetryAfter: hasRA,
+		}); err != nil {
 			return false, err
 		}
 	}
 	if !retryable {
 		return false, nil
 	}
-	if delay > 0 {
-		timer := time.NewTimer(delay)
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-			return false, context.Cause(ctx)
-		case <-timer.C:
-		}
+	if err := wire.SleepContext(ctx, delay); err != nil {
+		return false, err
 	}
 	return d.budget.AllowRetry(), nil
+}
+
+func normalizeResp(resp *http.Response) {
+	if resp.Header == nil {
+		resp.Header = make(http.Header)
+	}
+	if resp.Body == nil {
+		resp.Body = http.NoBody
+	}
+}
+
+func setLastEventID(h http.Header, id string) {
+	if id != "" {
+		h.Set("Last-Event-ID", id)
+	} else {
+		h.Del("Last-Event-ID")
+	}
+}
+
+func makeHTTPError(resp *http.Response, body []byte, method string, meta defgo.ResponseMeta, cid string) *defgo.HTTPError {
+	return &defgo.HTTPError{
+		StatusCode: resp.StatusCode, Header: resp.Header.Clone(), Body: body,
+		Method: method, URL: meta.URL, Endpoint: meta.Endpoint, CorrelationID: cid, Attempt: meta.Attempt,
+	}
 }
 
 func (d *dialer) dialOnce(parent context.Context, inReq *http.Request, id string) (*http.Response, *connection, defgo.ResponseMeta, error) {
@@ -707,7 +469,6 @@ func (d *dialer) dialOnce(parent context.Context, inReq *http.Request, id string
 		return nil, nil, meta, err
 	}
 	meta.Endpoint = pick.Endpoint
-
 	var reqQuery url.Values
 	if inReq.URL != nil {
 		reqQuery = inReq.URL.Query()
@@ -719,38 +480,12 @@ func (d *dialer) dialOnce(parent context.Context, inReq *http.Request, id string
 	meta.URL = targetURL.String()
 
 	attemptCtx, attemptCancel := context.WithCancelCause(parent)
-	var timer *time.Timer
-	var timeoutDone chan struct{}
-	if d.policy != nil && d.policy.AttemptTimeout > 0 {
-		timeoutDone = make(chan struct{})
-		timer = time.AfterFunc(d.policy.AttemptTimeout, func() {
-			attemptCancel(context.DeadlineExceeded)
-			close(timeoutDone)
-		})
-	}
-	stopHandshakeTimer := func() {
-		if timer != nil && !timer.Stop() {
-			<-timeoutDone
-		}
-	}
-
-	started := time.Now()
-	attempted := false
 	info, _ := defgo.CallInfoFromContext(parent)
-	info.Endpoint = pick.Endpoint
-	info.Attempt = d.attempt
-	attemptCtx = defgo.WithCallInfo(attemptCtx, info)
-
-	attemptReq := inReq.Clone(attemptCtx)
-	attemptReq.URL = targetURL
-	attemptReq.Host = ""
+	info.Endpoint, info.Attempt = pick.Endpoint, d.attempt
+	attemptReq := inReq.Clone(defgo.WithCallInfo(attemptCtx, info))
+	attemptReq.URL, attemptReq.Host = targetURL, ""
 	attemptReq.Header.Set("Accept", "text/event-stream")
-	if id != "" {
-		attemptReq.Header.Set("Last-Event-ID", id)
-	} else {
-		attemptReq.Header.Del("Last-Event-ID")
-	}
-
+	setLastEventID(attemptReq.Header, id)
 	if !d.firstConsumed && inReq.Body != nil {
 		d.firstConsumed = true
 		if inReq.GetBody == nil {
@@ -759,21 +494,26 @@ func (d *dialer) dialOnce(parent context.Context, inReq *http.Request, id string
 	} else if inReq.GetBody != nil {
 		bodyReader, bodyErr := inReq.GetBody()
 		if bodyErr != nil {
-			stopHandshakeTimer()
 			attemptCancel(context.Canceled)
 			return nil, nil, meta, bodyErr
 		}
 		attemptReq.Body = bodyReader
 	}
 
+	var timer *time.Timer
+	var timeoutDone chan struct{}
+	if d.policy != nil && d.policy.AttemptTimeout > 0 {
+		timeoutDone = make(chan struct{})
+		timer = time.AfterFunc(d.policy.AttemptTimeout, func() { attemptCancel(context.DeadlineExceeded); close(timeoutDone) })
+	}
+	started := time.Now()
 	if pick.Start != nil {
 		pick.Start()
 	}
-	attempted = true
-
-	chain := applyMiddlewares(d.transport, d.cr.AttemptMiddleware)
-	resp, rtErr := chain.RoundTrip(attemptReq)
-	stopHandshakeTimer()
+	resp, rtErr := wire.ApplyMiddlewares(d.transport, d.cr.AttemptMiddleware).RoundTrip(attemptReq)
+	if timer != nil && !timer.Stop() {
+		<-timeoutDone
+	}
 
 	if parent.Err() != nil {
 		rtErr = context.Cause(parent)
@@ -782,14 +522,13 @@ func (d *dialer) dialOnce(parent context.Context, inReq *http.Request, id string
 	} else if rtErr == nil && resp == nil {
 		rtErr = errors.New("sse: transport returned nil response")
 	}
-
 	if rtErr != nil {
 		if resp != nil && resp.Body != nil {
 			_ = wire.DrainAndClose(resp.Body, d.cr.MaxDrainBytes)
 		}
 		attemptCancel(context.Canceled)
-		att, code := classifyAttempt(parent, rtErr)
-		report := balancer.DoneInfo{Attempted: att && attempted, Status: meta.Status, Code: code, Duration: time.Since(started), Err: rtErr}
+		att, code := wire.ClassifyAttempt(parent, rtErr)
+		report := balancer.DoneInfo{Attempted: att, Status: meta.Status, Code: code, Duration: time.Since(started), Err: rtErr}
 		if pick.End != nil {
 			pick.End(report)
 		}
@@ -799,24 +538,12 @@ func (d *dialer) dialOnce(parent context.Context, inReq *http.Request, id string
 		return nil, nil, meta, rtErr
 	}
 
-	if resp.Header == nil {
-		resp.Header = make(http.Header)
-	}
-	if resp.Body == nil {
-		resp.Body = http.NoBody
-	}
-	meta.Headers = resp.Header.Clone()
-	meta.Status = resp.StatusCode
+	normalizeResp(resp)
+	meta.Headers, meta.Status = resp.Header.Clone(), resp.StatusCode
 	if resp.Request != nil && resp.Request.URL != nil {
 		meta.URL = resp.Request.URL.String()
 	}
-
-	report := balancer.DoneInfo{
-		Attempted: attempted,
-		Status:    meta.Status,
-		Code:      wire.ClassifyHTTPStatus(meta.Status),
-		Duration:  time.Since(started),
-	}
+	report := balancer.DoneInfo{Attempted: true, Status: meta.Status, Code: wire.ClassifyHTTPStatus(meta.Status), Duration: time.Since(started)}
 	if pick.End != nil {
 		pick.End(report)
 	}
@@ -824,47 +551,26 @@ func (d *dialer) dialOnce(parent context.Context, inReq *http.Request, id string
 		_ = wire.DrainAndClose(resp.Body, d.cr.MaxDrainBytes)
 		attemptCancel(context.Canceled)
 		err = context.Cause(parent)
-		report.Attempted = false
-		report.Code = balancer.PickFaultOK
-		report.Err = err
+		report.Attempted, report.Code, report.Err = false, balancer.PickFaultOK, err
 		if pick.Done != nil {
 			pick.Done(report)
 		}
 		return nil, nil, meta, err
 	}
-
-	conn := &connection{
-		body:      resp.Body,
-		reader:    newReader(resp.Body, d.max),
-		finish:    pick.Done,
-		cancel:    attemptCancel,
-		status:    meta.Status,
-		attempted: attempted,
-	}
-	conn.reader.lastID, conn.reader.pendingID = id, id
-	return resp, conn, meta, nil
+	r := newReader(resp.Body, d.max)
+	r.setID(id)
+	return resp, &connection{body: resp.Body, reader: r, finish: pick.Done, cancel: attemptCancel, status: meta.Status, attempted: true}, meta, nil
 }
 
 func (d *dialer) dialWithRetry(ctx context.Context, inReq *http.Request, id string, retries int) (*http.Response, *connection, defgo.ResponseMeta, error) {
 	for {
 		resp, conn, meta, err := d.dialOnce(ctx, inReq, id)
-		var candidateErr error
-		if err != nil {
-			candidateErr = err
-		} else if d.policy != nil && slices.Contains(d.policy.StatusCodes, resp.StatusCode) {
-			candidateErr = &defgo.HTTPError{
-				StatusCode:    resp.StatusCode,
-				Header:        resp.Header.Clone(),
-				Method:        inReq.Method,
-				URL:           meta.URL,
-				Endpoint:      meta.Endpoint,
-				CorrelationID: d.correlationID,
-				Attempt:       meta.Attempt,
-			}
+		cand := err
+		if cand == nil && d.policy != nil && slices.Contains(d.policy.StatusCodes, resp.StatusCode) {
+			cand = makeHTTPError(resp, nil, inReq.Method, meta, d.correlationID)
 		}
-
-		if candidateErr != nil {
-			yes, retryErr := d.waitRetry(ctx, meta, candidateErr, retries, 0, false)
+		if cand != nil {
+			yes, retryErr := d.waitRetry(ctx, meta, cand, retries, 0, false)
 			if retryErr != nil {
 				if conn != nil {
 					_ = conn.close(balancer.PickFaultOK, retryErr)
@@ -882,74 +588,37 @@ func (d *dialer) dialWithRetry(ctx context.Context, inReq *http.Request, id stri
 				return nil, nil, meta, err
 			}
 		}
-
 		return resp, conn, meta, nil
 	}
 }
 
 func (d *dialer) reconnect(ctx context.Context, id string, retries int) (*connection, defgo.ResponseMeta, error) {
 	resp, conn, meta, err := d.dialWithRetry(ctx, d.baseReq, id, retries)
-	if err != nil {
-		return nil, meta, err
+	if err == nil {
+		err = checkSSEResponse(resp, conn, meta, d.baseReq.Method, d.correlationID, d.cr)
 	}
-	if err := checkSSEResponse(resp, conn, meta, d.baseReq.Method, d.correlationID, d.cr); err != nil {
-		return nil, meta, err
-	}
-	return conn, meta, nil
+	return conn, meta, err
 }
 
-func checkSSEResponse(resp *http.Response, conn *connection, meta defgo.ResponseMeta, method, correlationID string, cr *wire.ClientRuntime) error {
+func checkSSEResponse(resp *http.Response, conn *connection, meta defgo.ResponseMeta, method, cid string, cr *wire.ClientRuntime) error {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		httpErr, readErr := readHTTPError(resp, meta, method, correlationID, cr.MaxResponseBytes)
-		if readErr != nil {
-			_ = conn.close(balancer.PickFaultUnreachable, readErr)
-			return readErr
+		body, err := wire.ReadBoundedBytes(resp.Body, resp.ContentLength, cr.MaxResponseBytes, nil, defgo.ErrBodyTooLarge)
+		if err != nil {
+			_ = conn.close(balancer.PickFaultUnreachable, err)
+			return err
 		}
+		httpErr := makeHTTPError(resp, body, method, meta, cid)
 		_ = conn.close(wire.ClassifyHTTPStatus(resp.StatusCode), httpErr)
 		return httpErr
 	}
-	media, _, parseErr := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if parseErr != nil || media != "text/event-stream" {
-		err := fmt.Errorf("%w: expected text/event-stream, got %q", defgo.ErrInvalidMediaType, resp.Header.Get("Content-Type"))
-		_ = conn.closeWithDrain(cr.MaxDrainBytes, balancer.PickFaultOK, err)
-		return err
+	if ct := resp.Header.Get("Content-Type"); !strings.EqualFold(ct, "text/event-stream") {
+		if media, _, err := mime.ParseMediaType(ct); err != nil || media != "text/event-stream" {
+			err := fmt.Errorf("%w: expected text/event-stream, got %q", defgo.ErrInvalidMediaType, ct)
+			_ = conn.closeWithDrain(cr.MaxDrainBytes, balancer.PickFaultOK, err)
+			return err
+		}
 	}
 	return nil
-}
-
-func readHTTPError(resp *http.Response, meta defgo.ResponseMeta, method, correlationID string, limit int64) (*defgo.HTTPError, error) {
-	limited := wire.NewByteCountReader(resp.Body, limit)
-	var buf bytes.Buffer
-	var chunk [32 << 10]byte
-	for {
-		n, err := limited.Read(chunk[:])
-		buf.Write(chunk[:n])
-		if err != nil {
-			if errors.Is(err, wire.ErrBufferExceeded) {
-				return nil, fmt.Errorf("%w: %w", defgo.ErrBodyTooLarge, err)
-			}
-			if errors.Is(err, io.EOF) && (resp.ContentLength <= 0 || int64(buf.Len()) >= resp.ContentLength) {
-				break
-			}
-			if errors.Is(err, io.EOF) {
-				return nil, io.ErrUnexpectedEOF
-			}
-			return nil, err
-		}
-		if n == 0 {
-			return nil, io.ErrNoProgress
-		}
-	}
-	return &defgo.HTTPError{
-		StatusCode:    resp.StatusCode,
-		Header:        resp.Header.Clone(),
-		Body:          buf.Bytes(),
-		Method:        method,
-		URL:           meta.URL,
-		Endpoint:      meta.Endpoint,
-		CorrelationID: correlationID,
-		Attempt:       meta.Attempt,
-	}, nil
 }
 
 // Open dials the SSE stream described by op and in using client.
@@ -965,19 +634,16 @@ func (op *EventStreamOp[In, Event]) Open(ctx context.Context, client *defgo.Clie
 	if ctx.Err() != nil {
 		return nil, context.Cause(ctx)
 	}
-
-	o := openOptions{headers: make(http.Header), maxBufferSize: op.core.maxBufferSize}
+	o := openOptions{maxBufferSize: op.core.maxBufferSize}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&o)
 		}
 	}
 
-	var reqCleanup cleanupClosers
-	var streamPrepared bool
+	var reqCleanup wire.CleanupClosers
+	var streamPrepared, keepReqCleanup bool
 	var p wire.Placement
-	var stream *Stream[Event]
-	var keepReqCleanup bool
 	defer func() {
 		if !streamPrepared {
 			if sb, ok := p.Body.(defgo.StreamBody); ok && sb.Reader != nil {
@@ -985,7 +651,7 @@ func (op *EventStreamOp[In, Event]) Open(ctx context.Context, client *defgo.Clie
 			}
 		}
 		if !keepReqCleanup {
-			reqCleanup.closeAll()
+			reqCleanup.CloseAll()
 		}
 	}()
 
@@ -993,183 +659,123 @@ func (op *EventStreamOp[In, Event]) Open(ctx context.Context, client *defgo.Clie
 	if err != nil {
 		return nil, err
 	}
-	if err := validateValue(in); err != nil {
+	if err = wire.ValidateValue(in); err != nil {
 		return nil, err
 	}
 	path, err := op.core.template.Expand(p.Path)
 	if err != nil {
 		return nil, err
 	}
+	if err = wire.ValidateValue(p.Body); err != nil {
+		return nil, err
+	}
 	streamPrepared = true
-	prepared, err := prepareBody(p.Body, cr.JSONOptions, &reqCleanup)
+	prepared, err := wire.PrepareBody(p.Body, cr.JSONOptions, &reqCleanup, defgo.ErrStreamNotSeekable)
 	if err != nil {
 		return nil, err
 	}
 
 	headers := cr.BaseHeaders.Clone()
 	if headers == nil {
-		headers = make(http.Header)
+		headers = make(http.Header, 3)
 	}
-	mergeHeaders(headers, p.Headers)
-	mergeHeaders(headers, o.headers)
-	if headers.Get("Content-Type") == "" && prepared.contentType != "" {
-		headers.Set("Content-Type", prepared.contentType)
+	wire.MergeHeaders(headers, p.Headers)
+	if len(o.headers) > 0 {
+		wire.MergeHeaders(headers, o.headers)
+	}
+	if headers.Get("Content-Type") == "" && prepared.ContentType != "" {
+		headers.Set("Content-Type", prepared.ContentType)
 	}
 	headers.Set("Accept", "text/event-stream")
-	if o.lastID != "" {
-		headers.Set("Last-Event-ID", o.lastID)
-	} else {
-		headers.Del("Last-Event-ID")
-	}
+	setLastEventID(headers, o.lastID)
 
-	correlationID := wire.NewCorrelationID()
-	info := defgo.CallInfo{
-		Kind:          "sse",
-		Method:        op.core.method,
-		Path:          path,
-		CorrelationID: correlationID,
-		Meta:          op.Meta(),
-	}
-
-	logicalURL := logicalBaseURL(cr.Endpoints, cr.ResolveEndpointURL, path, p.Query)
+	cid := wire.NewCorrelationID()
+	info := defgo.CallInfo{Kind: "sse", Method: op.core.method, Path: path, CorrelationID: cid, Meta: op.core.meta}
+	logicalURL := wire.LogicalBaseURL(cr.Endpoints, cr.ResolveEndpointURL, path, p.Query, false)
 	logicalReq := (&http.Request{
-		Method:        op.core.method,
-		URL:           logicalURL,
-		Header:        headers,
-		Body:          prepared.first,
-		ContentLength: prepared.contentLength,
-		GetBody:       prepared.getBody,
+		Method: op.core.method, URL: logicalURL, Header: headers,
+		Body: prepared.First, ContentLength: prepared.ContentLength, GetBody: prepared.GetBody,
 	}).WithContext(defgo.WithCallInfo(ctx, info))
 
-	policy := cr.Retry
-	if o.retry != nil {
-		policy = o.retry
-	}
-	budget := cr.RetryBudget
-	if o.budget != nil {
-		budget = o.budget
-	}
-
-	baseRT := cr.Transport
-	if o.transport != nil {
-		baseRT = o.transport
-	}
-
+	policy, budget, baseRT := cmp.Or(o.retry, cr.Retry), cmp.Or(o.budget, cr.RetryBudget), cmp.Or(o.transport, cr.Transport)
 	d := &dialer{
-		cr:            cr,
-		transport:     baseRT,
-		baseReq:       logicalReq,
-		meta:          op.Meta(),
-		relPath:       path,
-		correlationID: correlationID,
-		policy:        policy,
-		budget:        budget,
-		replayable:    logicalReq.Body == nil || logicalReq.GetBody != nil,
-		max:           o.maxBufferSize,
+		cr: cr, transport: baseRT, baseReq: logicalReq, meta: op.core.meta, relPath: path,
+		correlationID: cid, policy: policy, budget: budget,
+		replayable: logicalReq.Body == nil || logicalReq.GetBody != nil, max: o.maxBufferSize,
 	}
 	if d.eligible() {
 		budget.RecordRequest()
 	}
 
 	streamCtx, cancel := context.WithCancel(ctx)
+	var mu sync.Mutex
+	var conn *connection
+	var meta defgo.ResponseMeta
 	openAttemptRT := defgo.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
-		resp, conn, meta, dialErr := d.dialWithRetry(req.Context(), req, o.lastID, 0)
-		d.mu.Lock()
-		prevConn := d.latestConn
-		d.latestConn = conn
-		d.latestMeta = meta
-		d.mu.Unlock()
-		if prevConn != nil && prevConn != conn {
-			_ = prevConn.close(balancer.PickFaultOK, nil)
+		resp, c, m, dialErr := d.dialWithRetry(req.Context(), req, o.lastID, 0)
+		mu.Lock()
+		prev := conn
+		conn, meta = c, m
+		mu.Unlock()
+		if prev != nil && prev != c {
+			_ = prev.close(balancer.PickFaultOK, nil)
 		}
 		if dialErr != nil {
 			return nil, dialErr
 		}
 		return resp, nil
 	})
+	finalResp, finalErr := wire.ApplyMiddlewares[http.RoundTripper](openAttemptRT, cr.Middleware).RoundTrip(logicalReq)
+	mu.Lock()
+	c, m := conn, meta
+	mu.Unlock()
+	m.CorrelationID = cmp.Or(m.CorrelationID, cid)
 
-	pipeline := applyMiddlewares(openAttemptRT, cr.Middleware)
-	finalResp, finalErr := pipeline.RoundTrip(logicalReq)
-
-	d.mu.Lock()
-	conn := d.latestConn
-	meta := d.latestMeta
-	d.mu.Unlock()
-	if meta.CorrelationID == "" {
-		meta.CorrelationID = correlationID
-	}
-
-	if finalErr != nil {
+	if finalErr != nil || finalResp == nil {
 		if finalResp != nil && finalResp.Body != nil {
 			_ = finalResp.Body.Close()
 		}
-		if conn != nil {
-			_ = conn.close(balancer.PickFaultUnreachable, finalErr)
+		if c != nil {
+			_ = c.close(balancer.PickFaultUnreachable, finalErr)
 		}
 		cancel()
 		if o.meta != nil {
-			*o.meta = meta
+			*o.meta = m
 		}
-		return nil, finalErr
+		return nil, cmp.Or(finalErr, errors.New("sse: middleware returned nil response"))
 	}
-	if finalResp == nil {
-		cancel()
-		if o.meta != nil {
-			*o.meta = meta
-		}
-		return nil, errors.New("sse: middleware returned nil response")
-	}
-	if finalResp.Header == nil {
-		finalResp.Header = make(http.Header)
-	}
-	if finalResp.Body == nil {
-		finalResp.Body = http.NoBody
-	}
-	if conn == nil {
-		// Response originated from a short-circuiting outer middleware.
-		meta.Status = finalResp.StatusCode
-		meta.Headers = finalResp.Header.Clone()
-		meta.Attempt = max(1, meta.Attempt)
+	normalizeResp(finalResp)
+	if c == nil {
+		m.Status, m.Headers, m.Attempt = finalResp.StatusCode, finalResp.Header.Clone(), max(1, m.Attempt)
+		m.URL = logicalURL.String()
 		if finalResp.Request != nil && finalResp.Request.URL != nil {
-			meta.URL = finalResp.Request.URL.String()
-		} else {
-			meta.URL = logicalURL.String()
+			m.URL = finalResp.Request.URL.String()
 		}
-		reader := newReader(finalResp.Body, o.maxBufferSize)
-		reader.lastID, reader.pendingID = o.lastID, o.lastID
-		conn = &connection{
-			body:   finalResp.Body,
-			reader: reader,
-			status: meta.Status,
-		}
+		r := newReader(finalResp.Body, o.maxBufferSize)
+		r.setID(o.lastID)
+		c = &connection{body: finalResp.Body, reader: r, status: m.Status}
 	}
-
 	if o.meta != nil {
-		*o.meta = meta
+		*o.meta = m
 	}
-
-	if err := checkSSEResponse(finalResp, conn, meta, op.core.method, correlationID, cr); err != nil {
+	if err := checkSSEResponse(finalResp, c, m, op.core.method, cid, cr); err != nil {
 		cancel()
 		return nil, err
 	}
 
-	stream = &Stream[Event]{
-		ctx:       streamCtx,
-		cancel:    cancel,
-		lastID:    o.lastID,
-		mux:       op.core.events,
-		jsonOpts:  cr.JSONOptions,
-		invalid:   o.invalid,
-		reconnect: d.reconnect,
-		retry:     d.waitRetry,
+	stream := &Stream[Event]{
+		ctx: streamCtx, cancel: cancel, lastIDBuf: []byte(o.lastID), mux: op.core.events,
+		jsonOpts: cr.JSONOptions, invalid: o.invalid, reconnect: d.reconnect, retry: d.waitRetry,
 	}
-	stream.install(conn, meta)
+	stream.install(c, m)
 	stop := context.AfterFunc(streamCtx, func() { _ = stream.Close() })
 	stream.mu.Lock()
 	stream.stop = stop
 	stream.mu.Unlock()
-	stream.cleanup = reqCleanup.closeAll
-	keepReqCleanup = true
+	if p.Body != nil {
+		stream.cleanup = reqCleanup.CloseAll
+		keepReqCleanup = true
+	}
 	return stream, nil
 }
 
@@ -1181,7 +787,7 @@ type Stream[Event any] struct {
 	mu        sync.Mutex
 	conn      *connection
 	meta      defgo.ResponseMeta
-	lastID    string
+	lastIDBuf []byte
 	closed    bool
 	stop      func() bool
 	once      sync.Once
@@ -1199,7 +805,7 @@ type Stream[Event any] struct {
 func (s *Stream[Event]) LastEventID() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.lastID
+	return string(s.lastIDBuf)
 }
 
 // Meta returns a snapshot of the active connection's handshake metadata.
@@ -1218,7 +824,7 @@ func (s *Stream[Event]) install(conn *connection, meta defgo.ResponseMeta) bool 
 		_ = conn.close(balancer.PickFaultOK, nil)
 		return false
 	}
-	conn.reader.onID = func(id string) { s.mu.Lock(); s.lastID = id; s.mu.Unlock() }
+	conn.reader.onID = func(id []byte) { s.mu.Lock(); s.lastIDBuf = append(s.lastIDBuf[:0], id...); s.mu.Unlock() }
 	s.conn, s.meta = conn, meta
 	s.mu.Unlock()
 	return true
@@ -1254,33 +860,47 @@ func (s *Stream[Event]) Events() iter.Seq2[Event, error] {
 			yield(zero, errors.New("sse: stream already has a consumer"))
 			return
 		}
-		defer func() { _ = s.Close() }()
+		var fastPool *sync.Pool
+		var fastScratch any
+		if s.mux != nil && s.mux.fastPool != nil {
+			fastPool = s.mux.fastPool
+			fastScratch = fastPool.Get()
+		}
+		defer func() {
+			if fastScratch != nil {
+				fastPool.Put(fastScratch)
+			}
+			_ = s.Close()
+		}()
+		s.mu.Lock()
+		conn := s.conn
+		s.mu.Unlock()
+		done := s.ctx.Done()
 		var retryDelay time.Duration
 		hasDelay := false
 		for {
-			if s.ctx.Err() != nil {
+			select {
+			case <-done:
 				yield(zero, context.Cause(s.ctx))
 				return
+			default:
 			}
-			s.mu.Lock()
-			conn := s.conn
-			s.mu.Unlock()
-			raw, err := conn.reader.next()
-			s.mu.Lock()
-			s.lastID = conn.reader.lastEventID()
-			s.mu.Unlock()
+			raw, err := conn.reader.nextRaw()
 			if conn.reader.hasRetry {
 				retryDelay, hasDelay = conn.reader.retry, true
 			}
-			if s.ctx.Err() != nil {
-				yield(zero, context.Cause(s.ctx))
-				return
-			}
 			if err == nil {
-				event, reason, cause := s.mux.decode(raw, s.jsonOpts)
+				var event Event
+				var reason string
+				var cause error
+				if s.mux.fastFn != nil && raw.Event == s.mux.fastName {
+					event, reason, cause = s.mux.fastFn(conn.reader.data, s.jsonOpts, fastScratch)
+				} else {
+					event, reason, cause = s.mux.decode(raw, conn.reader.lastID, conn.reader.data, s.jsonOpts)
+				}
 				if reason != "" {
 					if s.invalid != nil {
-						s.invalid(InvalidEvent{Reason: reason, ID: raw.ID, Event: raw.Event, Data: raw.Data, Cause: cause})
+						s.invalid(InvalidEvent{Reason: reason, ID: string(conn.reader.lastID), Event: raw.Event, Data: string(conn.reader.data), Cause: cause})
 					}
 					continue
 				}
@@ -1288,6 +908,10 @@ func (s *Stream[Event]) Events() iter.Seq2[Event, error] {
 					return
 				}
 				continue
+			}
+			if s.ctx.Err() != nil {
+				yield(zero, context.Cause(s.ctx))
+				return
 			}
 			if errors.Is(err, io.EOF) {
 				return
@@ -1315,6 +939,7 @@ func (s *Stream[Event]) Events() iter.Seq2[Event, error] {
 				yield(zero, context.Cause(s.ctx))
 				return
 			}
+			conn = next
 		}
 	}
 }

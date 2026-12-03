@@ -464,7 +464,7 @@ func TestRemainingHTTPCoverageEdges(t *testing.T) {
 	// finalizeStreamRead when parentCtx canceled + finalizeAfterRead when parentCtx canceled.
 	ctxStream, cancelStream := context.WithCancel(t.Context())
 	defer cancelStream()
-	cStream := NewClient(WithEndpoints("http://test"), WithTransport(RoundTripperFunc(func(*http.Request) (*http.Response, error) {
+	cStream := NewClient(WithEndpoints("http://test"), WithRetry(RetryOptions{AttemptTimeout: time.Second}), WithTransport(RoundTripperFunc(func(*http.Request) (*http.Response, error) {
 		return &http.Response{
 			StatusCode: 200,
 			Header:     make(http.Header),
@@ -478,6 +478,65 @@ func TestRemainingHTTPCoverageEdges(t *testing.T) {
 	cancelStream()
 	if err := streamOut.Reader.Close(); err == nil {
 		t.Fatal("expected closeErr")
+	}
+
+	// Non-2xx read error with active attemptFinalizer, middleware error with active attemptFinalizer, and attemptMiddleware header isolation across fast/retry paths.
+	cNon2xxAF := NewClient(WithEndpoints("http://test"), WithMaxResponseBytes(4), WithRetry(RetryOptions{AttemptTimeout: time.Second}), WithTransport(RoundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 500, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("toolargebody"))}, nil
+	})))
+	if _, err := GET[struct{}, struct{}]("/").Do(t.Context(), cNon2xxAF, struct{}{}); !errors.Is(err, ErrBodyTooLarge) {
+		t.Fatalf("expected ErrBodyTooLarge, got %v", err)
+	}
+
+	cMWRespErrAF := NewClient(
+		WithEndpoints("http://test"),
+		WithRetry(RetryOptions{AttemptTimeout: time.Second}),
+		WithMiddleware(func(next http.RoundTripper) http.RoundTripper {
+			return RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				resp, err := next.RoundTrip(r)
+				if err != nil {
+					return nil, err
+				}
+				return resp, errors.New("mw boom")
+			})
+		}),
+		WithTransport(RoundTripperFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: http.NoBody}, nil
+		})),
+	)
+	if _, err := GET[struct{}, struct{}]("/").Do(t.Context(), cMWRespErrAF, struct{}{}); err == nil {
+		t.Fatal("expected middleware error")
+	}
+
+	var seenAttemptHeaders []string
+	cAttemptHdr := NewClient(
+		WithEndpoints("http://test"),
+		WithRetry(RetryOptions{MaxRetries: 1, BaseDelay: time.Nanosecond, Jitter: -1}),
+		WithAttemptMiddleware(func(next http.RoundTripper) http.RoundTripper {
+			return RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				seenAttemptHeaders = append(seenAttemptHeaders, r.Header.Get("X-Attempt-Mut"))
+				r.Header.Set("X-Attempt-Mut", "mutated")
+				return next.RoundTrip(r)
+			})
+		}),
+		WithTransport(RoundTripperFunc(func(*http.Request) (*http.Response, error) {
+			if len(seenAttemptHeaders) == 1 {
+				return &http.Response{StatusCode: 503, Header: make(http.Header), Body: http.NoBody}, nil
+			}
+			return &http.Response{StatusCode: 204, Header: make(http.Header), Body: http.NoBody}, nil
+		})),
+	)
+	if _, err := GET[struct{}, struct{}]("/").Do(t.Context(), cAttemptHdr, struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(seenAttemptHeaders, []string{"", ""}) || len(cAttemptHdr.headers) != 0 {
+		t.Fatalf("attempt header leaked or mutated client headers: seen=%v client=%v", seenAttemptHeaders, cAttemptHdr.headers)
+	}
+	if _, err := GET[struct{}, struct{}]("/").Do(t.Context(), cAttemptHdr.With(WithRetry(RetryOptions{NoRetries: true})), struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(cAttemptHdr.headers) != 0 {
+		t.Fatalf("doFast mutated client headers: %v", cAttemptHdr.headers)
 	}
 
 	ctxRead, cancelRead := context.WithCancel(t.Context())
@@ -503,3 +562,227 @@ type closeErrBody struct {
 }
 
 func (b *closeErrBody) Close() error { return b.closeErr }
+
+type failValIn struct {
+	ID      string `path:"id"`
+	invalid bool
+}
+
+func (f failValIn) Validate() error {
+	if f.invalid {
+		return errors.New("bad input")
+	}
+	return nil
+}
+
+type failBodyVal struct{ fail bool }
+
+func (f failBodyVal) Validate() error {
+	if f.fail {
+		return errors.New("bad body")
+	}
+	return nil
+}
+
+type failBodyWrap struct {
+	Body failBodyVal `body:"json"`
+}
+
+func TestRootFastSlowAndDecodeCoverage(t *testing.T) {
+	// Fast path branches: query encoding, build error, validate error, bad static/dynamic URL, body validate error, PrepareBody error.
+	cFast := NewClient(WithEndpoints("http://fast.test/v1"), WithTransport(RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		info, ok := CallInfoFromContext(r.Context())
+		if !ok || info.Meta["tag"] != "v" || info.CorrelationID == "" {
+			t.Errorf("unexpected fast CallInfo: %+v, ok=%v", info, ok)
+		}
+		if r.URL.Path != "/v1/items/42" || r.URL.RawQuery != "q=abc" {
+			t.Errorf("unexpected URL: %s", r.URL)
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"ok":true}`))}, nil
+	})))
+	type dynQueryIn struct {
+		ID string `path:"id"`
+		Q  string `query:"q"`
+	}
+	type jsonOut struct {
+		OK bool `json:"ok"`
+	}
+	res, err := GET[dynQueryIn, jsonOut]("/items/{id}", WithMeta(map[string]any{"tag": "v"})).Do(t.Context(), cFast, dynQueryIn{ID: "42", Q: "abc"})
+	if err != nil || !res.OK {
+		t.Fatalf("fast dynamic GET = %+v, %v", res, err)
+	}
+	if res, err := GET[struct {
+		Q string `query:"q"`
+	}, jsonOut]("/items").Do(t.Context(), NewClient(WithEndpoints("http://fast.test/v1"), WithTransport(RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.RawQuery != "q=hi" {
+			t.Errorf("static fast query = %q", r.URL.RawQuery)
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"ok":true}`))}, nil
+	}))), struct {
+		Q string `query:"q"`
+	}{Q: "hi"}); err != nil || !res.OK {
+		t.Fatalf("static fast query GET = %+v, %v", res, err)
+	}
+	if _, err := GET[struct {
+		C string `cookie:"c"`
+	}, jsonOut]("/items").Do(t.Context(), cFast, struct {
+		C string `cookie:"c"`
+	}{C: "bad\x00"}); err == nil {
+		t.Fatal("expected build error in doFast")
+	}
+	if _, err := POST[failBodyWrap, struct{}]("/x").Do(t.Context(), cFast, failBodyWrap{Body: failBodyVal{true}}); err == nil {
+		t.Fatal("expected body validation error in doFast")
+	}
+	if _, err := POST[struct {
+		S StreamBody `body:"stream"`
+	}, struct{}]("/x").Do(t.Context(), cFast, struct {
+		S StreamBody `body:"stream"`
+	}{}); err == nil {
+		t.Fatal("expected PrepareBody error in doFast")
+	}
+
+	// Slow path branches via middleware/retry: build err, ValidateValue(in) err, Expand err, ValidateValue(p.Body) err, ResolveRequestURL err, stream finalizeStreamRead with cancel+closeErr.
+	mw := Middleware(func(next http.RoundTripper) http.RoundTripper { return next })
+	cSlow := NewClient(WithEndpoints("http://slow.test/v1"), WithMiddleware(mw), WithTransport(RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		info, ok := CallInfoFromContext(r.Context())
+		if !ok || info.CorrelationID == "" || (r.URL.Path == "/v1/ok" && info.Meta["k"] != "v") {
+			t.Errorf("unexpected slow CallInfo: %+v", info)
+		}
+		if r.URL.Path == "/v1/stream-cancel" {
+			return &http.Response{
+				StatusCode: 200,
+				Header:     make(http.Header),
+				Body:       &closeErrBody{Reader: strings.NewReader("ok"), closeErr: errors.New("close failed")},
+			}, nil
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: http.NoBody}, nil
+	})))
+	if _, err := GET[failValIn, struct{}]("/x/{id}").Do(t.Context(), cSlow, failValIn{ID: "1", invalid: true}); err == nil {
+		t.Fatal("expected slow input validation err")
+	}
+	if _, err := GET[dynQueryIn, struct{}]("/x/{id}").Do(t.Context(), cSlow, dynQueryIn{ID: ".."}); err == nil {
+		t.Fatal("expected slow Expand err")
+	}
+	if _, err := POST[failBodyWrap, struct{}]("/x").Do(t.Context(), cSlow, failBodyWrap{Body: failBodyVal{true}}); err == nil {
+		t.Fatal("expected slow body validation err")
+	}
+	if _, err := GET[struct{}, struct{}]("/%zz").Do(t.Context(), cSlow, struct{}{}); err == nil {
+		t.Fatal("expected slow ResolveRequestURL err")
+	}
+	_, _ = GET[struct{}, struct{}]("/ok", WithMeta(map[string]any{"k": "v"})).Do(t.Context(), cSlow, struct{}{})
+
+	ctxStream, cancelStream := context.WithCancel(t.Context())
+	streamOut, err := GET[struct{}, StreamBody]("/stream-cancel").Do(ctxStream, cSlow, struct{}{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelStream()
+	if err := streamOut.Reader.Close(); err == nil {
+		t.Fatal("expected stream closeErr")
+	}
+
+	// decodeResponse direct with *[]byte, *string, large >4KB JSON streaming handoff, JSON over maxBytes < 4096, and zero-progress JSON reader.
+	var rawBytes []byte
+	if err := cSlow.decodeResponse(io.NopCloser(strings.NewReader("abc")), 3, "application/octet-stream", nil, &rawBytes); err != nil || string(rawBytes) != "abc" {
+		t.Fatalf("decodeResponse []byte = %q, %v", rawBytes, err)
+	}
+	var rawStr string
+	if err := cSlow.decodeResponse(io.NopCloser(strings.NewReader("xyz")), 3, "text/plain", nil, &rawStr); err != nil || rawStr != "xyz" {
+		t.Fatalf("decodeResponse string = %q, %v", rawStr, err)
+	}
+	largeVal := strings.Repeat("a", 5000)
+	var largeOut struct {
+		Value string `json:"value"`
+	}
+	largeBody := `{"value":"` + largeVal + `"}`
+	if err := cSlow.decodeResponse(io.NopCloser(strings.NewReader(largeBody)), int64(len(largeBody)), "application/json", nil, &largeOut); err != nil || largeOut.Value != largeVal {
+		t.Fatalf("decodeResponse >4KB JSON = len(%d), %v", len(largeOut.Value), err)
+	}
+	cTiny := NewClient(WithEndpoints("http://tiny.test"), WithMaxResponseBytes(4), WithTransport(RoundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"value":"toolong"}`))}, nil
+	})))
+	if _, err := GET[struct{}, jsonOut]("/").Do(t.Context(), cTiny, struct{}{}); !errors.Is(err, ErrBodyTooLarge) {
+		t.Fatalf("expected ErrBodyTooLarge, got %v", err)
+	}
+	cZero := NewClient(WithEndpoints("http://zero.test"), WithTransport(RoundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(edgeReader(func([]byte) (int, error) { return 0, nil }))}, nil
+	})))
+	if _, err := GET[struct{}, jsonOut]("/").Do(t.Context(), cZero, struct{}{}); !errors.Is(err, io.ErrNoProgress) {
+		t.Fatalf("expected ErrNoProgress, got %v", err)
+	}
+
+	// callCtx Value delegates non-CallInfo context keys cleanly.
+	type otherKey struct{}
+	parentWithKey := context.WithValue(t.Context(), otherKey{}, "hello")
+	cc := &callCtx{Context: parentWithKey, lci: lazyCallInfo{static: &callStatic{kind: "http"}}}
+	if cc.Value(otherKey{}) != "hello" {
+		t.Fatal("callCtx failed to delegate other key")
+	}
+
+	if h := buildHeaders(nil, nil, nil, ""); len(h) != 0 {
+		t.Fatalf("buildHeaders(nil) = %v", h)
+	}
+	type fastBoundIn struct {
+		ID   string `path:"id"`
+		Hdr  string `header:"X-Hdr"`
+		Body struct {
+			V string `json:"v"`
+		} `body:"json"`
+	}
+	type msgOut struct {
+		Value string `json:"value"`
+	}
+	cFastHdr := NewClient(WithEndpoints("http://fast.test"), WithTransport(RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"value":"ok"}`))}, nil
+	})))
+	if out, err := POST[fastBoundIn, msgOut]("/u/{id}").Do(t.Context(), cFastHdr, fastBoundIn{ID: "1", Hdr: "h", Body: struct {
+		V string `json:"v"`
+	}{V: "x"}}); err != nil || out.Value != "ok" {
+		t.Fatalf("fastBoundIn = %+v, %v", out, err)
+	}
+	if _, err := POST[fastBoundIn, msgOut]("/u/{id}").Do(t.Context(), cFastHdr, fastBoundIn{ID: "a/.."}); err == nil {
+		t.Fatal("expected doFast ResolveRequestURL error")
+	}
+	canceledCtx, cancelFn := context.WithCancel(t.Context())
+	cancelFn()
+	if _, err := GET[struct{}, struct{}]("/").Do(canceledCtx, cFastHdr, struct{}{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected canceled err, got %v", err)
+	}
+	type mpBodyIn struct {
+		B MultipartBody `body:"multipart"`
+	}
+	if _, err := POST[mpBodyIn, struct{}]("/").Do(t.Context(), cFastHdr, mpBodyIn{}); err == nil {
+		t.Fatal("expected doFast PrepareBodyMode error")
+	}
+	type streamIn struct {
+		Body StreamBody `body:"stream"`
+	}
+	cStreamErr := NewClient(WithEndpoints("http://stream.test"), WithTransport(RoundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("stream rt err")
+	})))
+	if _, err := POST[streamIn, struct{}]("/").Do(t.Context(), cStreamErr, streamIn{Body: StreamBody{Reader: io.NopCloser(strings.NewReader("x"))}}); err == nil {
+		t.Fatal("expected doStreamFast error")
+	}
+	cSlow500 := NewClient(WithEndpoints("http://slow500.test"), WithTransport(RoundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 500, Header: http.Header{}, Body: io.NopCloser(edgeReader(func([]byte) (int, error) { return 0, errors.New("read500") }))}, nil
+	})), WithMiddleware(func(next http.RoundTripper) http.RoundTripper {
+		return RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			r.URL.RawQuery = "mw=1"
+			return next.RoundTrip(r)
+		})
+	}))
+	if _, err := GET[struct{}, struct{}]("/").Do(t.Context(), cSlow500, struct{}{}); err == nil {
+		t.Fatal("expected non-2xx read error in doSlow")
+	}
+	cFastClientHdr := NewClient(WithEndpoints("http://fast.test"), WithHeaders(http.Header{"X-Client": {"1"}}), WithTransport(RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"value":"ok"}`))}, nil
+	})))
+	if out, err := POST[fastBoundIn, msgOut]("/u/{id}").Do(t.Context(), cFastClientHdr, fastBoundIn{ID: "a/b", Hdr: "h", Body: struct {
+		V string `json:"v"`
+	}{V: "x"}}); err != nil || out.Value != "ok" {
+		t.Fatalf("fastBoundIn slash + baseHdr = %+v, %v", out, err)
+	}
+	if err := NewClient().decodeResponse(nil, 0, "", nil, &struct{}{}); err != nil {
+		t.Fatalf("decodeResponse nil NoBody empty = %v", err)
+	}
+}

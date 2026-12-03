@@ -1,12 +1,15 @@
 package wire
 
 import (
+	"cmp"
 	"math"
 	"sync"
 	"time"
 
 	"github.com/ecospec/defgo/balancer"
 )
+
+const budgetCost int64 = 1_000_000
 
 type RetryBudgetConfig struct {
 	Disabled            bool
@@ -17,61 +20,43 @@ type RetryBudgetConfig struct {
 }
 
 type retryBucket struct {
-	sliceID int64
-	delta   int64
-	used    bool
+	sliceID, delta int64
+	used           bool
 }
 
 type RetryBudget struct {
-	mu              sync.Mutex
-	disabled        bool
-	now             func() time.Duration
-	slice           time.Duration
-	reserve         int64
-	deposit         int64
-	depositFraction float64
-	withdrawCost    int64
-	buckets         [10]retryBucket
-	fractions       [10]float64
+	mu               sync.Mutex
+	disabled         bool
+	now              func() time.Duration
+	slice            time.Duration
+	reserve, deposit int64
+	depositFraction  float64
+	buckets          [10]retryBucket
+	fractions        [10]float64
 }
 
 func NewRetryBudget(cfg *RetryBudgetConfig) *RetryBudget {
-	c := RetryBudgetConfig{}
+	var c RetryBudgetConfig
 	if cfg != nil {
 		c = *cfg
 	}
 	if c.PercentCanRetry == 0 || math.IsNaN(c.PercentCanRetry) || math.IsInf(c.PercentCanRetry, 0) {
-		c.PercentCanRetry = 0.2
+		c.PercentCanRetry = .2
 	}
-	if c.MinRetriesPerSecond <= 0 {
-		c.MinRetriesPerSecond = 10
-	}
-	if c.TTL <= 0 {
-		c.TTL = 10 * time.Second
-	}
+	c.MinRetriesPerSecond, c.TTL = cmp.Or(max(0, c.MinRetriesPerSecond), 10), cmp.Or(max(0, c.TTL), 10*time.Second)
 	if c.Now == nil {
-		createdAt := time.Now()
-		c.Now = func() time.Duration { return time.Since(createdAt) }
+		t0 := time.Now()
+		c.Now = func() time.Duration { return time.Since(t0) }
 	}
-	// Fixed-point tokens keep request and retry accounting allocation-free.
-	const cost int64 = 1_000_000
-	rb := &RetryBudget{disabled: c.Disabled, now: c.Now, slice: max(time.Nanosecond, c.TTL/10), withdrawCost: cost}
-	rb.reserve = budgetTokens(float64(c.MinRetriesPerSecond) * c.TTL.Seconds() * float64(cost))
+	clamp := func(v float64) int64 { return int64(min(v, float64(math.MaxInt64))) }
+	rb := &RetryBudget{disabled: c.Disabled, now: c.Now, slice: max(time.Nanosecond, c.TTL/10), reserve: clamp(float64(c.MinRetriesPerSecond) * c.TTL.Seconds() * float64(budgetCost))}
 	if c.PercentCanRetry > 0 {
-		tokens := c.PercentCanRetry * float64(cost)
-		rb.deposit = budgetTokens(tokens)
-		if rb.deposit < math.MaxInt64 {
+		tokens := c.PercentCanRetry * float64(budgetCost)
+		if rb.deposit = clamp(tokens); rb.deposit < math.MaxInt64 {
 			rb.depositFraction = tokens - float64(rb.deposit)
 		}
 	}
 	return rb
-}
-
-func budgetTokens(value float64) int64 {
-	if value >= float64(math.MaxInt64) {
-		return math.MaxInt64
-	}
-	return int64(value)
 }
 
 func addBudgetTokens(a, b int64) int64 {
@@ -85,23 +70,18 @@ func addBudgetTokens(a, b int64) int64 {
 }
 
 func (rb *RetryBudget) balance() (*retryBucket, int64) {
-	id := int64(max(0, rb.now()) / rb.slice)
-	balance := rb.reserve
-	fraction := 0.0
+	id, bal, frac := int64(max(0, rb.now())/rb.slice), rb.reserve, 0.0
 	for i := range rb.buckets {
-		bucket := &rb.buckets[i]
-		if bucket.used && (bucket.sliceID > id || id-bucket.sliceID >= 10) {
-			*bucket = retryBucket{}
-			rb.fractions[i] = 0
+		if b := &rb.buckets[i]; b.used && (b.sliceID > id || id-b.sliceID >= 10) {
+			*b, rb.fractions[i] = retryBucket{}, 0
 		}
-		balance = addBudgetTokens(balance, bucket.delta)
-		fraction += rb.fractions[i]
+		bal, frac = addBudgetTokens(bal, rb.buckets[i].delta), frac+rb.fractions[i]
 	}
-	bucket := &rb.buckets[id%10]
-	if !bucket.used {
-		*bucket = retryBucket{sliceID: id, used: true}
+	b := &rb.buckets[id%10]
+	if !b.used {
+		*b = retryBucket{sliceID: id, used: true}
 	}
-	return bucket, addBudgetTokens(balance, int64(fraction))
+	return b, addBudgetTokens(bal, int64(frac))
 }
 
 func (rb *RetryBudget) RecordRequest() {
@@ -109,14 +89,11 @@ func (rb *RetryBudget) RecordRequest() {
 		return
 	}
 	rb.mu.Lock()
-	defer rb.mu.Unlock()
-	bucket, _ := rb.balance()
-	bucket.delta = addBudgetTokens(bucket.delta, rb.deposit)
-	// Carry sub-token deposits within their TTL slice instead of discarding them.
-	fraction := rb.fractions[bucket.sliceID%10] + rb.depositFraction
-	whole := int64(fraction)
-	bucket.delta = addBudgetTokens(bucket.delta, whole)
-	rb.fractions[bucket.sliceID%10] = fraction - float64(whole)
+	b, _ := rb.balance()
+	frac := rb.fractions[b.sliceID%10] + rb.depositFraction
+	whole := int64(frac)
+	b.delta, rb.fractions[b.sliceID%10] = addBudgetTokens(addBudgetTokens(b.delta, rb.deposit), whole), frac-float64(whole)
+	rb.mu.Unlock()
 }
 
 func (rb *RetryBudget) AllowRetry() bool {
@@ -124,18 +101,17 @@ func (rb *RetryBudget) AllowRetry() bool {
 		return true
 	}
 	rb.mu.Lock()
-	defer rb.mu.Unlock()
-	bucket, balance := rb.balance()
-	if balance < rb.withdrawCost {
-		return false
+	b, bal := rb.balance()
+	ok := bal >= budgetCost
+	if ok {
+		b.delta = addBudgetTokens(b.delta, -budgetCost)
 	}
-	bucket.delta = addBudgetTokens(bucket.delta, -rb.withdrawCost)
-	return true
+	rb.mu.Unlock()
+	return ok
 }
 
 func ClassifyHTTPStatus(status int) balancer.PickFaultCode {
-	switch status {
-	case 429, 502, 503, 504:
+	if status == 429 || status == 502 || status == 503 || status == 504 {
 		return balancer.PickFaultUnavailable
 	}
 	if status >= 500 {

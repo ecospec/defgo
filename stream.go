@@ -9,16 +9,31 @@ import (
 	"fmt"
 	"io"
 	"mime"
-	"mime/multipart"
 	"net/http"
-	"net/url"
 	"reflect"
-	"slices"
 	"strings"
 	"sync"
 
 	"github.com/ecospec/defgo/balancer"
 	"github.com/ecospec/defgo/internal/wire"
+)
+
+type outKind uint8
+
+const (
+	outStructEmpty outKind = iota
+	outBytes
+	outString
+	outStream
+	outJSON
+)
+
+type cleanupClosers = wire.CleanupClosers
+
+var (
+	emptyJSONReader io.Reader = bytes.NewReader(nil)
+	jsonSmallPool             = sync.Pool{New: func() any { return new([4096]byte) }}
+	jsonDecPool               = sync.Pool{New: func() any { return jsontext.NewDecoder(emptyJSONReader) }}
 )
 
 func closeBodyErr(rc io.ReadCloser) error {
@@ -28,274 +43,20 @@ func closeBodyErr(rc io.ReadCloser) error {
 	return rc.Close()
 }
 
-type progressReader struct {
-	io.ReadCloser
-	fn    func(int64, int64)
-	total int64
-	read  int64
-}
-
-type progressPanicError struct {
-	err error
-}
-
-func (e progressPanicError) Error() string { return e.err.Error() }
-func (e progressPanicError) Unwrap() error { return e.err }
-
-func (r *progressReader) Read(p []byte) (int, error) {
-	n, err := r.ReadCloser.Read(p)
-	if n > 0 {
-		r.read += int64(n)
-		if panicErr := r.notify(); panicErr != nil {
-			return n, panicErr
-		}
-	}
-	return n, err
-}
-
-func (r *progressReader) notify() (err error) {
-	defer func() {
-		if p := recover(); p != nil {
-			err = progressPanicError{err: fmt.Errorf("defgo: progress observer panic: %v", p)}
-		}
-	}()
-	r.fn(r.read, r.total)
-	return nil
-}
-
-type errTrackingReader struct {
-	io.ReadCloser
-	n   int64
-	err error
-	eof bool
-}
-
-func (r *errTrackingReader) Read(p []byte) (int, error) {
-	n, err := r.ReadCloser.Read(p)
-	r.n += int64(n)
-	if err != nil {
-		if errors.Is(err, io.EOF) {
-			r.eof = true
-		} else if r.err == nil {
-			r.err = err
-		}
-	}
-	return n, err
-}
-
-type cleanupClosers struct {
-	mu      sync.Mutex
-	closers []io.Closer
-}
-
-func (c *cleanupClosers) add(cl io.Closer) {
-	c.mu.Lock()
-	c.closers = append(c.closers, cl)
-	c.mu.Unlock()
-}
-
-func (c *cleanupClosers) closeAll() {
-	c.mu.Lock()
-	list := slices.Clone(c.closers)
-	c.closers = nil
-	c.mu.Unlock()
-	for _, cl := range list {
-		_ = cl.Close()
-	}
-}
-
-type onceCloseTracker struct {
-	mu     sync.Mutex
-	rc     io.ReadCloser
-	closed bool
-}
-
-func (t *onceCloseTracker) Read(p []byte) (int, error) {
-	return t.rc.Read(p)
-}
-
-func (t *onceCloseTracker) Close() error {
-	t.mu.Lock()
-	if t.closed {
-		t.mu.Unlock()
-		return nil
-	}
-	t.closed = true
-	t.mu.Unlock()
-	return t.rc.Close()
-}
-
-type preparedBody struct {
-	contentType   string
-	contentLength int64
-	first         io.ReadCloser
-	getBody       func() (io.ReadCloser, error)
-}
-
-func buildMultipartBytes(v MultipartBody) ([]byte, string, error) {
-	var buf bytes.Buffer
-	w := multipart.NewWriter(&buf)
-	if err := v.Build(w); err != nil {
-		return nil, "", fmt.Errorf("defgo: multipart build failed: %w", err)
-	}
-	if err := w.Close(); err != nil {
-		return nil, "", fmt.Errorf("defgo: multipart close failed: %w", err)
-	}
-	return buf.Bytes(), w.FormDataContentType(), nil
-}
-
-func prepareBody(body any, jsonOpts jsonv2.Options, cleanup *cleanupClosers) (preparedBody, error) {
-	switch v := body.(type) {
-	case nil:
-		return preparedBody{}, nil
-	case string:
-		data := []byte(v)
-		return preparedBody{
-			contentType:   "text/plain; charset=utf-8",
-			contentLength: int64(len(data)),
-			first:         io.NopCloser(bytes.NewReader(data)),
-			getBody:       func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data)), nil },
-		}, nil
-	case []byte:
-		data := bytes.Clone(v)
-		return preparedBody{
-			contentType:   "application/octet-stream",
-			contentLength: int64(len(data)),
-			first:         io.NopCloser(bytes.NewReader(data)),
-			getBody:       func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data)), nil },
-		}, nil
-	case url.Values:
-		data := []byte(v.Encode())
-		return preparedBody{
-			contentType:   "application/x-www-form-urlencoded",
-			contentLength: int64(len(data)),
-			first:         io.NopCloser(bytes.NewReader(data)),
-			getBody:       func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data)), nil },
-		}, nil
-	case MultipartBody:
-		if v.Build == nil {
-			return preparedBody{}, errors.New("defgo: multipart builder cannot be nil")
-		}
-		data, ct, err := buildMultipartBytes(v)
-		if err != nil {
-			return preparedBody{}, err
-		}
-		return preparedBody{
-			contentType:   ct,
-			contentLength: int64(len(data)),
-			first:         io.NopCloser(bytes.NewReader(data)),
-			getBody: func() (io.ReadCloser, error) {
-				b, _, err := buildMultipartBytes(v)
-				if err != nil {
-					return nil, err
-				}
-				return io.NopCloser(bytes.NewReader(b)), nil
-			},
-		}, nil
-	case StreamBody:
-		return prepareStreamBody(v, cleanup)
-	case jsontext.Value:
-		data := bytes.Clone([]byte(v))
-		return preparedBody{
-			contentType:   "application/json",
-			contentLength: int64(len(data)),
-			first:         io.NopCloser(bytes.NewReader(data)),
-			getBody:       func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data)), nil },
-		}, nil
-	default:
-		data, err := jsonv2.Marshal(body, jsonOpts)
-		if err != nil {
-			return preparedBody{}, fmt.Errorf("defgo: marshal request JSON: %w", err)
-		}
-		return preparedBody{
-			contentType:   "application/json",
-			contentLength: int64(len(data)),
-			first:         io.NopCloser(bytes.NewReader(data)),
-			getBody:       func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data)), nil },
-		}, nil
-	}
-}
-
-func prepareStreamBody(v StreamBody, cleanup *cleanupClosers) (preparedBody, error) {
-	if v.Reader == nil && v.Rewind == nil {
-		return preparedBody{}, errors.New("defgo: StreamBody requires Reader or Rewind")
-	}
-	if v.Rewind != nil {
-		var first io.ReadCloser
-		if v.Reader != nil {
-			tracked := &onceCloseTracker{rc: v.Reader}
-			cleanup.add(tracked)
-			first = tracked
-		} else {
-			r, err := v.Rewind()
-			if r != nil {
-				tracked := &onceCloseTracker{rc: r}
-				cleanup.add(tracked)
-				first = tracked
-			}
-			if err != nil {
-				return preparedBody{}, fmt.Errorf("defgo: StreamBody.Rewind failed: %w", err)
-			}
-			if first == nil {
-				return preparedBody{}, errors.New("defgo: StreamBody.Rewind returned nil reader")
-			}
-		}
-		rewind := v.Rewind
-		return preparedBody{
-			contentType:   v.ContentType,
-			contentLength: v.ContentLength,
-			first:         first,
-			getBody: func() (io.ReadCloser, error) {
-				r, err := rewind()
-				if r != nil {
-					tracked := &onceCloseTracker{rc: r}
-					cleanup.add(tracked)
-					r = tracked
-				}
-				if err != nil {
-					return nil, fmt.Errorf("defgo: StreamBody.Rewind failed: %w", err)
-				}
-				if r == nil {
-					return nil, errors.New("defgo: StreamBody.Rewind returned nil reader")
-				}
-				return r, nil
-			},
-		}, nil
-	}
-	underlying := &onceCloseTracker{rc: v.Reader}
-	cleanup.add(underlying)
-	if seeker, ok := v.Reader.(io.Seeker); ok {
-		offset, err := seeker.Seek(0, io.SeekCurrent)
-		if err == nil {
-			return preparedBody{
-				contentType:   v.ContentType,
-				contentLength: v.ContentLength,
-				first:         io.NopCloser(v.Reader),
-				getBody: func() (io.ReadCloser, error) {
-					if _, err := seeker.Seek(offset, io.SeekStart); err != nil {
-						return nil, fmt.Errorf("%w: %w", ErrStreamNotSeekable, err)
-					}
-					return io.NopCloser(v.Reader), nil
-				},
-			}, nil
-		}
-	}
-	return preparedBody{
-		contentType:   v.ContentType,
-		contentLength: v.ContentLength,
-		first:         underlying,
-		getBody:       nil,
-	}, nil
+func prepareBody(body any, jsonOpts jsonv2.Options, cleanup *cleanupClosers) (wire.PreparedBody, error) {
+	return wire.PrepareBody(body, jsonOpts, cleanup, ErrStreamNotSeekable)
 }
 
 type trackedResponseBody struct {
 	io.ReadCloser
-	finalize func(error)
+	af        *attemptFinalizer
+	status    int
+	parentCtx context.Context
 }
 
 func (b *trackedResponseBody) Close() error {
 	err := b.ReadCloser.Close()
-	b.finalize(err)
+	finalizeStreamRead(b.af, b.status, b.parentCtx, err)
 	return err
 }
 
@@ -308,112 +69,148 @@ func finalizeStreamRead(af *attemptFinalizer, status int, parentCtx context.Cont
 }
 
 func finalizeAfterRead(af *attemptFinalizer, status int, parentCtx context.Context, err error) {
-	if af == nil {
+	if err == nil {
+		af.finalize(status, true, wire.ClassifyHTTPStatus(status), nil)
 		return
 	}
-	if _, isPanic := errors.AsType[progressPanicError](err); isPanic {
-		af.finalize(status, false, balancer.PickFaultOK, err)
-		return
-	}
-	if parentCtx.Err() != nil {
+	if _, isPanic := errors.AsType[wire.ProgressPanicError](err); isPanic || parentCtx.Err() != nil {
 		af.finalize(status, false, balancer.PickFaultOK, err)
 		return
 	}
 	af.finalize(status, true, balancer.PickFaultUnreachable, err)
 }
 
-func wrapBodyReadError(err error, tracked *errTrackingReader, length int64) error {
-	if errors.Is(err, wire.ErrBufferExceeded) {
-		return fmt.Errorf("%w: %w", ErrBodyTooLarge, err)
-	}
-	if _, isPanic := errors.AsType[progressPanicError](err); isPanic {
-		return err
-	}
-	if _, isPanic := errors.AsType[progressPanicError](tracked.err); isPanic {
-		return tracked.err
-	}
-	if tracked.err != nil {
-		return tracked.err
-	}
-	if (tracked.eof || errors.Is(err, io.EOF)) && length > 0 && tracked.n < length {
-		return io.ErrUnexpectedEOF
-	}
-	return err
-}
-
 func readResponseBytes(body io.ReadCloser, length, limit int64, progress func(int64, int64)) ([]byte, error) {
-	defer body.Close()
-	if progress != nil {
-		body = &progressReader{ReadCloser: body, fn: progress, total: length}
-	}
-	tracked := &errTrackingReader{ReadCloser: body}
-	limited := wire.NewByteCountReader(tracked, limit)
-	var buf bytes.Buffer
-	var chunk [32 << 10]byte
-	for {
-		n, err := limited.Read(chunk[:])
-		buf.Write(chunk[:n])
-		if err != nil {
-			if errors.Is(err, io.EOF) && (length <= 0 || tracked.n >= length) {
-				return buf.Bytes(), nil
-			}
-			return nil, wrapBodyReadError(err, tracked, length)
-		}
-		if n == 0 {
-			return nil, io.ErrNoProgress
-		}
-	}
+	defer func() { _ = closeBodyErr(body) }()
+	return wire.ReadBoundedBytes(body, length, limit, progress, ErrBodyTooLarge)
 }
 
-func isJSONMediaType(contentType string) bool {
-	media, _, err := mime.ParseMediaType(contentType)
-	return err == nil && (strings.EqualFold(media, "application/json") || strings.HasSuffix(strings.ToLower(media), "+json"))
+func isJSONMediaType(ct string) bool {
+	if ct == "application/json" || ct == "application/json; charset=utf-8" {
+		return true
+	}
+	mt, _, err := mime.ParseMediaType(ct)
+	return err == nil && (mt == "application/json" || (strings.HasSuffix(mt, "+json") && len(mt) > 5))
 }
 
 func (c *Client) decodeResponse(body io.ReadCloser, length int64, contentType string, progress func(int64, int64), dst any) error {
-	maxBytes := c.effectiveMaxResponseBytes()
-	switch d := dst.(type) {
+	kind := outJSON
+	switch dst.(type) {
 	case *struct{}:
-		return wire.DrainAndClose(body, c.effectiveMaxDrainBytes())
-	case *string:
-		data, err := readResponseBytes(body, length, maxBytes, progress)
-		if err != nil {
-			return err
-		}
-		*d = string(data)
-		return nil
+		kind = outStructEmpty
 	case *[]byte:
-		data, err := readResponseBytes(body, length, maxBytes, progress)
+		kind = outBytes
+	case *string:
+		kind = outString
+	}
+	return c.decodeResponseWith(body, length, contentType, progress, dst, kind, true)
+}
+
+func (c *Client) decodeResponseWith(body io.ReadCloser, length int64, contentType string, progress func(int64, int64), dst any, kind outKind, canValidate bool) error {
+	if body == nil {
+		body = http.NoBody
+	}
+	limit := c.effectiveMaxResponseBytes()
+	switch kind {
+	case outStructEmpty:
+		if body == http.NoBody {
+			return nil
+		}
+		_, err := readResponseBytes(body, length, limit, progress)
+		return err
+	case outBytes, outString:
+		b, err := readResponseBytes(body, length, limit, progress)
 		if err != nil {
 			return err
 		}
-		*d = data
+		if kind == outBytes {
+			*dst.(*[]byte) = b
+		} else {
+			*dst.(*string) = string(b)
+		}
 		return nil
 	}
 	if !isJSONMediaType(contentType) {
 		_ = wire.DrainAndClose(body, c.effectiveMaxDrainBytes())
 		return fmt.Errorf("%w: %q", ErrInvalidMediaType, contentType)
 	}
-	defer body.Close()
-	if progress != nil {
-		body = &progressReader{ReadCloser: body, fn: progress, total: length}
-	}
-	tracked := &errTrackingReader{ReadCloser: body}
-	limited := wire.NewByteCountReader(tracked, maxBytes)
-	if err := jsonv2.UnmarshalRead(limited, dst, c.jsonOpts); err != nil {
-		return wrapBodyReadError(err, tracked, length)
-	}
-	if tracked.err != nil || (length > 0 && tracked.n < length) {
-		return wrapBodyReadError(io.ErrUnexpectedEOF, tracked, length)
-	}
-	if err := validateValue(dst); err != nil {
+	err := c.decodeJSONBody(body, length, limit, progress, dst)
+	_ = closeBodyErr(body)
+	if err != nil || !canValidate {
 		return err
 	}
-	rv := reflect.ValueOf(dst)
-	if rv.Kind() == reflect.Pointer && !rv.IsNil() {
-		if err := validateValue(rv.Elem().Interface()); err != nil {
+	if err := wire.ValidateValue(dst); err != nil {
+		return err
+	}
+	if rv := reflect.ValueOf(dst).Elem(); rv.Kind() == reflect.Pointer {
+		return wire.ValidateValue(rv.Interface())
+	}
+	return nil
+}
+
+func (c *Client) decodeJSONBody(body io.ReadCloser, length, maxBytes int64, progress func(int64, int64), dst any) error {
+	if progress == nil && (maxBytes <= 0 || maxBytes >= 4096) {
+		small, n := jsonSmallPool.Get().(*[4096]byte), 0
+		var err error
+		for n < len(small) {
+			var k int
+			k, err = body.Read(small[n:])
+			n += k
+			if err != nil {
+				break
+			}
+			if k == 0 {
+				err = io.ErrNoProgress
+				break
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			if length > 0 && int64(n) < length {
+				jsonSmallPool.Put(small)
+				return io.ErrUnexpectedEOF
+			}
+			err = jsonv2.Unmarshal(small[:n], dst, c.jsonOpts)
+			jsonSmallPool.Put(small)
+			if err != nil {
+				return fmt.Errorf("defgo: decode response JSON: %w", err)
+			}
+			return nil
+		}
+		if err != nil {
+			jsonSmallPool.Put(small)
 			return err
 		}
+		defer jsonSmallPool.Put(small)
+		body = io.NopCloser(io.MultiReader(bytes.NewReader(small[:n]), body))
+	}
+	if progress != nil {
+		body = &wire.ProgressReader{ReadCloser: body, Fn: progress, Total: length}
+	}
+	limited := wire.NewByteCountReader(body, maxBytes)
+	dec := jsonDecPool.Get().(*jsontext.Decoder)
+	defer func() {
+		dec.Reset(emptyJSONReader)
+		jsonDecPool.Put(dec)
+	}()
+	dec.Reset(limited, c.jsonOpts)
+	err := jsonv2.UnmarshalDecode(dec, dst)
+	if err == nil {
+		if _, tokErr := dec.ReadToken(); tokErr != io.EOF {
+			if tokErr != nil {
+				err = tokErr
+			} else {
+				err = &jsontext.SyntacticError{ByteOffset: dec.InputOffset(), Err: errors.New("after top-level value")}
+			}
+		}
+	}
+	if err == nil && limited.Err != nil {
+		err = limited.Err
+	}
+	if err != nil {
+		if wErr := wire.WrapBodyReadError(err, limited, length, ErrBodyTooLarge); wErr != err {
+			return wErr
+		}
+		return fmt.Errorf("defgo: decode response JSON: %w", err)
 	}
 	return nil
 }

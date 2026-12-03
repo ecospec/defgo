@@ -1,14 +1,22 @@
 package wire
 
 import (
+	"bytes"
+	"context"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"mime/multipart"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ecospec/defgo/balancer"
 )
 
 func TestBackoffDelay(t *testing.T) {
@@ -204,4 +212,203 @@ func TestByteCountReader(t *testing.T) {
 	if err := r.Close(); !errors.Is(err, boom) {
 		t.Fatal(err)
 	}
+}
+
+type timeoutNetErr struct{ timeout bool }
+
+func (e timeoutNetErr) Error() string   { return "timeout" }
+func (e timeoutNetErr) Timeout() bool   { return e.timeout }
+func (e timeoutNetErr) Temporary() bool { return false }
+
+type errReadSeeker struct {
+	*strings.Reader
+	closed  bool
+	seekErr error
+}
+
+func (s *errReadSeeker) Close() error { s.closed = true; return nil }
+func (s *errReadSeeker) Seek(off int64, whence int) (int64, error) {
+	if s.seekErr != nil && whence == io.SeekStart {
+		return 0, s.seekErr
+	}
+	return s.Reader.Seek(off, whence)
+}
+
+type failWriter struct{ err error }
+
+func (f failWriter) Write([]byte) (int, error) { return 0, f.err }
+
+type closeCountReader struct {
+	io.Reader
+	closes int
+}
+
+func (c *closeCountReader) Close() error { c.closes++; return nil }
+
+type zeroProgressReader struct{}
+
+func (z *zeroProgressReader) Read([]byte) (int, error) { return 0, nil }
+func (z *zeroProgressReader) Close() error             { return nil }
+
+func TestResilienceHelpers(t *testing.T) {
+	p := NormalizeRetryPolicy(RetryPolicy{BaseDelay: time.Millisecond, MaxDelay: time.Second, MaxRetryAfter: time.Second, Jitter: -1})
+	d, ra, hasRA, exceedsRA := EvalRetryDelay(p, 0, 503, http.Header{"Retry-After": {"0"}})
+	if d != 0 || ra != 0 || !hasRA || exceedsRA {
+		t.Fatalf("EvalRetryDelay = %v, %v, %v, %v", d, ra, hasRA, exceedsRA)
+	}
+	for _, hdr := range []http.Header{nil, {}, {"Retry-After": {""}}, {"Retry-After": {"   "}}} {
+		d, ra, hasRA, exceedsRA = EvalRetryDelay(p, 0, 503, hdr)
+		if d != time.Millisecond || ra != 0 || hasRA || exceedsRA {
+			t.Fatalf("EvalRetryDelay(%v) = %v, %v, %v, %v", hdr, d, ra, hasRA, exceedsRA)
+		}
+	}
+	if err := SleepContext(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := SleepContext(t.Context(), time.Microsecond); err != nil {
+		t.Fatal(err)
+	}
+	canceled, cancel := context.WithCancelCause(t.Context())
+	cause := errors.New("stop")
+	cancel(cause)
+	if err := SleepContext(canceled, time.Second); !errors.Is(err, cause) {
+		t.Fatalf("SleepContext canceled = %v", err)
+	}
+
+	if !IsTimeoutErr(context.DeadlineExceeded) || !IsTimeoutErr(timeoutNetErr{true}) || IsTimeoutErr(errors.New("other")) {
+		t.Fatal("IsTimeoutErr mismatch")
+	}
+	if att, code := ClassifyAttempt(canceled, errors.New("x")); att || code != balancer.PickFaultOK {
+		t.Fatalf("ClassifyAttempt canceled = %v, %v", att, code)
+	}
+	if att, code := ClassifyAttempt(t.Context(), timeoutNetErr{true}); !att || code != balancer.PickFaultTimeout {
+		t.Fatalf("ClassifyAttempt timeout = %v, %v", att, code)
+	}
+	if att, code := ClassifyAttempt(t.Context(), errors.New("conn")); !att || code != balancer.PickFaultUnreachable {
+		t.Fatalf("ClassifyAttempt unreachable = %v, %v", att, code)
+	}
+
+	var cl CleanupClosers
+	tr := &closeCountReader{Reader: strings.NewReader("a")}
+	wrapped := cl.Track(tr)
+	_ = wrapped.Close()
+	_ = wrapped.Close()
+	cl.CloseAll()
+	if tr.closes != 1 {
+		t.Fatalf("OnceCloseTracker closes = %d", tr.closes)
+	}
+
+	notSeek := errors.New("not seekable")
+	var cl2 CleanupClosers
+	defer cl2.CloseAll()
+	var noJSONOpts jsonv2.Options
+	if pb, err := PrepareBody(nil, noJSONOpts, &cl2, notSeek); err != nil || pb.First != nil {
+		t.Fatal(pb, err)
+	}
+	for _, in := range []any{"hi", []byte("ab"), url.Values{"k": {"v"}}, jsontext.Value(`{"a":1}`), map[string]int{"x": 1}} {
+		pb, err := PrepareBody(in, noJSONOpts, &cl2, notSeek)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r, err := pb.GetBody(); err != nil {
+			t.Fatal(err)
+		} else {
+			_ = r.Close()
+		}
+		_ = pb.First.Close()
+	}
+	if _, err := PrepareBody(make(chan int), noJSONOpts, &cl2, notSeek); err == nil {
+		t.Fatal("expected JSON marshal error")
+	}
+	if _, err := PrepareBody(MultipartBody{}, noJSONOpts, &cl2, notSeek); err == nil {
+		t.Fatal("expected nil multipart error")
+	}
+	if _, err := PrepareBody(MultipartBody{Build: func(*multipart.Writer) error { return errors.New("fail") }}, noJSONOpts, &cl2, notSeek); err == nil {
+		t.Fatal("expected multipart build error")
+	}
+	if _, err := PrepareBody(MultipartBody{Build: func(w *multipart.Writer) error {
+		*w = *multipart.NewWriter(failWriter{errors.New("close fail")})
+		return nil
+	}}, noJSONOpts, &cl2, notSeek); err == nil {
+		t.Fatal("expected multipart close error")
+	}
+	mp, err := PrepareBody(MultipartBody{Build: func(w *multipart.Writer) error { return w.WriteField("k", "v") }}, noJSONOpts, &cl2, notSeek)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := mp.GetBody(); err != nil {
+		t.Fatal(err)
+	} else {
+		_ = r.Close()
+	}
+	if _, err := PrepareBody(StreamBody{}, noJSONOpts, &cl2, notSeek); err == nil {
+		t.Fatal("expected empty StreamBody error")
+	}
+	if _, err := PrepareBody(StreamBody{Rewind: func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader("ok")), nil }}, noJSONOpts, &cl2, notSeek); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PrepareBody(StreamBody{Rewind: func() (io.ReadCloser, error) { return &trackedReader{}, errors.New("rw") }}, noJSONOpts, &cl2, notSeek); err == nil {
+		t.Fatal("expected Rewind error")
+	}
+	if _, err := PrepareBody(StreamBody{Rewind: func() (io.ReadCloser, error) { return nil, nil }}, noJSONOpts, &cl2, notSeek); err == nil {
+		t.Fatal("expected nil rewind reader error")
+	}
+	if pb, err := PrepareBody(StreamBody{Reader: io.NopCloser(strings.NewReader("first")), Rewind: func() (io.ReadCloser, error) { return nil, nil }}, noJSONOpts, &cl2, notSeek); err != nil || pb.First == nil {
+		t.Fatal(pb, err)
+	}
+	rs := &errReadSeeker{Reader: strings.NewReader("seek")}
+	pbSeek, err := PrepareBody(StreamBody{Reader: rs}, noJSONOpts, &cl2, notSeek)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := pbSeek.GetBody(); err != nil {
+		t.Fatal(err)
+	} else {
+		_ = r.Close()
+	}
+	rs.seekErr = errors.New("seek fail")
+	if _, err := pbSeek.GetBody(); !errors.Is(err, notSeek) {
+		t.Fatalf("expected notSeek err, got %v", err)
+	}
+	if pbNonSeek, err := PrepareBody(StreamBody{Reader: &trackedReader{reader: strings.NewReader("plain")}}, jsonv2.Deterministic(true), &cl2, notSeek); err != nil || pbNonSeek.GetBody != nil {
+		t.Fatal(pbNonSeek, err)
+	}
+	if pbOpt, err := PrepareBody(struct{ A, B int }{1, 2}, jsonv2.Deterministic(true), &cl2, notSeek); err != nil || pbOpt.First == nil {
+		t.Fatal(pbOpt, err)
+	} else {
+		_ = pbOpt.First.Close()
+	}
+	// Cover buildMultipart w.Close error with failing Write or closed buffer? Wait: w.Close only errors if boundary write fails (unused buffer can't fail on Close), let's check coverage.
+
+	var gotRead int64
+	data, err := ReadBoundedBytes(io.NopCloser(strings.NewReader("hello")), 5, 10, func(n, total int64) { gotRead = n }, ErrBufferExceeded)
+	if err != nil || string(data) != "hello" || gotRead != 5 {
+		t.Fatalf("ReadBoundedBytes = %q, %d, %v", data, gotRead, err)
+	}
+	if _, err := ReadBoundedBytes(io.NopCloser(strings.NewReader("hello")), 5, 2, nil, errors.New("too large")); !strings.Contains(err.Error(), "too large") {
+		t.Fatalf("expected too large, got %v", err)
+	}
+	if _, err := ReadBoundedBytes(io.NopCloser(strings.NewReader("hi")), 5, 10, nil, errors.New("too large")); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected unexpected EOF, got %v", err)
+	}
+	if _, err := ReadBoundedBytes(&zeroProgressReader{}, 0, 10, nil, errors.New("too large")); !errors.Is(err, io.ErrNoProgress) {
+		t.Fatalf("expected ErrNoProgress, got %v", err)
+	}
+	if _, err := ReadBoundedBytes(&trackedReader{reader: strings.NewReader("hi"), readErr: errors.New("rd")}, 0, 10, nil, errors.New("too large")); err == nil {
+		t.Fatal("expected read err")
+	}
+	_, err = ReadBoundedBytes(io.NopCloser(strings.NewReader("hi")), 2, 10, func(int64, int64) { panic("boom") }, errors.New("too large"))
+	var pErr ProgressPanicError
+	if !errors.As(err, &pErr) || pErr.Error() != err.Error() || errors.Unwrap(pErr) == nil {
+		t.Fatalf("expected ProgressPanicError, got %v", err)
+	}
+	lim := NewByteCountReader(nil, 10)
+	lim.Err = ProgressPanicError{Err: errors.New("wrapped panic")}
+	if err := WrapBodyReadError(fmt.Errorf("outer: %w", errors.New("other")), lim, 0, errors.New("too large")); !errors.Is(err, lim.Err) {
+		t.Fatalf("WrapBodyReadError = %v", err)
+	}
+	if err := WrapBodyReadError(io.ErrClosedPipe, NewByteCountReader(nil, 10), 0, errors.New("too large")); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("WrapBodyReadError fallthrough = %v", err)
+	}
+	_ = (&trackedReader{reader: bytes.NewReader(nil)})
 }

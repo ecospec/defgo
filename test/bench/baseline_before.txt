@@ -1,0 +1,60 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/ecospec/defgo/test/bench
+cpu: Apple M1 Max
+BenchmarkHTTPDispatchEmpty-10             	  328671	      3620 ns/op	    3578 B/op	      44 allocs/op
+BenchmarkHTTPDispatchEmpty-10             	  336279	      3600 ns/op	    3578 B/op	      44 allocs/op
+BenchmarkHTTPDispatchEmpty-10             	  331232	      3539 ns/op	    3578 B/op	      44 allocs/op
+BenchmarkHTTPBoundPostJSON-10             	  172156	      7053 ns/op	   6.95 MB/s	    7393 B/op	      85 allocs/op
+BenchmarkHTTPBoundPostJSON-10             	  174102	      7122 ns/op	   6.88 MB/s	    7394 B/op	      85 allocs/op
+BenchmarkHTTPBoundPostJSON-10             	  139059	      8335 ns/op	   5.88 MB/s	    7395 B/op	      85 allocs/op
+BenchmarkWireResolveURL-10                	  139634	      8327 ns/op	    5546 B/op	      71 allocs/op
+BenchmarkWireResolveURL-10                	  157069	      7559 ns/op	    5545 B/op	      71 allocs/op
+BenchmarkWireResolveURL-10                	  156175	      7687 ns/op	    5545 B/op	      71 allocs/op
+BenchmarkBalancerPickFirst-10             	 3877558	       308.3 ns/op	     128 B/op	       2 allocs/op
+BenchmarkBalancerPickFirst-10             	 3807726	       308.7 ns/op	     128 B/op	       2 allocs/op
+BenchmarkBalancerPickFirst-10             	 3920047	       305.7 ns/op	     128 B/op	       2 allocs/op
+BenchmarkBalancerRoundRobinWeighted-10    	 2664229	       425.5 ns/op	      64 B/op	       3 allocs/op
+BenchmarkBalancerRoundRobinWeighted-10    	 2971352	       402.5 ns/op	      64 B/op	       3 allocs/op
+BenchmarkBalancerRoundRobinWeighted-10    	 2883162	       425.6 ns/op	      64 B/op	       3 allocs/op
+BenchmarkBalancerP2C-10                   	 2641952	       524.0 ns/op	     152 B/op	       5 allocs/op
+BenchmarkBalancerP2C-10                   	 2367115	       494.0 ns/op	     152 B/op	       5 allocs/op
+BenchmarkBalancerP2C-10                   	 2612688	       470.3 ns/op	     152 B/op	       5 allocs/op
+BenchmarkBalancerOutlier-10               	 1963483	       626.4 ns/op	     468 B/op	       5 allocs/op
+BenchmarkBalancerOutlier-10               	 1821752	       636.7 ns/op	     468 B/op	       5 allocs/op
+BenchmarkBalancerOutlier-10               	 2056438	       589.2 ns/op	     468 B/op	       5 allocs/op
+BenchmarkSSEStreamParse-10                	     915	   1297853 ns/op	  61.48 MB/s	  729083 B/op	   13091 allocs/op
+BenchmarkSSEStreamParse-10                	     945	   1274975 ns/op	  62.58 MB/s	  729056 B/op	   13091 allocs/op
+BenchmarkSSEStreamParse-10                	     926	   1328499 ns/op	  60.06 MB/s	  729187 B/op	   13091 allocs/op
+BenchmarkWSFrameThroughput/64B-10         	   26114	     42624 ns/op	   1.50 MB/s	    1264 B/op	      25 allocs/op
+BenchmarkWSFrameThroughput/64B-10         	   30573	     41917 ns/op	   1.53 MB/s	    1264 B/op	      25 allocs/op
+BenchmarkWSFrameThroughput/64B-10         	   28585	     41467 ns/op	   1.54 MB/s	    1264 B/op	      25 allocs/op
+BenchmarkWSFrameThroughput/16KB-10        	   10000	    100030 ns/op	 163.79 MB/s	   68581 B/op	      27 allocs/op
+BenchmarkWSFrameThroughput/16KB-10        	   10000	    101761 ns/op	 161.00 MB/s	   68581 B/op	      27 allocs/op
+BenchmarkWSFrameThroughput/16KB-10        	    9373	    115011 ns/op	 142.46 MB/s	   68581 B/op	      27 allocs/op
+BenchmarkMiddlewareSlogDisabled-10        	12130232	        99.51 ns/op	     144 B/op	       1 allocs/op
+BenchmarkMiddlewareSlogDisabled-10        	12111577	       101.3 ns/op	     144 B/op	       1 allocs/op
+BenchmarkMiddlewareSlogDisabled-10        	12467720	       105.1 ns/op	     144 B/op	       1 allocs/op
+BenchmarkMiddlewareSlogRedaction-10       	  225597	      6496 ns/op	    3330 B/op	      38 allocs/op
+BenchmarkMiddlewareSlogRedaction-10       	  217104	      5643 ns/op	    3330 B/op	      38 allocs/op
+BenchmarkMiddlewareSlogRedaction-10       	  222945	      5459 ns/op	    3330 B/op	      38 allocs/op
+BenchmarkMiddlewareBulkhead-10            	10753125	       105.1 ns/op	     176 B/op	       2 allocs/op
+BenchmarkMiddlewareBulkhead-10            	10396930	       113.0 ns/op	     176 B/op	       2 allocs/op
+BenchmarkMiddlewareBulkhead-10            	11488842	       104.2 ns/op	     176 B/op	       2 allocs/op
+BenchmarkMiddlewareIdempotency-10         	 1657045	       732.1 ns/op	    1072 B/op	       7 allocs/op
+BenchmarkMiddlewareIdempotency-10         	 1612689	       737.5 ns/op	    1072 B/op	       7 allocs/op
+BenchmarkMiddlewareIdempotency-10         	 1650714	       738.1 ns/op	    1072 B/op	       7 allocs/op
+BenchmarkKeepAliveThroughput/defgo_DirectStreamingJSONv2-10         	   16152	     69830 ns/op	   0.70 MB/s	    9281 B/op	     113 allocs/op
+BenchmarkKeepAliveThroughput/defgo_DirectStreamingJSONv2-10         	   17386	     73885 ns/op	   0.66 MB/s	    9280 B/op	     113 allocs/op
+BenchmarkKeepAliveThroughput/defgo_DirectStreamingJSONv2-10         	   15202	     76594 ns/op	   0.64 MB/s	    9274 B/op	     113 allocs/op
+BenchmarkKeepAliveThroughput/nethttp_RawJSONv2-10                   	   16182	     72309 ns/op	   0.68 MB/s	    6111 B/op	      72 allocs/op
+BenchmarkKeepAliveThroughput/nethttp_RawJSONv2-10                   	   17550	     74787 ns/op	   0.66 MB/s	    6094 B/op	      72 allocs/op
+BenchmarkKeepAliveThroughput/nethttp_RawJSONv2-10                   	   15928	     72427 ns/op	   0.68 MB/s	    6110 B/op	      72 allocs/op
+BenchmarkInMemoryStreamingJSONv2/defgo_DirectStreamingJSONv2-10     	  223225	      5263 ns/op	   9.31 MB/s	    4714 B/op	      58 allocs/op
+BenchmarkInMemoryStreamingJSONv2/defgo_DirectStreamingJSONv2-10     	  226009	      5244 ns/op	   9.34 MB/s	    4714 B/op	      58 allocs/op
+BenchmarkInMemoryStreamingJSONv2/defgo_DirectStreamingJSONv2-10     	  227036	      5346 ns/op	   9.17 MB/s	    4715 B/op	      58 allocs/op
+BenchmarkInMemoryStreamingJSONv2/raw_RoundTripperJSONv2-10          	 1000000	      1180 ns/op	  41.53 MB/s	    1270 B/op	      13 allocs/op
+BenchmarkInMemoryStreamingJSONv2/raw_RoundTripperJSONv2-10          	 1000000	      1996 ns/op	  24.55 MB/s	    1270 B/op	      13 allocs/op
+BenchmarkInMemoryStreamingJSONv2/raw_RoundTripperJSONv2-10          	  975704	      1346 ns/op	  36.41 MB/s	    1270 B/op	      13 allocs/op
+PASS
+ok  	github.com/ecospec/defgo/test/bench	73.247s

@@ -394,6 +394,8 @@ func TestHTTPTracePhaseErrors(t *testing.T) {
 
 func TestSlogRedactionEdgeCases(t *testing.T) {
 	for _, raw := range []string{
+		"https://secret-user:secret-pass@example.test",
+		"https://example.test/items?page=2&sort=asc",
 		"https://secret-user:secret-pass@example.test/%zz?%74oken=secret-token;API_KEY=secret-key&private=secret-custom&keep=visible",
 		"//secret-user:secret-pass@example.test/?token=secret-token&keep=visible",
 		"https://secret-user:secret-pass@one.test/path,https://secret-user:secret-pass@two.test/?token=secret-token&keep=visible",
@@ -412,7 +414,7 @@ func TestSlogRedactionEdgeCases(t *testing.T) {
 				t.Fatal(got)
 			}
 			assertNoSecrets(t, b.String())
-			if !strings.Contains(b.String(), "keep=visible") {
+			if strings.Contains(raw, "keep=visible") && !strings.Contains(b.String(), "keep=visible") {
 				t.Fatal(b.String())
 			}
 		})
@@ -441,6 +443,7 @@ func TestSlogMetadataFormatting(t *testing.T) {
 			"opaque":    struct{ Password string }{"secret-meta"},
 			"nil":       nil,
 			"panic":     panicLogValue{},
+			"slogStr":   slog.StringValue("https://example.test/?token=secret-token"),
 		},
 	})
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://example.test/", nil)
@@ -572,5 +575,47 @@ func TestSlogOperationNameMetadata(t *testing.T) {
 	r := logRecord(t, &b)
 	if r["operation"] != "listFeed" || r["meta"] != nil {
 		t.Fatalf("unexpected record: %v", r)
+	}
+}
+
+func TestHTTPTracePoolReuse(t *testing.T) {
+	var b bytes.Buffer
+	disabledLogger := slog.New(slog.NewJSONHandler(&b, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	enabledLogger := slog.New(slog.NewJSONHandler(&b, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	dirtyMW := HTTPTrace(disabledLogger, WithSlogLevel(slog.LevelWarn), WithSlogErrorLevel(slog.LevelDebug))
+	cleanMW := HTTPTrace(enabledLogger)
+
+	for range 20 {
+		// Disabled-error call invokes all trace hooks (including an unclosed ConnectStart) before returning !enabled.
+		_, err := dirtyMW(defgo.RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			trace := httptrace.ContextClientTrace(r.Context())
+			trace.DNSStart(httptrace.DNSStartInfo{})
+			trace.DNSDone(httptrace.DNSDoneInfo{Err: errors.New("dns leak")})
+			trace.ConnectStart("tcp", "stale")
+			trace.ConnectStart("tcp", "done")
+			trace.ConnectDone("tcp", "done", errors.New("connect leak"))
+			trace.TLSHandshakeStart()
+			trace.TLSHandshakeDone(tls.ConnectionState{}, errors.New("tls leak"))
+			trace.GotConn(httptrace.GotConnInfo{Reused: true, WasIdle: true, IdleTime: time.Second})
+			trace.WroteHeaders()
+			trace.GotFirstResponseByte()
+			return nil, context.Canceled
+		})).RoundTrip(newHTTPReq(t.Context(), http.MethodGet, "https://example.test/", nil))
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+
+		// Subsequent enabled call firing ConnectDone("tcp", "stale") without ConnectStart must observe zero leaked trace or connect state.
+		b.Reset()
+		if _, err := cleanMW(defgo.RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			httptrace.ContextClientTrace(r.Context()).ConnectDone("tcp", "stale", nil)
+			return okRT().RoundTrip(r)
+		})).RoundTrip(newHTTPReq(t.Context(), http.MethodGet, "https://example.test/", nil)); err != nil {
+			t.Fatal(err)
+		}
+		r := logRecord(t, &b)
+		if r["trace"] != nil {
+			t.Fatalf("pooled slogTrace leaked state: %v", r["trace"])
+		}
 	}
 }

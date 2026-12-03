@@ -776,7 +776,7 @@ func TestHandshakeTimeoutAndCancellation(t *testing.T) {
 }
 
 func TestRetryHooksAndCancellationDuringBackoff(t *testing.T) {
-	for _, kind := range []string{"false", "error", "canceled"} {
+	for _, kind := range []string{"false", "error", "panic", "canceled"} {
 		t.Run(kind, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -791,6 +791,8 @@ func TestRetryHooksAndCancellationDuringBackoff(t *testing.T) {
 					return false, nil
 				case "error":
 					return false, errors.New("hook")
+				case "panic":
+					panic("hook boom")
 				default:
 					cancel()
 					return true, nil
@@ -800,10 +802,27 @@ func TestRetryHooksAndCancellationDuringBackoff(t *testing.T) {
 			if err == nil || calls != 1 {
 				t.Fatal(err, calls)
 			}
+			if kind == "panic" && !strings.Contains(err.Error(), "panic") {
+				t.Fatal(err)
+			}
 			if kind == "canceled" && !errors.Is(err, context.Canceled) {
 				t.Fatal(err)
 			}
 		})
+	}
+
+	// Overriding an existing EventMux handler replaces fast-path handler cleanly.
+	m := sse.NewEventMux[string]().
+		OnText("msg", func(s string) string { return "old:" + s }).
+		OnText("msg", func(s string) string { return "new:" + s })
+	s, err := sse.GET[struct{}, string]("/", sse.WithEvents(m)).Open(t.Context(), client(func(*http.Request) (*http.Response, error) {
+		return response(200, "text/event-stream", body("event: msg\ndata: hi\n\n")), nil
+	}), struct{}{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := collect(t, s); !reflect.DeepEqual(got, []string{"new:hi"}) {
+		t.Fatal(got)
 	}
 }
 
@@ -836,4 +855,66 @@ func TestQueryPlacementAndJSONOptions(t *testing.T) {
 	if got := collect(t, stream); !reflect.DeepEqual(got, []string{"ok"}) || invalid != 1 {
 		t.Fatal(got, invalid)
 	}
+}
+
+func TestMuxFastPoolOverrideAndConcurrentStreams(t *testing.T) {
+	defer defgotest.AssertNoGoroutineLeaks(t)
+	// Non-fast OnJSON handler (second registered) + overriding fast OnJSON with OnText and back to a different Payload type.
+	type altPayload struct {
+		Count int `json:"count"`
+	}
+	m1 := sse.NewEventMux[string]().
+		OnText("txt", func(s string) string { return "t:" + s }).
+		OnJSON("json", func(p payload) string { return "j:" + p.Text })
+	s1, err := sse.GET[struct{}, string]("/", sse.WithEvents(m1)).Open(t.Context(), client(func(*http.Request) (*http.Response, error) {
+		return response(200, "text/event-stream", body("event: txt\ndata: hi\n\nevent: json\ndata: {\"text\":\"yo\"}\n\n")), nil
+	}), struct{}{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := collect(t, s1); !reflect.DeepEqual(got, []string{"t:hi", "j:yo"}) {
+		t.Fatal(got)
+	}
+
+	mOver := sse.NewEventMux[string]().
+		OnJSON("ev", func(p payload) string { return p.Text }).
+		OnText("ev", func(s string) string { return "text:" + s })
+	sOver, err := sse.GET[struct{}, string]("/", sse.WithEvents(mOver)).Open(t.Context(), client(func(*http.Request) (*http.Response, error) {
+		return response(200, "text/event-stream", body("event: ev\ndata: ok\n\n")), nil
+	}), struct{}{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := collect(t, sOver); !reflect.DeepEqual(got, []string{"text:ok"}) {
+		t.Fatal(got)
+	}
+
+	m2 := sse.NewEventMux[string]().
+		OnJSON("ev", func(p payload) string { return p.Text }).
+		OnText("ev", func(s string) string { return "text:" + s }).
+		OnJSON("ev", func(a altPayload) string { return fmt.Sprintf("alt:%d", a.Count) })
+	c2 := client(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("X-One") != "1" || r.Header.Get("X-Two") != "2" {
+			t.Errorf("headers=%v", r.Header)
+		}
+		return response(200, "text/event-stream", body("event: ev\ndata: {\"count\":1}\n\nevent: ev\ndata: {\"count\":2}\n\n")), nil
+	})
+	op2 := sse.GET[struct{}, string]("/", sse.WithEvents(m2))
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			st, err := op2.Open(t.Context(), c2, struct{}{},
+				sse.WithHeaders(http.Header{"X-One": {"1"}}),
+				sse.WithHeaders(http.Header{"X-Two": {"2"}}),
+			)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if got := collect(t, st); !reflect.DeepEqual(got, []string{"alt:1", "alt:2"}) {
+				t.Errorf("got=%v", got)
+			}
+		})
+	}
+	wg.Wait()
 }

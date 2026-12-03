@@ -1,10 +1,4 @@
 // Command defgo generates typed Go 1.27 SDKs from Swagger 2.0 and OpenAPI 3.0–3.2 specs.
-//
-// Usage:
-//
-//	defgo generate [flags]
-//	defgo version
-//	defgo help [command]
 package main
 
 import (
@@ -17,14 +11,15 @@ import (
 	"os/signal"
 	"runtime/debug"
 	"syscall"
-
-	"github.com/ecospec/defgo/cmd/defgo/internal/diag"
-	"github.com/ecospec/defgo/cmd/defgo/internal/fssync"
 )
 
-var version = "dev"
+var (
+	version  = "dev"
+	exitFunc = os.Exit
+)
 
-const usage = `Usage: defgo <command>
+const (
+	usage = `Usage: defgo <command>
 
 Commands:
   generate   Generate a Go SDK from Swagger or OpenAPI
@@ -33,8 +28,7 @@ Commands:
 
 Run 'defgo help <command>' for command details.
 `
-
-const generateUsage = `Usage: defgo generate [flags]
+	generateUsage = `Usage: defgo generate [flags]
 
 Flags:
   -c, --config <file>           YAML or JSON configuration file
@@ -48,15 +42,15 @@ Flags:
       --check                   Check generated files without writing
   -h, --help                    Show this help
 `
-
-const versionUsage = "Usage: defgo version\n       defgo --version\n       defgo -version\n"
-const helpUsage = "Usage: defgo help [command]\n"
+	versionUsage = "Usage: defgo version\n       defgo --version\n       defgo -version\n"
+	helpUsage    = "Usage: defgo help [command]\n"
+)
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	code := runWithContext(ctx, os.Args[1:], os.Stdout, os.Stderr)
 	stop()
-	os.Exit(code)
+	exitFunc(code)
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
@@ -72,53 +66,35 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 	case "generate":
 		return generateCmd(ctx, args[1:], stdout, stderr)
 	case "version", "--version", "-version":
-		return versionCmd(args[1:], stdout, stderr)
-	case "help", "-h", "--help":
-		return helpCmd(ctx, args[1:], stdout, stderr)
-	default:
-		return unknownCommand(args[0], stderr)
-	}
-}
-
-func helpCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 {
-		fmt.Fprint(stdout, usage)
+		if len(args) == 2 && (args[1] == "-h" || args[1] == "--help") {
+			fmt.Fprint(stdout, versionUsage)
+			return 0
+		}
+		if len(args) != 1 {
+			fmt.Fprint(stderr, versionUsage)
+			return 2
+		}
+		info, _ := debug.ReadBuildInfo()
+		fmt.Fprintln(stdout, "defgo", resolveVersion(version, info))
 		return 0
-	}
-	if len(args) > 1 {
-		fmt.Fprint(stderr, helpUsage)
-		return 2
-	}
-	switch args[0] {
-	case "generate":
-		return generateCmd(ctx, []string{"--help"}, stdout, stderr)
-	case "version":
-		fmt.Fprint(stdout, versionUsage)
 	case "help", "-h", "--help":
-		fmt.Fprint(stdout, helpUsage)
-	default:
-		return unknownCommand(args[0], stderr)
+		switch {
+		case len(args) == 1:
+			fmt.Fprint(stdout, usage)
+			return 0
+		case len(args) > 2:
+			fmt.Fprint(stderr, helpUsage)
+			return 2
+		case args[1] == "generate", args[1] == "version":
+			return runWithContext(ctx, []string{args[1], "--help"}, stdout, stderr)
+		case args[1] == "help", args[1] == "-h", args[1] == "--help":
+			fmt.Fprint(stdout, helpUsage)
+			return 0
+		}
+		args[0] = args[1]
 	}
-	return 0
-}
-
-func unknownCommand(command string, stderr io.Writer) int {
-	fmt.Fprintf(stderr, "defgo: unknown command %q\nRun 'defgo help' for usage.\n", command)
+	fmt.Fprintf(stderr, "defgo: unknown command %q\nRun 'defgo help' for usage.\n", args[0])
 	return 2
-}
-
-func versionCmd(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
-		fmt.Fprint(stdout, versionUsage)
-		return 0
-	}
-	if len(args) != 0 {
-		fmt.Fprint(stderr, versionUsage)
-		return 2
-	}
-	info, _ := debug.ReadBuildInfo()
-	fmt.Fprintln(stdout, "defgo", resolveVersion(version, info))
-	return 0
 }
 
 func resolveVersion(override string, info *debug.BuildInfo) string {
@@ -132,29 +108,32 @@ func resolveVersion(override string, info *debug.BuildInfo) string {
 }
 
 func generateCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	flags := flag.NewFlagSet("generate", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	flags.Usage = func() {}
-	var overrides genConfig
+	fs := flag.NewFlagSet("generate", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
+	var cfg, ov genConfig
 	var config string
-	for _, name := range []string{"c", "config"} {
-		flags.StringVar(&config, name, "", "")
+	set := map[string]func(){}
+	bind := func(dst, src *string, a, b string) {
+		for _, n := range []string{a, b} {
+			if n != "" {
+				fs.StringVar(src, n, "", "")
+				set[n] = func() { *dst = *src }
+			}
+		}
 	}
-	for _, name := range []string{"i", "input"} {
-		flags.StringVar(&overrides.Input, name, "", "")
-	}
-	for _, name := range []string{"o", "output"} {
-		flags.StringVar(&overrides.Output, name, "", "")
-	}
-	for _, name := range []string{"m", "mode"} {
-		flags.StringVar(&overrides.Mode, name, "", "")
-	}
-	flags.StringVar(&overrides.Package, "pkg", "", "")
-	flags.StringVar(&overrides.ErrorStrategy, "error-strategy", "", "")
-	flags.StringVar(&overrides.Mixed2xxStrategy, "mixed-2xx", "", "")
-	flags.BoolVar(&overrides.StrictRequired, "strict-required", false, "")
-	flags.BoolVar(&overrides.Check, "check", false, "")
-	if err := flags.Parse(args); err != nil {
+	bind(&config, &config, "c", "config")
+	bind(&cfg.Input, &ov.Input, "i", "input")
+	bind(&cfg.Output, &ov.Output, "o", "output")
+	bind(&cfg.Mode, &ov.Mode, "m", "mode")
+	bind(&cfg.Package, &ov.Package, "pkg", "")
+	bind(&cfg.ErrorStrategy, &ov.ErrorStrategy, "error-strategy", "")
+	bind(&cfg.Mixed2xxStrategy, &ov.Mixed2xxStrategy, "mixed-2xx", "")
+	fs.BoolVar(&ov.StrictRequired, "strict-required", false, "")
+	fs.BoolVar(&ov.Check, "check", false, "")
+	set["strict-required"] = func() { cfg.StrictRequired = ov.StrictRequired }
+	set["check"] = func() { cfg.Check = ov.Check }
+	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprint(stdout, generateUsage)
 			return 0
@@ -162,53 +141,32 @@ func generateCmd(ctx context.Context, args []string, stdout, stderr io.Writer) i
 		fmt.Fprintf(stderr, "defgo: %v\nRun 'defgo help generate' for usage.\n", err)
 		return 2
 	}
-	if flags.NArg() != 0 {
-		fmt.Fprintf(stderr, "defgo: unexpected arguments %q\n", flags.Args())
+	if fs.NArg() != 0 {
+		fmt.Fprintf(stderr, "defgo: unexpected arguments %q\n", fs.Args())
 		return 2
 	}
-	var cfg genConfig
 	if config != "" {
 		var err error
-		cfg, err = loadConfig(config)
-		if err != nil {
+		if cfg, err = loadConfig(config); err != nil {
 			fmt.Fprintf(stderr, "defgo: %v\n", err)
 			return 1
 		}
 	}
-	flags.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "i", "input":
-			cfg.Input = overrides.Input
-		case "o", "output":
-			cfg.Output = overrides.Output
-		case "m", "mode":
-			cfg.Mode = overrides.Mode
-		case "pkg":
-			cfg.Package = overrides.Package
-		case "error-strategy":
-			cfg.ErrorStrategy = overrides.ErrorStrategy
-		case "mixed-2xx":
-			cfg.Mixed2xxStrategy = overrides.Mixed2xxStrategy
-		case "strict-required":
-			cfg.StrictRequired = overrides.StrictRequired
-		case "check":
-			cfg.Check = overrides.Check
-		}
-	})
+	fs.Visit(func(f *flag.Flag) { set[f.Name]() })
 	result, err := generate(ctx, cfg)
-	hasErrorDiagnostic := false
+	hasErr := false
 	for _, d := range result.Diagnostics {
 		fmt.Fprintln(stderr, d.String())
-		hasErrorDiagnostic = hasErrorDiagnostic || d.Severity == diag.SeverityError
+		hasErr = hasErr || d.Severity == severityError
 	}
 	if err != nil {
 		if _, ok := errors.AsType[genConfigError](err); ok {
 			fmt.Fprintf(stderr, "defgo: %v\n", err)
 			return 2
 		}
-		if drift, ok := errors.AsType[*fssync.DriftError](err); ok {
+		if drift, ok := errors.AsType[*driftError](err); ok {
 			fmt.Fprintf(stderr, "defgo: %v\nRun 'defgo generate' without --check to update generated files.\n", drift)
-		} else if !hasErrorDiagnostic {
+		} else if !hasErr {
 			fmt.Fprintf(stderr, "defgo: %v\n", err)
 		}
 		return 1

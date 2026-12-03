@@ -203,3 +203,32 @@ func TestRunWithContextCanceled(t *testing.T) {
 		t.Fatalf("exit %d, stdout = %q, stderr = %q", code, &stdout, &stderr)
 	}
 }
+
+func TestMainEntry(t *testing.T) {
+	oldExit, oldArgs, oldStdout := exitFunc, os.Args, os.Stdout
+	defer func() {
+		exitFunc, os.Args, os.Stdout = oldExit, oldArgs, oldStdout
+	}()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	code := -1
+	exitFunc = func(c int) { code = c }
+	os.Args = []string{"defgo", "version"}
+	os.Stdout = w
+	main()
+	os.Stdout = oldStdout
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if _, err := out.ReadFrom(r); err != nil {
+		t.Fatal(err)
+	}
+	if code != 0 || !strings.HasPrefix(out.String(), "defgo ") {
+		t.Fatalf("code=%d, stdout=%q", code, out.String())
+	}
+}

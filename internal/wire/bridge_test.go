@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 	"uuid"
@@ -97,5 +98,78 @@ func TestBridgeStructs(t *testing.T) {
 	if input.Kind != "http" || input.Attempt != 2 || input.Method != http.MethodGet ||
 		input.Endpoint != "https://api.test" || input.Headers.Get("Retry-After") != "1" || input.RetryAfter != time.Second {
 		t.Fatalf("unexpected RetryDecisionInput: %+v", input)
+	}
+	view := CallInfoView{
+		Kind: "http", Method: http.MethodPost, Path: "/orders", Endpoint: "https://api.test",
+		CorrelationID: "cid-1", Attempt: 1, Meta: map[string]any{"op": "create"},
+	}
+	if view.Kind != "http" || view.Method != http.MethodPost || view.Path != "/orders" ||
+		view.Endpoint != "https://api.test" || view.CorrelationID != "cid-1" || view.Attempt != 1 || view.Meta["op"] != "create" {
+		t.Fatalf("unexpected CallInfoView: %+v", view)
+	}
+}
+
+type badValidator struct{ err error }
+
+func (b badValidator) Validate() error { return b.err }
+
+func TestBridgeHelpers(t *testing.T) {
+	if CloneRetryPolicy(nil) != nil {
+		t.Fatal("CloneRetryPolicy(nil) != nil")
+	}
+	clonedWithBudget := CloneRetryPolicy(&RetryPolicy{Budget: &RetryBudgetConfig{Disabled: true}})
+	if clonedWithBudget == nil || clonedWithBudget.Budget == nil || !clonedWithBudget.Budget.Disabled {
+		t.Fatalf("CloneRetryPolicy budget mismatch: %+v", clonedWithBudget)
+	}
+	orig := RetryPolicy{
+		NoRetries: true, MaxRetries: -1, BaseDelay: -1, MaxDelay: 0, Factor: -1, Jitter: -1,
+		MaxRetryAfter: 0, Methods: []string{"post"}, StatusCodes: nil,
+	}
+	norm := NormalizeRetryPolicy(orig)
+	if norm.MaxRetries != 0 || norm.BaseDelay != time.Second || norm.MaxDelay != 30*time.Second ||
+		norm.Factor != 2 || norm.Jitter != 0 || norm.MaxRetryAfter != time.Minute ||
+		norm.Methods[0] != "POST" || len(norm.StatusCodes) != 4 || norm.Budget == nil {
+		t.Fatalf("unexpected NormalizeRetryPolicy: %+v", norm)
+	}
+	normDef := NormalizeRetryPolicy(RetryPolicy{Jitter: 0})
+	if normDef.MaxRetries != 3 || normDef.Jitter != .2 || !EligibleForRetry(normDef, "GET") || EligibleForRetry(normDef, "POST") || EligibleForRetry(norm, "POST") {
+		t.Fatalf("unexpected default normalized policy: %+v", normDef)
+	}
+	res := ApplyMiddlewares("base", []func(string) string{
+		func(s string) string { return "outer(" + s + ")" },
+		func(s string) string { return "inner(" + s + ")" },
+	})
+	if res != "outer(inner(base))" {
+		t.Fatalf("ApplyMiddlewares = %q", res)
+	}
+	hdr := http.Header{}
+	MergeHeaders(hdr, http.Header{"x-test": {"a", "b"}})
+	if got := hdr.Values("X-Test"); len(got) != 2 || got[0] != "a" {
+		t.Fatalf("MergeHeaders = %v", hdr)
+	}
+	if err := ValidateValue((*badValidator)(nil)); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateValue(badValidator{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateValue(badValidator{err: errors.New("boom")}); err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("ValidateValue err = %v", err)
+	}
+	resolved := LogicalBaseURL([]string{"://bad", "https://api.test/v1"}, func(ep, rel string, q url.Values, ws bool) (*url.URL, error) {
+		b, err := ParseBaseEndpoint(ep)
+		if err != nil {
+			return nil, err
+		}
+		return ResolveRequestURL(b, rel, q)
+	}, "/items", nil, false)
+	if resolved.String() != "https://api.test/v1/items" {
+		t.Fatalf("LogicalBaseURL valid = %s", resolved)
+	}
+	fallback := LogicalBaseURL([]string{"://bad"}, func(string, string, url.Values, bool) (*url.URL, error) {
+		return nil, errors.New("fail")
+	}, "/items", nil, false)
+	if fallback.String() != "https://defgo.local/items" {
+		t.Fatalf("LogicalBaseURL fallback = %s", fallback)
 	}
 }

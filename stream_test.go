@@ -2,6 +2,7 @@ package defgo_test
 
 import (
 	"context"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
 	"net/http"
@@ -453,5 +454,74 @@ func TestPipeStreamIsNotReplayable(t *testing.T) {
 	}
 	if _, err := reader.Read(make([]byte, 1)); !errors.Is(err, os.ErrClosed) {
 		t.Fatal("pipe not closed", err)
+	}
+}
+
+func TestDecodeJSONLargeAndEdgeCases(t *testing.T) {
+	type payload struct {
+		Value string `json:"value"`
+	}
+	largeVal := strings.Repeat("z", 6000)
+	largeJSON := `{"value":"` + largeVal + `"}   `
+	op := GET[struct{}, payload]("/")
+
+	// Valid >4KB JSON across repeated calls (reusing small buffer & decoder pools) with JSON options.
+	cStrict := NewClient(WithEndpoints("http://example.test"), WithJSONOptions(jsonv2.RejectUnknownMembers(true)), WithTransport(RoundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return rawResponse(200, "application/json", largeJSON), nil
+	})))
+	for range 3 {
+		out, err := op.Do(t.Context(), cStrict, struct{}{})
+		if err != nil || out.Value != largeVal {
+			t.Fatalf("large valid JSON: len=%d err=%v", len(out.Value), err)
+		}
+	}
+
+	// Valid >4KB JSON with download progress callback.
+	var lastN, lastTotal int64
+	out, err := op.Do(t.Context(), cStrict, struct{}{}, WithDownloadProgress(func(n, total int64) {
+		lastN, lastTotal = n, total
+	}))
+	if err != nil || out.Value != largeVal || lastN != int64(len(largeJSON)) || lastTotal != int64(len(largeJSON)) {
+		t.Fatalf("large progress JSON: len=%d lastN=%d lastTotal=%d err=%v", len(out.Value), lastN, lastTotal, err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		body      string
+		limit     int64
+		strict    bool
+		progress  bool
+		wantLarge bool
+	}{
+		{"trailing valid token >4KB", `{"value":"` + largeVal + `"} {"extra":1}`, 0, false, false, false},
+		{"trailing garbage >4KB", `{"value":"` + largeVal + `"} garbage`, 0, false, false, false},
+		{"malformed >4KB", `{"value":"` + largeVal, 0, false, false, false},
+		{"unknown field >4KB", `{"value":"` + largeVal + `","unknown":1}`, 0, true, false, false},
+		{"too large >4KB", `{"value":"` + largeVal + `"}`, 5000, false, false, true},
+		{"trailing too large >4KB", `{"value":"` + largeVal + `"}   `, 4096, false, false, true},
+		{"empty with progress", "", 0, false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := []ClientOption{
+				WithEndpoints("http://example.test"),
+				WithTransport(RoundTripperFunc(func(*http.Request) (*http.Response, error) {
+					return rawResponse(200, "application/json", tc.body), nil
+				})),
+			}
+			if tc.limit > 0 {
+				opts = append(opts, WithMaxResponseBytes(tc.limit))
+			}
+			if tc.strict {
+				opts = append(opts, WithJSONOptions(jsonv2.RejectUnknownMembers(true)))
+			}
+			var callOpts []CallOption
+			if tc.progress {
+				callOpts = append(callOpts, WithDownloadProgress(func(int64, int64) {}))
+			}
+			_, err := op.Do(t.Context(), NewClient(opts...), struct{}{}, callOpts...)
+			if err == nil || errors.Is(err, ErrBodyTooLarge) != tc.wantLarge {
+				t.Fatalf("%s: wantLarge=%v err=%v", tc.name, tc.wantLarge, err)
+			}
+		})
 	}
 }

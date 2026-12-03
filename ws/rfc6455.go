@@ -2,14 +2,16 @@ package ws
 
 import (
 	"bufio"
+	"cmp"
 	"context"
-	"crypto/rand"
+	crand "crypto/rand"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"slices"
@@ -18,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/ecospec/defgo"
 	"github.com/ecospec/defgo/internal/wire"
@@ -30,21 +33,17 @@ func isValidWireCloseCode(code int) bool {
 type defaultDialer struct{ cr *wire.ClientRuntime }
 
 func (d defaultDialer) Dial(ctx context.Context, u string, o DialOptions) (DialResponse, error) {
-	result := DialResponse{}
+	var result DialResponse
 	parsed, err := url.Parse(u)
 	if err != nil {
 		return result, err
 	}
-	switch parsed.Scheme {
-	case "ws":
-		parsed.Scheme = "http"
-	case "wss":
-		parsed.Scheme = "https"
-	case "http", "https":
-	default:
+	if parsed.Scheme == "ws" || parsed.Scheme == "wss" {
+		parsed.Scheme = "http" + parsed.Scheme[2:]
+	} else if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return result, errors.New("ws: unsupported websocket URL scheme")
 	}
-	if err := validateProtocols(o.Subprotocols); err != nil {
+	if err = validateProtocols(o.Subprotocols); err != nil {
 		return result, err
 	}
 	if o.HTTPClient != nil && o.HTTPClient.Timeout > 0 {
@@ -56,121 +55,83 @@ func (d defaultDialer) Dial(ctx context.Context, u string, o DialOptions) (DialR
 	if err != nil {
 		return result, err
 	}
-	req.Header = make(http.Header)
-	mergeHeaders(req.Header, o.Headers)
-	if host := req.Header.Get("Host"); host != "" {
-		req.Host = host
-	}
-	req.Header.Del("Host")
 	var nonce [16]byte
-	// crypto/rand.Read fills the buffer or terminates the process.
-	_, _ = rand.Read(nonce[:])
+	_, _ = crand.Read(nonce[:])
 	key := base64.StdEncoding.EncodeToString(nonce[:])
-	req.Header.Set("Connection", "Upgrade")
-	req.Header.Set("Upgrade", "websocket")
-	req.Header.Set("Sec-WebSocket-Version", "13")
-	req.Header.Set("Sec-WebSocket-Key", key)
-	req.Header.Del("Sec-WebSocket-Protocol")
-	req.Header.Del("Sec-WebSocket-Extensions")
+	h := make(http.Header, len(o.Headers)+4)
+	wire.MergeHeaders(h, o.Headers)
+	req.Host = h.Get("Host")
+	h.Del("Host")
+	h.Del("Sec-WebSocket-Protocol")
+	h.Del("Sec-WebSocket-Extensions")
+	h.Set("Connection", "Upgrade")
+	h.Set("Upgrade", "websocket")
+	h.Set("Sec-WebSocket-Version", "13")
+	h.Set("Sec-WebSocket-Key", key)
 	if len(o.Subprotocols) > 0 {
-		req.Header.Set("Sec-WebSocket-Protocol", strings.Join(o.Subprotocols, ", "))
+		h.Set("Sec-WebSocket-Protocol", strings.Join(o.Subprotocols, ", "))
 	}
-	rt := http.DefaultTransport
+	req.Header = h
+	cr := d.cr
+	if cr == nil {
+		cr = &wire.ClientRuntime{MaxResponseBytes: 64 << 20, MaxDrainBytes: 4096}
+	}
+	rt := cr.Transport
 	if o.HTTPClient != nil && o.HTTPClient.Transport != nil {
 		rt = o.HTTPClient.Transport
-	} else if d.cr != nil && d.cr.Transport != nil {
-		rt = d.cr.Transport
+	} else if rt == nil {
+		rt = http.DefaultTransport
 	}
 	if t, ok := rt.(*http.Transport); ok {
-		cloned := t.Clone()
-		p := new(http.Protocols)
-		p.SetHTTP1(true)
-		cloned.Protocols = p
-		if cloned.TLSClientConfig != nil && len(cloned.TLSClientConfig.NextProtos) > 0 {
-			cloned.TLSClientConfig.NextProtos = slices.DeleteFunc(slices.Clone(cloned.TLSClientConfig.NextProtos), func(p string) bool { return p == "h2" })
-			if len(cloned.TLSClientConfig.NextProtos) == 0 {
-				cloned.TLSClientConfig.NextProtos = []string{"http/1.1"}
+		c := t.Clone()
+		c.Protocols = new(http.Protocols)
+		c.Protocols.SetHTTP1(true)
+		if tc := c.TLSClientConfig; tc != nil && len(tc.NextProtos) > 0 {
+			if tc.NextProtos = slices.DeleteFunc(slices.Clone(tc.NextProtos), func(p string) bool { return p == "h2" }); len(tc.NextProtos) == 0 {
+				tc.NextProtos = []string{"http/1.1"}
 			}
 		}
-		rt = cloned
-		// Upgraded connections are detached; failed upgrades must not retain idle connections.
-		defer cloned.CloseIdleConnections()
+		rt = c
+		defer c.CloseIdleConnections()
 	}
-	if d.cr != nil {
-		for _, mw := range slices.Backward(d.cr.AttemptMiddleware) {
-			rt = mw(rt)
-		}
-	}
-	resp, err := rt.RoundTrip(req)
+	resp, err := wire.ApplyMiddlewares(rt, cr.AttemptMiddleware).RoundTrip(req)
 	if err != nil {
-		if resp != nil && resp.Body != nil {
-			_ = resp.Body.Close()
+		if resp != nil {
+			_ = wire.DrainAndClose(resp.Body, 0)
 		}
-		if ctx.Err() != nil {
-			return result, context.Cause(ctx)
-		}
-		return result, err
+		return result, cmp.Or(context.Cause(ctx), err)
 	}
 	if resp == nil {
 		return result, errors.New("ws: websocket transport returned nil response")
 	}
-	result.Status, result.Headers = resp.StatusCode, resp.Header.Clone()
-	if resp.StatusCode != http.StatusSwitchingProtocols {
-		maxDrainBytes := int64(4096)
-		if d.cr != nil {
-			maxDrainBytes = d.cr.MaxDrainBytes
-		}
-		if resp.Body != nil {
-			_ = wire.DrainAndClose(resp.Body, maxDrainBytes)
-		}
-		return result, &defgo.HTTPError{
-			StatusCode: result.Status,
-			Header:     result.Headers.Clone(),
-			Method:     http.MethodGet,
-			URL:        u,
-		}
+	if result.Status, result.Headers = resp.StatusCode, resp.Header.Clone(); resp.StatusCode != http.StatusSwitchingProtocols {
+		_ = wire.DrainAndClose(resp.Body, cr.MaxDrainBytes)
+		return result, &defgo.HTTPError{StatusCode: result.Status, Header: result.Headers.Clone(), Method: http.MethodGet, URL: u}
 	}
-	fail := func(message string) (DialResponse, error) {
-		if resp.Body != nil {
-			_ = resp.Body.Close()
+	fail := func(msg string) (DialResponse, error) {
+		_ = wire.DrainAndClose(resp.Body, 0)
+		return result, errors.New(msg)
+	}
+	sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+	accept, exts, ps := resp.Header.Values("Sec-WebSocket-Accept"), resp.Header.Values("Sec-WebSocket-Extensions"), resp.Header.Values("Sec-WebSocket-Protocol")
+	if !headerContainsToken(resp.Header, "Connection", "upgrade") || !headerContainsToken(resp.Header, "Upgrade", "websocket") ||
+		len(accept) != 1 || accept[0] != base64.StdEncoding.EncodeToString(sum[:]) ||
+		slices.ContainsFunc(exts, func(s string) bool { return s != "" }) || len(ps) > 1 {
+		return fail("ws: invalid websocket upgrade response")
+	}
+	if len(ps) == 1 && ps[0] != "" {
+		if !wire.ValidToken(ps[0]) || !slices.Contains(o.Subprotocols, ps[0]) {
+			return fail("ws: invalid Sec-WebSocket-Protocol")
 		}
-		return result, errors.New(message)
-	}
-	if !headerContainsToken(resp.Header, "Connection", "upgrade") || !headerContainsToken(resp.Header, "Upgrade", "websocket") {
-		return fail("invalid websocket Connection or Upgrade header")
-	}
-	digest := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
-	accept := resp.Header.Values("Sec-WebSocket-Accept")
-	if len(accept) != 1 || accept[0] != base64.StdEncoding.EncodeToString(digest[:]) {
-		return fail("invalid Sec-WebSocket-Accept")
-	}
-	for _, ext := range resp.Header.Values("Sec-WebSocket-Extensions") {
-		if ext != "" {
-			return fail("unexpected Sec-WebSocket-Extensions")
-		}
-	}
-	protocols := resp.Header.Values("Sec-WebSocket-Protocol")
-	if len(protocols) > 1 {
-		return fail("multiple Sec-WebSocket-Protocol values")
-	}
-	if len(protocols) == 1 && protocols[0] != "" {
-		if !isHTTPToken(protocols[0]) || !slices.Contains(o.Subprotocols, protocols[0]) {
-			return fail("unexpected or invalid Sec-WebSocket-Protocol")
-		}
-		result.Subprotocol = protocols[0]
+		result.Subprotocol = ps[0]
 	}
 	rwc, ok := resp.Body.(io.ReadWriteCloser)
 	if !ok || isNil(rwc) {
 		return fail("websocket upgrade body is not an io.ReadWriteCloser")
 	}
-	readLimit := int64(64 << 20)
-	if d.cr != nil && d.cr.MaxResponseBytes > 0 {
-		readLimit = d.cr.MaxResponseBytes
-	}
-	result.Conn = &rfc6455Conn{rwc: rwc, reader: bufio.NewReaderSize(rwc, 4096), readLimit: readLimit}
+	result.Conn = &rfc6455Conn{rwc: rwc, reader: bufio.NewReaderSize(rwc, 4096), readLimit: cmp.Or(cr.MaxResponseBytes, 64<<20)}
 	return result, nil
 }
-
 func headerContainsToken(h http.Header, key, token string) bool {
 	for _, value := range h.Values(key) {
 		for part := range strings.SplitSeq(value, ",") {
@@ -182,101 +143,106 @@ func headerContainsToken(h http.Header, key, token string) bool {
 	return false
 }
 
-func isHTTPToken(s string) bool {
-	if s == "" {
-		return false
-	}
-	for _, c := range s {
-		if c > 126 || c <= 32 || strings.ContainsRune("()<>@,;:\\\"/[]?={}", c) {
-			return false
-		}
-	}
-	return true
-}
-
 type rfc6455Conn struct {
-	rwc          io.ReadWriteCloser
-	reader       *bufio.Reader
-	readLimit    int64
-	readMu       sync.Mutex
-	writeMu      sync.Mutex
-	closeOnce    sync.Once
-	closeNowOnce sync.Once
-	closing      atomic.Bool
-	closed       atomic.Bool
-	closeErr     error
-	closeNowErr  error
+	rwc                     io.ReadWriteCloser
+	reader                  *bufio.Reader
+	readLimit               int64
+	readHdr                 [8]byte
+	writeBuf                []byte
+	onCancelOnce            sync.Once
+	onCancel                func()
+	readMu, writeMu         sync.Mutex
+	closeOnce, closeNowOnce sync.Once
+	closing, closed         atomic.Bool
+	closeErr, closeNowErr   error
 }
 
 var _ Conn = (*rfc6455Conn)(nil)
 
-// interruptIO owns cancellation only while a call is active, never for the session lifetime.
-func (c *rfc6455Conn) interruptIO(ctx context.Context) func() {
+func (c *rfc6455Conn) interruptIO(ctx context.Context) func() bool {
 	if ctx.Done() == nil {
-		return func() {}
+		return nil
 	}
-	stop := context.AfterFunc(ctx, func() { _ = c.CloseNow() })
-	return func() { stop() }
+	c.onCancelOnce.Do(func() { c.onCancel = func() { _ = c.CloseNow() } })
+	return context.AfterFunc(ctx, c.onCancel)
 }
-
-func (c *rfc6455Conn) Write(ctx context.Context, typ MessageType, data []byte) (err error) {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+func validateWrite(typ MessageType, data []byte) error {
 	if typ != MessageText && typ != MessageBinary {
 		return errors.New("invalid websocket message type")
 	}
 	if typ == MessageText && !utf8.Valid(data) {
 		return errors.New("invalid UTF-8 in outgoing websocket text")
 	}
-	stop := c.interruptIO(ctx)
-	defer stop()
-	err = c.writeFrame(byte(typ), data)
+	return nil
+}
+func (c *rfc6455Conn) writeNoWatch(typ MessageType, data []byte) error {
+	if err := validateWrite(typ, data); err != nil {
+		return err
+	}
+	return c.writeFrame(byte(typ), data)
+}
+func (c *rfc6455Conn) Write(ctx context.Context, typ MessageType, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := validateWrite(typ, data); err != nil {
+		return err
+	}
+	if stop := c.interruptIO(ctx); stop != nil {
+		defer stop()
+	}
+	err := c.writeFrame(byte(typ), data)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	return err
 }
-
 func (c *rfc6455Conn) writeFrame(opcode byte, data []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if c.closed.Load() || c.closing.Load() && opcode != 8 {
 		return io.ErrClosedPipe
 	}
-	var key [4]byte
-	_, _ = rand.Read(key[:])
-	headerLen := 2
-	switch {
-	case len(data) > 65535:
-		headerLen += 8
-	case len(data) > 125:
-		headerLen += 2
+	n, buf := len(data), c.writeBuf
+	total := 14 + n
+	if cap(buf) < total {
+		buf = make([]byte, total)
+		if total <= 64<<10 {
+			c.writeBuf = buf
+		}
+	} else {
+		buf = buf[:total]
 	}
-	buf := make([]byte, headerLen+4+len(data))
-	buf[0] = 0x80 | opcode
-	switch headerLen {
-	case 2:
-		buf[1] = 0x80 | byte(len(data))
-	case 4:
-		buf[1] = 0x80 | 126
-		binary.BigEndian.PutUint16(buf[2:4], uint16(len(data)))
-	case 10:
+	off := 0
+	if n <= 125 {
+		off, buf[9] = 8, 0x80|byte(n)
+	} else if n <= 65535 {
+		off, buf[7] = 6, 0x80|126
+		binary.BigEndian.PutUint16(buf[8:10], uint16(n))
+	} else {
 		buf[1] = 0x80 | 127
-		binary.BigEndian.PutUint64(buf[2:10], uint64(len(data)))
+		binary.BigEndian.PutUint64(buf[2:10], uint64(n))
 	}
-	copy(buf[headerLen:], key[:])
-	for i, b := range data {
-		buf[headerLen+4+i] = b ^ key[i%4]
+	buf[off] = 0x80 | opcode
+	mask := rand.Uint32()
+	key := buf[10:14]
+	binary.NativeEndian.PutUint32(key, mask)
+	dst, i := buf[14:], 0
+	if n >= 8 {
+		mask64, sp, dp := uint64(mask)<<32|uint64(mask), unsafe.Pointer(unsafe.SliceData(data)), unsafe.Pointer(unsafe.SliceData(dst))
+		for ; i+8 <= n; i += 8 {
+			*(*uint64)(unsafe.Add(dp, i)) = *(*uint64)(unsafe.Add(sp, i)) ^ mask64
+		}
 	}
-	if err := writeFull(c.rwc, buf); err != nil {
-		// A partial frame cannot be retried on this connection.
+	for ; i < n; i++ {
+		dst[i] = data[i] ^ key[i&3]
+	}
+	if err := writeFull(c.rwc, buf[off:]); err != nil {
 		_ = c.CloseNow()
 		return err
 	}
 	return nil
 }
-
 func writeFull(w io.Writer, data []byte) error {
 	for len(data) > 0 {
 		n, err := w.Write(data)
@@ -290,13 +256,21 @@ func writeFull(w io.Writer, data []byte) error {
 	}
 	return nil
 }
-
-func (c *rfc6455Conn) Read(ctx context.Context) (typ MessageType, data []byte, err error) {
+func (c *rfc6455Conn) Read(ctx context.Context) (MessageType, []byte, error) {
+	return c.read(ctx, true)
+}
+func (c *rfc6455Conn) readNoWatch(ctx context.Context) (MessageType, []byte, error) {
+	return c.read(ctx, false)
+}
+func (c *rfc6455Conn) read(ctx context.Context, watch bool) (typ MessageType, data []byte, err error) {
 	if err := ctx.Err(); err != nil {
 		return 0, nil, err
 	}
-	stop := c.interruptIO(ctx)
-	defer stop()
+	if watch {
+		if stop := c.interruptIO(ctx); stop != nil {
+			defer stop()
+		}
+	}
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
 	defer func() {
@@ -313,79 +287,56 @@ func (c *rfc6455Conn) Read(ctx context.Context) (typ MessageType, data []byte, e
 		if c.closed.Load() {
 			return 0, nil, io.ErrClosedPipe
 		}
-		var header [2]byte
-		if _, err := io.ReadFull(c.reader, header[:]); err != nil {
+		if _, err := io.ReadFull(c.reader, c.readHdr[:2]); err != nil {
 			return 0, nil, err
 		}
-		fin, opcode := header[0]&0x80 != 0, header[0]&0xf
-		if header[0]&0x70 != 0 {
-			return 0, nil, c.fail(StatusProtocolError, "non-zero RSV bits")
+		h0, h1 := c.readHdr[0], c.readHdr[1]
+		fin, opcode, control := h0&0x80 != 0, h0&0xf, h0&8 != 0
+		if h0&0x70 != 0 || h1&0x80 != 0 || (opcode > 2 && (opcode < 8 || opcode > 10)) ||
+			(control && (!fin || h1&0x7f > 125)) || (!control && (opcode == 0) == (fragType == 0)) {
+			return 0, nil, c.fail(StatusProtocolError, "invalid websocket frame")
 		}
-		if header[1]&0x80 != 0 {
-			return 0, nil, c.fail(StatusProtocolError, "server sent masked frame")
-		}
-		switch opcode {
-		case 0, 1, 2, 8, 9, 10:
-		default:
-			return 0, nil, c.fail(StatusProtocolError, "reserved opcode")
-		}
-		control := opcode >= 8
-		n := uint64(header[1] & 0x7f)
-		if control && (!fin || n > 125) {
-			return 0, nil, c.fail(StatusProtocolError, "invalid control frame")
-		}
-		if !control && (opcode == 0 && fragType == 0 || opcode != 0 && fragType != 0) {
-			return 0, nil, c.fail(StatusProtocolError, "invalid fragmentation sequence")
-		}
-		switch n {
-		case 126:
-			var extended [2]byte
-			if _, err := io.ReadFull(c.reader, extended[:]); err != nil {
+		n := uint64(h1 & 0x7f)
+		if n >= 126 {
+			if _, err := io.ReadFull(c.reader, c.readHdr[:2+6*int(n-126)]); err != nil {
 				return 0, nil, err
 			}
-			n = uint64(binary.BigEndian.Uint16(extended[:]))
-			if n < 126 {
-				return 0, nil, c.fail(StatusProtocolError, "non-minimal frame length")
-			}
-		case 127:
-			var extended [8]byte
-			if _, err := io.ReadFull(c.reader, extended[:]); err != nil {
-				return 0, nil, err
-			}
-			n = binary.BigEndian.Uint64(extended[:])
-			if n>>63 != 0 || n <= 65535 {
+			if n == 126 {
+				if n = uint64(binary.BigEndian.Uint16(c.readHdr[:2])); n < 126 {
+					return 0, nil, c.fail(StatusProtocolError, "non-minimal frame length")
+				}
+			} else if n = binary.BigEndian.Uint64(c.readHdr[:8]); n>>63 != 0 || n <= 65535 {
 				return 0, nil, c.fail(StatusProtocolError, "invalid 64-bit frame length")
 			}
 		}
-		accumulated := uint64(0)
+		var acc uint64
 		if !control {
-			accumulated = uint64(len(fragBuf))
+			acc = uint64(len(fragBuf))
 		}
-		if n > uint64(int(^uint(0)>>1))-accumulated || c.readLimit > 0 && (n > uint64(c.readLimit) || accumulated+n > uint64(c.readLimit)) {
+		if n > uint64(int(^uint(0)>>1))-acc || c.readLimit > 0 && (n > uint64(c.readLimit) || acc+n > uint64(c.readLimit)) {
 			_ = c.Close(int(StatusMessageTooBig), "message too big")
 			return 0, nil, fmt.Errorf("%w: websocket message exceeded read limit", defgo.ErrBodyTooLarge)
 		}
 		payload := make([]byte, int(n))
-		if _, err := io.ReadFull(c.reader, payload); err != nil {
-			return 0, nil, err
+		if n > 0 {
+			if _, err := io.ReadFull(c.reader, payload); err != nil {
+				return 0, nil, err
+			}
 		}
 		switch opcode {
 		case 8:
-			if len(payload) == 1 {
-				return 0, nil, c.fail(StatusProtocolError, "one-byte close payload")
-			}
 			code, reason := StatusNoStatusRcvd, ""
+			if len(payload) == 1 {
+				return 0, nil, c.fail(StatusProtocolError, "invalid close payload")
+			}
 			if len(payload) >= 2 {
-				code, reason = StatusCode(binary.BigEndian.Uint16(payload)), string(payload[2:])
-				if !isValidWireCloseCode(int(code)) {
+				if code, reason = StatusCode(binary.BigEndian.Uint16(payload)), string(payload[2:]); !isValidWireCloseCode(int(code)) {
 					return 0, nil, c.fail(StatusProtocolError, "invalid close code")
-				}
-				if !utf8.ValidString(reason) {
+				} else if !utf8.ValidString(reason) {
 					return 0, nil, c.fail(StatusInvalidFramePayloadData, "invalid UTF-8")
 				}
 			}
-			_ = c.Close(int(code), reason)
-			return 0, nil, CloseError{Code: code, Reason: reason}
+			return 0, nil, c.fail(code, reason)
 		case 9:
 			if err := c.writeFrame(10, payload); err != nil {
 				return 0, nil, err
@@ -409,7 +360,6 @@ func (c *rfc6455Conn) Read(ctx context.Context) (typ MessageType, data []byte, e
 		}
 	}
 }
-
 func (c *rfc6455Conn) fail(code StatusCode, reason string) error {
 	_ = c.Close(int(code), reason)
 	return CloseError{Code: code, Reason: reason}
@@ -425,19 +375,13 @@ func (c *rfc6455Conn) Close(code int, reason string) error {
 	}
 	c.closeOnce.Do(func() {
 		c.closing.Store(true)
-		// Bound the best-effort close even when a peer stops reading or a writer is blocked.
 		timer := time.AfterFunc(time.Second, func() { _ = c.CloseNow() })
 		defer timer.Stop()
 		var payload []byte
 		if code != int(StatusNoStatusRcvd) {
-			payload = make([]byte, 2+len(reason))
-			binary.BigEndian.PutUint16(payload, uint16(code))
-			copy(payload[2:], reason)
+			payload = append(binary.BigEndian.AppendUint16(make([]byte, 0, 2+len(reason)), uint16(code)), reason...)
 		}
-		c.closeErr = c.writeFrame(8, payload)
-		if err := c.CloseNow(); c.closeErr == nil {
-			c.closeErr = err
-		}
+		c.closeErr = cmp.Or(c.writeFrame(8, payload), c.CloseNow())
 	})
 	return c.closeErr
 }

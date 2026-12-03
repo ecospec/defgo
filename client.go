@@ -1,6 +1,7 @@
 package defgo
 
 import (
+	"cmp"
 	"context"
 	jsonv2 "encoding/json/v2"
 	"fmt"
@@ -8,7 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/ecospec/defgo/balancer"
@@ -16,236 +16,140 @@ import (
 )
 
 func init() {
-	wire.ExtractClient = func(v any) *wire.ClientRuntime {
-		c, _ := v.(*Client)
-		if c == nil {
-			return nil
+	wire.ExtractClient = func(client any) *wire.ClientRuntime {
+		if c, ok := client.(*Client); ok && c != nil {
+			return c.runtime()
 		}
-		return c.runtime()
+		return nil
 	}
 }
 
-// RetryContext describes a completed attempt when evaluating a custom ShouldRetry hook.
-type RetryContext struct {
-	Kind          string
-	Attempt       int
-	Cause         error
-	Retryable     bool
-	Method        string
-	Endpoint      string
-	Status        int
-	Headers       http.Header
-	RetryAfter    time.Duration
-	HasRetryAfter bool
-}
+type (
+	RetryContext       = wire.RetryDecisionInput
+	RetryBudgetOptions = wire.RetryBudgetConfig
+	ClientOption       func(*Client)
+	CallOption         func(*callOptions)
+)
 
-// RetryBudgetOptions configures a sliding-window token bucket that limits
-// retry amplification across operations sharing a retry budget.
-type RetryBudgetOptions struct {
-	Disabled            bool
-	PercentCanRetry     float64
-	MinRetriesPerSecond int64
-	TTL                 time.Duration
-}
-
-// RetryOptions configures bounded automatic retries and optional per-client retry budgets.
 type RetryOptions struct {
-	MaxRetries       int
-	NoRetries        bool
-	BaseDelay        time.Duration
-	MaxDelay         time.Duration
-	Factor           float64
-	Jitter           float64
-	MaxRetryAfter    time.Duration
-	AttemptTimeout   time.Duration
-	Methods          []string
-	StatusCodes      []int
-	IgnoreRetryAfter bool
-	ShouldRetry      func(RetryContext) (bool, error)
-	Budget           *RetryBudgetOptions
+	MaxRetries                                         int
+	NoRetries, IgnoreRetryAfter                        bool
+	BaseDelay, MaxDelay, MaxRetryAfter, AttemptTimeout time.Duration
+	Factor, Jitter                                     float64
+	Methods                                            []string
+	StatusCodes                                        []int
+	ShouldRetry                                        func(RetryContext) (bool, error)
+	Budget                                             *RetryBudgetOptions
 }
 
-func cloneRetry(r *RetryOptions) *RetryOptions {
-	if r == nil {
-		return nil
-	}
-	c := *r
-	c.Methods = slices.Clone(r.Methods)
-	c.StatusCodes = slices.Clone(r.StatusCodes)
-	if r.Budget != nil {
-		c.Budget = new(*r.Budget)
-	}
-	return &c
-}
-
-func normalizeRetry(r RetryOptions) *RetryOptions {
-	r = *cloneRetry(&r)
-	if r.NoRetries || r.MaxRetries < 0 {
-		r.MaxRetries = 0
-	} else if r.MaxRetries == 0 {
-		r.MaxRetries = 3
-	}
-	if r.BaseDelay <= 0 {
-		r.BaseDelay = time.Second
-	}
-	if r.MaxDelay <= 0 {
-		r.MaxDelay = 30 * time.Second
-	}
-	if r.Factor <= 0 {
-		r.Factor = 2
-	}
-	if r.Jitter == 0 {
-		r.Jitter = .2
-	} else if r.Jitter < 0 {
-		r.Jitter = 0
-	}
-	if r.MaxRetryAfter <= 0 {
-		r.MaxRetryAfter = time.Minute
-	}
-	if r.Methods == nil {
-		r.Methods = []string{http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace, http.MethodPut, http.MethodDelete}
-	}
-	for i := range r.Methods {
-		r.Methods[i] = strings.ToUpper(r.Methods[i])
-	}
-	if r.StatusCodes == nil {
-		r.StatusCodes = []int{429, 502, 503, 504}
-	}
-	if r.Budget == nil {
-		r.Budget = &RetryBudgetOptions{PercentCanRetry: .2, MinRetriesPerSecond: 10, TTL: 10 * time.Second}
-	}
-	return &r
-}
-
-func toWireBudget(opts *RetryBudgetOptions) *wire.RetryBudgetConfig {
-	if opts == nil {
-		return nil
-	}
-	return &wire.RetryBudgetConfig{
-		Disabled:            opts.Disabled,
-		PercentCanRetry:     opts.PercentCanRetry,
-		MinRetriesPerSecond: opts.MinRetriesPerSecond,
-		TTL:                 opts.TTL,
-	}
-}
-
-func toWireRetry(r *RetryOptions) *wire.RetryPolicy {
-	if r == nil {
-		return nil
-	}
-	p := &wire.RetryPolicy{
-		MaxRetries:       r.MaxRetries,
-		NoRetries:        r.NoRetries,
-		BaseDelay:        r.BaseDelay,
-		MaxDelay:         r.MaxDelay,
-		Factor:           r.Factor,
-		Jitter:           r.Jitter,
-		MaxRetryAfter:    r.MaxRetryAfter,
-		AttemptTimeout:   r.AttemptTimeout,
-		Methods:          slices.Clone(r.Methods),
-		StatusCodes:      slices.Clone(r.StatusCodes),
-		IgnoreRetryAfter: r.IgnoreRetryAfter,
-		Budget:           toWireBudget(r.Budget),
-	}
-	if r.ShouldRetry != nil {
-		fn := r.ShouldRetry
-		p.ShouldRetry = func(in wire.RetryDecisionInput) (bool, error) {
-			return callShouldRetry(fn, RetryContext{
-				Kind:          in.Kind,
-				Attempt:       in.Attempt,
-				Cause:         in.Cause,
-				Retryable:     in.Retryable,
-				Method:        in.Method,
-				Endpoint:      in.Endpoint,
-				Status:        in.Status,
-				Headers:       in.Headers,
-				RetryAfter:    in.RetryAfter,
-				HasRetryAfter: in.HasRetryAfter,
-			})
+func toWireRetry(opts RetryOptions) *wire.RetryPolicy {
+	var should func(wire.RetryDecisionInput) (bool, error)
+	if opts.ShouldRetry != nil {
+		fn := opts.ShouldRetry
+		should = func(in wire.RetryDecisionInput) (ok bool, err error) {
+			defer func() {
+				if p := recover(); p != nil {
+					ok, err = false, fmt.Errorf("defgo: retry callback panic: %v", p)
+				}
+			}()
+			return fn(in)
 		}
 	}
-	return p
+	return wire.NormalizeRetryPolicy(wire.RetryPolicy{
+		MaxRetries: opts.MaxRetries, NoRetries: opts.NoRetries, IgnoreRetryAfter: opts.IgnoreRetryAfter,
+		BaseDelay: opts.BaseDelay, MaxDelay: opts.MaxDelay, MaxRetryAfter: opts.MaxRetryAfter,
+		AttemptTimeout: opts.AttemptTimeout, Factor: opts.Factor, Jitter: opts.Jitter,
+		Methods: opts.Methods, StatusCodes: opts.StatusCodes, ShouldRetry: should, Budget: opts.Budget,
+	})
 }
 
-// Client dispatches typed HTTP, SSE, and WebSocket operations with shared
-// balancing, retries, middlewares, and decoding defaults.
 type Client struct {
-	members           []balancer.EndpointMember
-	parsedBases       map[string]*url.URL
-	parseErr          error
-	balancer          balancer.Balancer
-	httpTransport     http.RoundTripper
-	headers           http.Header
-	retry             *RetryOptions
-	budget            *wire.RetryBudget
-	jsonOpts          jsonv2.Options
-	maxRespBytes      int64
-	maxDrainBytes     int64
-	middleware        []Middleware
-	attemptMiddleware []Middleware
+	httpTransport, attemptRT      http.RoundTripper
+	headers                       http.Header
+	jsonOpts                      jsonv2.Options
+	retry                         *wire.RetryPolicy
+	budget                        *wire.RetryBudget
+	maxRespBytes, maxDrainBytes   int64
+	middleware, attemptMiddleware []Middleware
+	members                       []balancer.EndpointMember
+	balancer                      balancer.Balancer
+	customBalancer, fastSingle    bool
+	hasMiddleware, hasHeaders     bool
+	hasAttemptTimeout             bool
+	endpoints                     []string
+	parsedBases                   map[string]*url.URL
+	parseErr                      error
+	singleBase                    *url.URL
+	singleEndpoint                string
+	rt                            *wire.ClientRuntime
 }
 
-// ClientOption configures a Client created by NewClient or derived by Client.With.
-type ClientOption func(*Client)
-
-// NewClient constructs a Client configured with opts.
-func NewClient(opts ...ClientOption) *Client {
-	return (&Client{}).With(opts...)
+type callOptions struct {
+	transport                http.RoundTripper
+	retry                    *wire.RetryPolicy
+	budget                   *wire.RetryBudget
+	headers                  http.Header
+	uploadProg, downloadProg func(int64, int64)
+	meta                     *ResponseMeta
 }
 
-// With derives an independent Client configuration while sharing transports and retry budgets.
+func NewClient(opts ...ClientOption) *Client { return (&Client{}).With(opts...) }
+
 func (c *Client) With(opts ...ClientOption) *Client {
 	if c == nil {
 		return NewClient(opts...)
 	}
-	clone := *c
-	clone.members = slices.Clone(c.members)
-	clone.headers = c.headers.Clone()
-	if clone.headers == nil {
-		clone.headers = make(http.Header)
+	n := *c
+	n.rt = nil
+	n.members, n.headers = slices.Clone(c.members), c.headers.Clone()
+	if n.headers == nil {
+		n.headers = make(http.Header)
 	}
-	clone.retry = cloneRetry(c.retry)
-	clone.middleware = slices.Clone(c.middleware)
-	clone.attemptMiddleware = slices.Clone(c.attemptMiddleware)
-	if clone.balancer == nil {
-		clone.balancer = balancer.NewPickFirst(nil)
+	n.retry = wire.CloneRetryPolicy(c.retry)
+	n.middleware, n.attemptMiddleware = slices.Clone(c.middleware), slices.Clone(c.attemptMiddleware)
+	if n.balancer == nil {
+		n.balancer = balancer.NewPickFirst(nil)
 	}
-	if clone.httpTransport == nil {
-		clone.httpTransport = http.DefaultTransport
+	if n.httpTransport == nil {
+		n.httpTransport = http.DefaultTransport
 	}
-	if clone.maxRespBytes == 0 {
-		clone.maxRespBytes = 64 << 20
+	n.maxRespBytes = cmp.Or(n.maxRespBytes, int64(64<<20))
+	if n.maxDrainBytes == 0 && c.budget == nil {
+		n.maxDrainBytes = 4096
 	}
-	if clone.maxDrainBytes == 0 && c.budget == nil {
-		clone.maxDrainBytes = 4096
-	}
-	prevRetry := clone.retry
+	prevRetry := n.retry
 	for _, opt := range opts {
 		if opt != nil {
-			opt(&clone)
+			opt(&n)
 		}
 	}
-	clone.parseEndpoints()
-	if clone.retry != prevRetry || clone.budget == nil {
-		var config *RetryBudgetOptions
-		if clone.retry != nil {
-			config = clone.retry.Budget
+	n.parseEndpoints()
+	if n.retry != prevRetry || n.budget == nil {
+		var cfg *wire.RetryBudgetConfig
+		if n.retry != nil {
+			cfg = n.retry.Budget
 		}
-		clone.budget = wire.NewRetryBudget(toWireBudget(config))
+		n.budget = wire.NewRetryBudget(cfg)
 	}
-	return &clone
+	n.attemptRT = wire.ApplyMiddlewares(n.httpTransport, n.attemptMiddleware)
+	n.hasMiddleware, n.hasHeaders, n.hasAttemptTimeout = len(n.middleware) > 0, len(n.headers) > 0, n.retry != nil && n.retry.AttemptTimeout > 0
+	n.fastSingle = !n.customBalancer && len(n.members) == 1 && n.parseErr == nil
+	n.singleEndpoint, n.singleBase = "", nil
+	if n.fastSingle {
+		n.singleEndpoint, n.singleBase = n.members[0].URL, n.parsedBases[n.members[0].URL]
+	}
+	n.rt = n.buildRuntime()
+	return &n
 }
 
 func (c *Client) parseEndpoints() {
 	members := c.members
-	c.members = nil
-	c.parsedBases = make(map[string]*url.URL)
-	c.parseErr = nil
+	c.members, c.endpoints, c.parsedBases, c.parseErr = nil, nil, make(map[string]*url.URL, len(members)), nil
 	for _, m := range members {
 		if _, seen := c.parsedBases[m.URL]; seen {
 			continue
 		}
-		c.members = append(c.members, m)
+		c.members, c.endpoints = append(c.members, m), append(c.endpoints, m.URL)
 		u, err := wire.ParseBaseEndpoint(m.URL)
 		if err != nil && c.parseErr == nil {
 			c.parseErr = err
@@ -254,32 +158,24 @@ func (c *Client) parseEndpoints() {
 	}
 }
 
-// Endpoints returns a copy of the configured endpoint base URLs in order.
 func (c *Client) Endpoints() []string {
-	if c == nil || len(c.members) == 0 {
+	if c == nil {
 		return nil
 	}
-	out := make([]string, len(c.members))
-	for i, m := range c.members {
-		out[i] = m.URL
-	}
-	return out
+	return slices.Clone(c.endpoints)
 }
 
-// Transport returns the configured HTTP RoundTripper (or http.DefaultTransport).
 func (c *Client) Transport() http.RoundTripper {
-	if c == nil || c.httpTransport == nil {
-		return http.DefaultTransport
+	if c != nil && c.httpTransport != nil {
+		return c.httpTransport
 	}
-	return c.httpTransport
+	return http.DefaultTransport
 }
 
-// Do executes op with input in against c.
 func (c *Client) Do[In, Out any](ctx context.Context, op *Request[In, Out], in In, opts ...CallOption) (Out, error) {
 	return op.Do(ctx, c, in, opts...)
 }
 
-// WithEndpoints appends unit-weighted endpoint base URLs.
 func WithEndpoints(urls ...string) ClientOption {
 	urls = slices.Clone(urls)
 	return func(c *Client) {
@@ -289,73 +185,61 @@ func WithEndpoints(urls ...string) ClientOption {
 	}
 }
 
-// WithEndpointMembers appends weighted endpoint members.
 func WithEndpointMembers(members ...balancer.EndpointMember) ClientOption {
 	members = slices.Clone(members)
 	return func(c *Client) { c.members = append(c.members, members...) }
 }
 
-// WithBalancer overrides the endpoint load balancer.
 func WithBalancer(b balancer.Balancer) ClientOption {
 	return func(c *Client) {
 		if b != nil {
-			c.balancer = b
+			c.balancer, c.customBalancer = b, true
 		}
 	}
 }
 
-// WithRetry configures retry and per-attempt timeout defaults.
 func WithRetry(opts RetryOptions) ClientOption {
-	r := normalizeRetry(opts)
-	return func(c *Client) { c.retry = cloneRetry(r) }
+	r := toWireRetry(opts)
+	return func(c *Client) { c.retry = wire.CloneRetryPolicy(r) }
 }
 
-// WithHeaders merges default headers sent on every request.
-func WithHeaders(h http.Header) ClientOption {
-	h = h.Clone()
-	return func(c *Client) { mergeHeaders(c.headers, h) }
-}
-
-// WithTransport overrides the underlying http.RoundTripper.
+func WithHeaders(h http.Header) ClientOption { return func(c *Client) { c.headers = h.Clone() } }
 func WithTransport(rt http.RoundTripper) ClientOption {
-	return func(c *Client) {
-		if rt != nil {
-			c.httpTransport = rt
-		}
-	}
+	return func(c *Client) { c.httpTransport = rt }
 }
-
-// WithMiddleware appends logical middlewares wrapping the entire retry/failover pipeline.
+func WithMaxDrainBytes(limit int64) ClientOption {
+	return func(c *Client) { c.maxDrainBytes = max(0, limit) }
+}
 func WithMiddleware(mw ...Middleware) ClientOption {
-	mw = slices.Clone(mw)
-	return func(c *Client) {
-		for _, item := range mw {
-			if item != nil {
-				c.middleware = append(c.middleware, item)
-			}
-		}
-	}
+	return func(c *Client) { appendNonNil(&c.middleware, mw) }
 }
-
-// WithAttemptMiddleware appends middlewares executed inside each individual transport attempt.
 func WithAttemptMiddleware(mw ...Middleware) ClientOption {
-	mw = slices.Clone(mw)
-	return func(c *Client) {
-		for _, item := range mw {
-			if item != nil {
-				c.attemptMiddleware = append(c.attemptMiddleware, item)
-			}
+	return func(c *Client) { appendNonNil(&c.attemptMiddleware, mw) }
+}
+func WithUploadProgress(fn func(int64, int64)) CallOption {
+	return func(o *callOptions) { o.uploadProg = fn }
+}
+func WithDownloadProgress(fn func(int64, int64)) CallOption {
+	return func(o *callOptions) { o.downloadProg = fn }
+}
+func WithResponseMeta(dst *ResponseMeta) CallOption { return func(o *callOptions) { o.meta = dst } }
+
+func appendNonNil[T ~func(http.RoundTripper) http.RoundTripper](dst *[]T, items []T) {
+	for _, it := range items {
+		if it != nil {
+			*dst = append(*dst, it)
 		}
 	}
 }
 
-// WithJSONOptions configures encoding/json/v2 options used for request marshaling and response decoding.
 func WithJSONOptions(opts ...jsonv2.Options) ClientOption {
-	o := jsonv2.JoinOptions(opts...)
-	return func(c *Client) { c.jsonOpts = o }
+	return func(c *Client) {
+		if len(opts) > 0 {
+			c.jsonOpts = jsonv2.JoinOptions(append([]jsonv2.Options{c.jsonOpts}, opts...)...)
+		}
+	}
 }
 
-// WithMaxResponseBytes sets the maximum buffered response body size in bytes (default 64 MiB).
 func WithMaxResponseBytes(limit int64) ClientOption {
 	return func(c *Client) {
 		if limit > 0 {
@@ -364,24 +248,6 @@ func WithMaxResponseBytes(limit int64) ClientOption {
 	}
 }
 
-// WithMaxDrainBytes sets the maximum bytes drained when discarding unused response bodies (default 4096).
-func WithMaxDrainBytes(limit int64) ClientOption {
-	return func(c *Client) { c.maxDrainBytes = max(0, limit) }
-}
-
-type callOptions struct {
-	transport        http.RoundTripper
-	retry            *RetryOptions
-	budget           *wire.RetryBudget
-	headers          http.Header
-	upload, download func(int64, int64)
-	meta             *ResponseMeta
-}
-
-// CallOption overrides execution settings for a single operation invocation.
-type CallOption func(*callOptions)
-
-// WithCallTransport overrides the HTTP RoundTripper for a single call.
 func WithCallTransport(rt http.RoundTripper) CallOption {
 	return func(o *callOptions) {
 		if rt != nil {
@@ -390,59 +256,30 @@ func WithCallTransport(rt http.RoundTripper) CallOption {
 	}
 }
 
-// WithCallRetry overrides retry configuration for a single call.
 func WithCallRetry(opts RetryOptions) CallOption {
-	r := normalizeRetry(opts)
-	var budget *wire.RetryBudget
+	r := toWireRetry(opts)
+	var b *wire.RetryBudget
 	if opts.Budget != nil {
-		budget = wire.NewRetryBudget(toWireBudget(r.Budget))
+		b = wire.NewRetryBudget(r.Budget)
 	}
-	return func(o *callOptions) {
-		o.retry = cloneRetry(r)
-		o.budget = budget
-	}
+	return func(o *callOptions) { o.retry, o.budget = wire.CloneRetryPolicy(r), b }
 }
 
-// WithCallHeaders merges request headers for a single call.
 func WithCallHeaders(h http.Header) CallOption {
 	h = h.Clone()
-	return func(o *callOptions) { mergeHeaders(o.headers, h) }
-}
-
-// WithUploadProgress installs a byte progress callback on uploaded request bodies.
-func WithUploadProgress(fn func(int64, int64)) CallOption {
-	return func(o *callOptions) { o.upload = fn }
-}
-
-// WithDownloadProgress installs a byte progress callback on downloaded response bodies.
-func WithDownloadProgress(fn func(int64, int64)) CallOption {
-	return func(o *callOptions) { o.download = fn }
-}
-
-// WithResponseMeta populates dst with execution metadata from the final attempt.
-func WithResponseMeta(dst *ResponseMeta) CallOption {
-	return func(o *callOptions) { o.meta = dst }
-}
-
-func mergeHeaders(dst, src http.Header) {
-	for k, v := range src {
-		dst[http.CanonicalHeaderKey(k)] = slices.Clone(v)
+	return func(o *callOptions) {
+		if o.headers == nil {
+			o.headers = make(http.Header, len(h))
+		}
+		wire.MergeHeaders(o.headers, h)
 	}
 }
 
 func (c *Client) effectiveBalancer() balancer.Balancer {
-	if c.balancer == nil {
-		return balancer.NewPickFirst(nil)
-	}
-	return c.balancer
+	return cmp.Or(c.balancer, balancer.Balancer(balancer.NewPickFirst(nil)))
 }
 
-func (c *Client) effectiveMaxResponseBytes() int64 {
-	if c.maxRespBytes <= 0 {
-		return 64 << 20
-	}
-	return c.maxRespBytes
-}
+func (c *Client) effectiveMaxResponseBytes() int64 { return cmp.Or(c.maxRespBytes, int64(64<<20)) }
 
 func (c *Client) effectiveMaxDrainBytes() int64 {
 	if c.budget == nil && c.maxDrainBytes == 0 {
@@ -451,24 +288,22 @@ func (c *Client) effectiveMaxDrainBytes() int64 {
 	return c.maxDrainBytes
 }
 
+func (c *Client) baseFor(ep string) (*url.URL, error) {
+	if u := c.parsedBases[ep]; u != nil {
+		return u, nil
+	}
+	return wire.ParseBaseEndpoint(ep)
+}
+
 func (c *Client) pickEndpoint(meta map[string]any, method, path string, attempt int) (balancer.PickResult, *url.URL, error) {
 	if c.parseErr != nil {
 		return balancer.PickResult{}, nil, c.parseErr
 	}
-	p, err := c.effectiveBalancer().Pick(balancer.PickInfo{
-		Members: slices.Clone(c.members),
-		Meta:    maps.Clone(meta),
-		Method:  method,
-		Path:    path,
-		Attempt: attempt,
-	})
+	p, err := c.effectiveBalancer().Pick(balancer.PickInfo{Members: slices.Clone(c.members), Meta: maps.Clone(meta), Method: method, Path: path, Attempt: attempt})
 	if err != nil {
 		return p, nil, fmt.Errorf("defgo: endpoint selection failed: %w", err)
 	}
-	u := c.parsedBases[p.Endpoint]
-	if u == nil {
-		u, err = wire.ParseBaseEndpoint(p.Endpoint)
-	}
+	u, err := c.baseFor(p.Endpoint)
 	if err != nil {
 		d := balancer.DoneInfo{Err: err}
 		if p.Start != nil {
@@ -482,17 +317,13 @@ func (c *Client) pickEndpoint(meta map[string]any, method, path string, attempt 
 		}
 		return balancer.PickResult{}, nil, err
 	}
-	return p, u.Clone(), nil
+	return p, u, nil
 }
 
 func (c *Client) resolveEndpointURL(endpoint, path string, query url.Values, websocket bool) (*url.URL, error) {
-	u := c.parsedBases[endpoint]
-	if u == nil {
-		var err error
-		u, err = wire.ParseBaseEndpoint(endpoint)
-		if err != nil {
-			return nil, err
-		}
+	u, err := c.baseFor(endpoint)
+	if err != nil {
+		return nil, err
 	}
 	if websocket {
 		return wire.ResolveWSURL(u, path, query)
@@ -500,27 +331,29 @@ func (c *Client) resolveEndpointURL(endpoint, path string, query url.Values, web
 	return wire.ResolveRequestURL(u, path, query)
 }
 
+func toRTFuncs(list []Middleware) []func(http.RoundTripper) http.RoundTripper {
+	if len(list) == 0 {
+		return nil
+	}
+	out := make([]func(http.RoundTripper) http.RoundTripper, len(list))
+	for i, mw := range list {
+		out[i] = mw
+	}
+	return out
+}
+
 func (c *Client) runtime() *wire.ClientRuntime {
-	mw := make([]func(http.RoundTripper) http.RoundTripper, len(c.middleware))
-	for i, item := range c.middleware {
-		mw[i] = item
+	if c.rt != nil {
+		return c.rt
 	}
-	amw := make([]func(http.RoundTripper) http.RoundTripper, len(c.attemptMiddleware))
-	for i, item := range c.attemptMiddleware {
-		amw[i] = item
-	}
+	return c.buildRuntime()
+}
+
+func (c *Client) buildRuntime() *wire.ClientRuntime {
 	return &wire.ClientRuntime{
-		Transport:          c.Transport(),
-		BaseHeaders:        c.headers.Clone(),
-		JSONOptions:        c.jsonOpts,
-		Retry:              toWireRetry(c.retry),
-		RetryBudget:        c.budget,
-		MaxResponseBytes:   c.effectiveMaxResponseBytes(),
-		MaxDrainBytes:      c.effectiveMaxDrainBytes(),
-		Middleware:         mw,
-		AttemptMiddleware:  amw,
-		Endpoints:          c.Endpoints(),
-		PickEndpoint:       c.pickEndpoint,
-		ResolveEndpointURL: c.resolveEndpointURL,
+		Transport: c.Transport(), BaseHeaders: c.headers, JSONOptions: c.jsonOpts,
+		Retry: c.retry, RetryBudget: c.budget, MaxResponseBytes: c.effectiveMaxResponseBytes(), MaxDrainBytes: c.effectiveMaxDrainBytes(),
+		Middleware: toRTFuncs(c.middleware), AttemptMiddleware: toRTFuncs(c.attemptMiddleware),
+		Endpoints: c.endpoints, PickEndpoint: c.pickEndpoint, ResolveEndpointURL: c.resolveEndpointURL,
 	}
 }

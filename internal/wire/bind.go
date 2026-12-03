@@ -6,484 +6,777 @@ import (
 	"encoding"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
+	"errors"
 	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/url"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"unicode"
+	"unsafe"
 )
 
-type paramLocation string
-
-const (
-	paramPath   paramLocation = "path"
-	paramQuery  paramLocation = "query"
-	paramHeader paramLocation = "header"
-	paramCookie paramLocation = "cookie"
-)
-
-type bodyKind string
-
-const (
-	bodyJSON      bodyKind = "json"
-	bodyForm      bodyKind = "form"
-	bodyRaw       bodyKind = "raw"
-	bodyStream    bodyKind = "stream"
-	bodyMultipart bodyKind = "multipart"
-)
-
-// BodyTypes identifies defgo's stream and multipart body types without creating
-// a package dependency cycle back to defgo.
 type BodyTypes struct {
-	Stream        reflect.Type
-	Multipart     reflect.Type
-	MakeMultipart func(func(*multipart.Writer) error) any
+	Stream, Multipart reflect.Type
+	MakeMultipart     func(func(*multipart.Writer) error) any
 }
 
-// Compile validates and compiles struct-tag bindings for In against path and method.
-func Compile[In any](path, method string, bt BodyTypes) (func(In) (Placement, error), error) {
-	build, err := compileType(reflect.TypeFor[In](), path, method, bt)
-	if err != nil {
-		return nil, err
+type fieldLoc struct {
+	ptrOffs []uintptr
+	offset  uintptr
+}
+
+func (l fieldLoc) resolve(base unsafe.Pointer) unsafe.Pointer {
+	for _, off := range l.ptrOffs {
+		if base = *(*unsafe.Pointer)(unsafe.Add(base, off)); base == nil {
+			return nil
+		}
 	}
-	return func(in In) (Placement, error) {
-		return build(reflect.ValueOf(&in).Elem())
-	}, nil
+	return unsafe.Add(base, l.offset)
 }
 
-type boundField struct {
-	field     reflect.StructField
-	index     []int
-	tag, name string
-	omit      bool
+const (
+	kindScalar uint8 = iota
+	kindSlice
+	kindText
+	kindPtrText
+	kindBinary
+)
+
+const (
+	bodyNone uint8 = iota
+	bodyCopy
+	bodyJSONPtr
+	bodyCustom
+)
+
+type paramDesc struct {
+	base        reflect.Type
+	depth, kind uint8
+	elem        *paramDesc
 }
 
-var bindingTags = [...]string{"path", "query", "header", "cookie", "body", "json"}
+type fieldStep struct {
+	loc                   fieldLoc
+	typ                   reflect.Type
+	tag, name, field, qEq string
+	omit, inline          bool
+	bodyMode              uint8
+	param                 *paramDesc
+	evalBody              func(unsafe.Pointer) (any, error)
+	projIdx               int
+	pathSlots             []int
+}
+
+type compiledPlan struct {
+	pt                           *PathTemplate
+	steps, querySteps, projSteps []fieldStep
+	projType                     reflect.Type
+	nilRequired, fastPaths       bool
+}
+
+type multipartPart struct {
+	name, text string
+	binary     bool
+	bytes      []byte
+}
+
+var (
+	bindingTags = [...]string{"path", "query", "header", "cookie", "body", "json"}
+	textType    = reflect.TypeFor[encoding.TextMarshaler]()
+	valType     = reflect.TypeFor[interface{ Validate() error }]()
+	bytesType   = reflect.TypeFor[[]byte]()
+	valuesType  = reflect.TypeFor[url.Values]()
+	stringType  = reflect.TypeFor[string]()
+)
+
+func ValidateValue(value any) error {
+	if v, ok := value.(interface{ Validate() error }); ok && v != nil {
+		if rv := reflect.ValueOf(value); rv.Kind() != reflect.Pointer || !rv.IsNil() {
+			if err := v.Validate(); err != nil {
+				return fmt.Errorf("defgo: validation failed: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
+func ValidToken(s string) bool {
+	return s != "" && !strings.ContainsFunc(s, func(r rune) bool {
+		return r <= 0x20 || r >= 0x7f || strings.ContainsRune("()<>@,;:\\\"/[]?={}", r)
+	})
+}
+
+func compileGeneric[In, R any](path, method string, bt BodyTypes, eval func(*compiledPlan, unsafe.Pointer) (R, error)) (func(In) (R, error), bool, error) {
+	typ := reflect.TypeFor[In]()
+	isPtr := typ != nil && typ.Kind() == reflect.Pointer
+	plan, noop, err := compilePlan(typ, path, method, bt)
+	if err != nil || noop {
+		var zero R
+		return func(In) (R, error) { return zero, nil }, noop, err
+	}
+	return func(in In) (R, error) {
+		base := unsafe.Pointer(&in)
+		if isPtr {
+			base = *(*unsafe.Pointer)(base)
+		}
+		r, err := eval(plan, base)
+		runtime.KeepAlive(in)
+		return r, err
+	}, false, nil
+}
+
+func Compile[In any](path, method string, bt BodyTypes) (func(In) (Placement, error), error) {
+	fn, _, err := CompileOp[In](path, method, bt)
+	return fn, err
+}
+
+func CompileOp[In any](path, method string, bt BodyTypes) (func(In) (Placement, error), bool, error) {
+	return compileGeneric[In](path, method, bt, func(plan *compiledPlan, base unsafe.Pointer) (Placement, error) {
+		p, _, err := plan.eval(base, false)
+		return p, err
+	})
+}
+
+func CompileDirect[In any](path, method string, bt BodyTypes) (func(In) (DirectPlacement, error), bool, error) {
+	return compileGeneric[In](path, method, bt, func(plan *compiledPlan, base unsafe.Pointer) (DirectPlacement, error) {
+		_, d, err := plan.eval(base, true)
+		return d, err
+	})
+}
 
 func compileType(typ reflect.Type, path, method string, bt BodyTypes) (func(reflect.Value) (Placement, error), error) {
-	pt, err := CompilePathTemplate(path)
-	if err != nil {
-		return nil, err
-	}
-	if typ != nil && typ.Kind() == reflect.Pointer {
-		typ = typ.Elem()
-	}
-	if typ == nil || typ.Kind() != reflect.Struct {
-		return nil, fmt.Errorf("defgo: input must be a struct or pointer to struct")
-	}
-	fields, err := collectFields(typ, nil, make(map[reflect.Type]bool))
-	if err != nil {
-		return nil, err
-	}
-	steps := make([]func(reflect.Value, *Placement) error, 0, len(fields))
-	seen := make(map[string]bool)
-	var projected []reflect.StructField
-	var projectionPaths [][]int
-	var pathParams []string
-	hasBody := false
-	nilRequired := false
-	for _, f := range fields {
-		nilRequired = nilRequired || !f.omit
-		key := f.tag + ":" + f.name
-		if seen[key] {
-			return nil, fmt.Errorf("defgo: duplicate %s binding %q", f.tag, f.name)
+	plan, noop, err := compilePlan(typ, path, method, bt)
+	if err != nil || noop {
+		if err != nil {
+			return nil, err
 		}
-		seen[key] = true
-		switch f.tag {
-		case "body", "json":
-			if method == http.MethodGet || method == http.MethodHead || method == "WS" {
-				return nil, fmt.Errorf("defgo: %s cannot have a body", method)
-			}
-			if f.tag == "json" {
-				if hasBody {
-					return nil, fmt.Errorf("defgo: body and json projection cannot coexist")
-				}
-				if err := validateJSON(f.field.Type, bt, make(map[reflect.Type]bool)); err != nil {
-					return nil, err
-				}
-				for _, prev := range projected {
-					if prev.Name == f.field.Name {
-						return nil, fmt.Errorf("defgo: duplicate projected field %s", f.field.Name)
-					}
-				}
-				projected = append(projected, reflect.StructField{
-					Name: f.field.Name,
-					Type: f.field.Type,
-					Tag:  reflect.StructTag("json:" + strconv.Quote(f.field.Tag.Get("json"))),
-				})
-				projectionPaths = append(projectionPaths, f.index)
-				continue
-			}
-			if hasBody || len(projected) != 0 {
-				return nil, fmt.Errorf("defgo: at most one body, without json projection")
-			}
-			body, err := compileBody(f.field.Type, bodyKind(f.name), bt, make(map[reflect.Type]bool))
-			if err != nil {
-				return nil, err
-			}
-			hasBody = true
-			steps = append(steps, func(root reflect.Value, p *Placement) error {
-				v := fieldValue(root, f.index)
-				if !v.IsValid() || (f.omit && v.IsZero()) {
-					return nil
-				}
-				var err error
-				p.Body, err = body(v)
-				return err
-			})
-		default:
-			location := paramLocation(f.tag)
-			encode, err := compileParam(f.field.Type, location == paramQuery || location == paramHeader, make(map[reflect.Type]bool))
-			if err != nil {
-				return nil, fmt.Errorf("defgo: %s: %w", f.field.Name, err)
-			}
-			if location == paramPath {
-				pathParams = append(pathParams, f.name)
-			}
-			steps = append(steps, func(root reflect.Value, p *Placement) error {
-				v := fieldValue(root, f.index)
-				var values []string
-				if v.IsValid() && !(f.omit && (v.IsZero() || (v.Kind() == reflect.Slice && v.Len() == 0))) {
-					var err error
-					values, err = encode(v)
-					if err != nil {
-						return fmt.Errorf("defgo: %s: %w", f.field.Name, err)
-					}
-				}
-				if location == paramPath && len(values) == 0 {
-					return fmt.Errorf("defgo: missing required path parameter %s (nil or omitted field)", f.name)
-				}
-				for _, value := range values {
-					switch location {
-					case paramPath:
-						p.Path[f.name] = value
-					case paramQuery:
-						p.Query.Add(f.name, value)
-					case paramHeader:
-						p.Headers.Add(f.name, value)
-					case paramCookie:
-						if strings.ContainsFunc(value, unicode.IsControl) {
-							return fmt.Errorf("defgo: control character in cookie %s", f.name)
-						}
-						(&http.Request{Header: p.Headers}).AddCookie(&http.Cookie{Name: f.name, Value: value})
-					}
-				}
-				return nil
-			})
-		}
-	}
-	templateParams := pt.Params()
-	for _, name := range templateParams {
-		if !seen["path:"+name] {
-			return nil, fmt.Errorf("defgo: missing path binding %q", name)
-		}
-	}
-	for _, name := range pathParams {
-		if !slices.Contains(templateParams, name) {
-			return nil, fmt.Errorf("defgo: orphan path binding %q", name)
-		}
-	}
-	if len(projected) > 0 {
-		projType := reflect.StructOf(projected)
-		steps = append(steps, func(root reflect.Value, p *Placement) error {
-			v := reflect.New(projType).Elem()
-			for i, index := range projectionPaths {
-				if src := fieldValue(root, index); src.IsValid() {
-					v.Field(i).Set(src)
-				}
-			}
-			p.Body = v.Interface()
-			return nil
-		})
+		return func(reflect.Value) (Placement, error) { return Placement{}, nil }, nil
 	}
 	return func(root reflect.Value) (Placement, error) {
-		p := Placement{
-			Path:    make(map[string]string),
-			Query:   make(url.Values),
-			Headers: make(http.Header),
-		}
-		if root.Kind() == reflect.Pointer && root.IsNil() {
-			if nilRequired {
-				return p, fmt.Errorf("defgo: nil input with non-optional fields")
+		var ptr unsafe.Pointer
+		if root.Kind() == reflect.Pointer {
+			if !root.IsNil() {
+				ptr = root.Elem().Addr().UnsafePointer()
 			}
-			return p, nil
-		}
-		for _, step := range steps {
-			if err := step(root, &p); err != nil {
-				return p, err
+		} else {
+			if !root.CanAddr() {
+				cp := reflect.New(root.Type())
+				cp.Elem().Set(root)
+				root = cp.Elem()
 			}
+			ptr = root.Addr().UnsafePointer()
 		}
-		return p, nil
+		p, _, err := plan.eval(ptr, false)
+		return p, err
 	}, nil
 }
 
-func fieldValue(v reflect.Value, index []int) reflect.Value {
-	for _, i := range index {
-		if v.Kind() == reflect.Pointer {
-			if v.IsNil() {
-				return reflect.Value{}
-			}
-			v = v.Elem()
-		}
-		v = v.Field(i)
-	}
-	return v
-}
-
-func collectFields(typ reflect.Type, prefix []int, visiting map[reflect.Type]bool) ([]boundField, error) {
+func walkStruct(typ reflect.Type, ptrOffs []uintptr, off uintptr, visiting map[reflect.Type]bool, visit func(reflect.StructField, fieldLoc, reflect.Type) (bool, error)) error {
 	if visiting[typ] {
-		return nil, fmt.Errorf("defgo: recursive embedded struct %s", typ)
+		return fmt.Errorf("defgo: recursive embedded struct %s", typ)
 	}
 	visiting[typ] = true
 	defer delete(visiting, typ)
-	var fields []boundField
 	for i := range typ.NumField() {
 		f := typ.Field(i)
 		if f.Tag.Get("defgo") == "-" {
 			continue
 		}
-		var tags []string
-		for _, tag := range bindingTags {
-			if _, ok := f.Tag.Lookup(tag); ok {
-				tags = append(tags, tag)
+		fo, emb := off+f.Offset, f.Type
+		if emb.Kind() == reflect.Pointer {
+			emb = emb.Elem()
+		}
+		recurse, err := visit(f, fieldLoc{ptrOffs, fo}, emb)
+		if err != nil {
+			return err
+		}
+		if recurse {
+			po, childOff := ptrOffs, fo
+			if f.Type.Kind() == reflect.Pointer {
+				po, childOff = append(slices.Clone(ptrOffs), fo), 0
+			}
+			if err := walkStruct(emb, po, childOff, visiting, visit); err != nil {
+				return err
 			}
 		}
-		embedded := f.Type
-		if embedded.Kind() == reflect.Pointer {
-			embedded = embedded.Elem()
-		}
-		if !f.IsExported() {
-			if len(tags) > 0 || (f.Anonymous && containsBinding(embedded, make(map[reflect.Type]bool))) {
-				return nil, fmt.Errorf("defgo: unexported bound field %s", f.Name)
-			}
-			continue
-		}
-		if f.Tag.Get("json") == "-" {
-			tags = slices.DeleteFunc(tags, func(s string) bool { return s == "json" })
-			if len(tags) == 0 {
-				continue
-			}
-		}
-		index := append(slices.Clone(prefix), i)
-		if f.Anonymous && len(tags) == 0 && embedded.Kind() == reflect.Struct {
-			children, err := collectFields(embedded, index, visiting)
-			if err != nil {
-				return nil, err
-			}
-			fields = append(fields, children...)
-			continue
-		}
-		if len(tags) == 0 {
-			return nil, fmt.Errorf("defgo: unbound exported field %s", f.Name)
-		}
-		if len(tags) != 1 {
-			return nil, fmt.Errorf("defgo: conflicting binding tags on %s", f.Name)
-		}
-		tag := tags[0]
-		name, option, hasOption := strings.Cut(f.Tag.Get(tag), ",")
-		omit := hasOption && option == "omitzero"
-		if tag == "json" {
-			if hasJSONFormatOption(f.Tag.Get(tag)) {
-				return nil, fmt.Errorf("defgo: invalid json tag options on %s", f.Name)
-			}
-			opts := strings.Split(option, ",")
-			omit = slices.Contains(opts, "omitzero") || slices.Contains(opts, "omitempty")
-		} else if hasOption && (option != "omitzero" || tag == "path") {
-			return nil, fmt.Errorf("defgo: invalid %s tag options on %s", tag, f.Name)
-		}
-		if name == "" && tag == "json" {
-			name = f.Name
-		}
-		if name == "" {
-			return nil, fmt.Errorf("defgo: empty %s name on %s", tag, f.Name)
-		}
-		if tag == "header" || tag == "cookie" {
-			if !ValidToken(name) {
-				return nil, fmt.Errorf("defgo: invalid %s name %q", tag, name)
-			}
-			if tag == "header" {
-				name = http.CanonicalHeaderKey(name)
-			}
-		}
-		fields = append(fields, boundField{field: f, index: index, tag: tag, name: name, omit: omit})
 	}
-	return fields, nil
+	return nil
 }
 
-func containsBinding(typ reflect.Type, seen map[reflect.Type]bool) bool {
-	if typ.Kind() == reflect.Pointer {
-		typ = typ.Elem()
-	}
-	if typ.Kind() != reflect.Struct || seen[typ] {
-		return false
-	}
-	seen[typ] = true
-	for i := range typ.NumField() {
-		f := typ.Field(i)
-		if f.Tag.Get("defgo") == "-" {
-			continue
+func containsBinding(typ reflect.Type) bool {
+	found := errors.New("found")
+	return typ.Kind() == reflect.Struct && errors.Is(walkStruct(typ, nil, 0, map[reflect.Type]bool{}, func(f reflect.StructField, _ fieldLoc, emb reflect.Type) (bool, error) {
+		if slices.ContainsFunc(bindingTags[:], func(k string) bool { _, ok := f.Tag.Lookup(k); return ok }) {
+			return false, found
 		}
-		for _, tag := range bindingTags {
-			if _, ok := f.Tag.Lookup(tag); ok {
-				return true
-			}
-		}
-		if f.Anonymous && containsBinding(f.Type, seen) {
+		return f.Anonymous && emb.Kind() == reflect.Struct, nil
+	}), found)
+}
+
+func hasCSVOpt(s, key string) bool {
+	for opt := range strings.SplitSeq(s, ",") {
+		if opt == key || (strings.HasSuffix(key, ":") && strings.HasPrefix(opt, key)) {
 			return true
 		}
 	}
 	return false
 }
 
-// ValidToken reports whether s is a valid RFC 9110 HTTP token (which also covers
-// the stricter HTTP cookie-name rules).
-func ValidToken(s string) bool {
-	if s == "" {
-		return false
+func compilePlan(typ reflect.Type, path, method string, bt BodyTypes) (*compiledPlan, bool, error) {
+	pt, err := CompilePathTemplate(path)
+	if err != nil {
+		return nil, false, err
 	}
-	for _, r := range s {
-		if r <= 0x20 || r >= 0x7f || strings.ContainsRune("()<>@,;:\\\"/[]?={}", r) {
-			return false
+	if typ != nil && typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
+	}
+	if typ == nil || typ.Kind() != reflect.Struct {
+		return nil, false, errors.New("defgo: input must be a struct or pointer to struct")
+	}
+	plan, seen := &compiledPlan{pt: pt, fastPaths: pt.fastSegs}, map[string]bool{}
+	var projected []reflect.StructField
+	var pathParams []string
+	hasBody := false
+	err = walkStruct(typ, nil, 0, map[reflect.Type]bool{}, func(f reflect.StructField, loc fieldLoc, emb reflect.Type) (bool, error) {
+		var tag, rawVal string
+		var anyTag, conflict bool
+		for _, k := range bindingTags {
+			if v, ok := f.Tag.Lookup(k); ok {
+				anyTag = true
+				if k != "json" || v != "-" {
+					conflict, tag, rawVal = conflict || tag != "", k, v
+				}
+			}
+		}
+		if !f.IsExported() {
+			if anyTag || (f.Anonymous && containsBinding(emb)) {
+				return false, fmt.Errorf("defgo: unexported bound field %s", f.Name)
+			}
+			return false, nil
+		}
+		if anyTag && tag == "" {
+			return false, nil
+		}
+		if f.Anonymous && tag == "" && emb.Kind() == reflect.Struct {
+			return true, nil
+		}
+		if tag == "" {
+			return false, fmt.Errorf("defgo: unbound exported field %s", f.Name)
+		}
+		if conflict {
+			return false, fmt.Errorf("defgo: conflicting binding tags on %s", f.Name)
+		}
+		name, opt, hasOpt := strings.Cut(rawVal, ",")
+		omit := hasOpt && opt == "omitzero"
+		if tag == "json" {
+			if hasCSVOpt(opt, "format:") {
+				return false, fmt.Errorf("defgo: invalid json tag options on %s", f.Name)
+			}
+			omit, name = hasCSVOpt(opt, "omitzero") || hasCSVOpt(opt, "omitempty"), cmp.Or(name, f.Name)
+		} else if hasOpt && (opt != "omitzero" || tag == "path") {
+			return false, fmt.Errorf("defgo: invalid %s tag options on %s", tag, f.Name)
+		}
+		if name == "" {
+			return false, fmt.Errorf("defgo: empty %s name on %s", tag, f.Name)
+		}
+		if (tag == "header" || tag == "cookie") && !ValidToken(name) {
+			return false, fmt.Errorf("defgo: invalid %s name %q", tag, name)
+		}
+		if tag == "header" {
+			name = http.CanonicalHeaderKey(name)
+		}
+		plan.nilRequired = plan.nilRequired || !omit
+		if seen[tag+":"+name] {
+			return false, fmt.Errorf("defgo: duplicate %s binding %q", tag, name)
+		}
+		seen[tag+":"+name] = true
+		if tag == "body" || tag == "json" {
+			if method == http.MethodGet || method == http.MethodHead || method == "WS" {
+				return false, fmt.Errorf("defgo: %s cannot have a body", method)
+			}
+			if tag == "json" {
+				if hasBody {
+					return false, errors.New("defgo: body and json projection cannot coexist")
+				}
+				if err := validateJSON(f.Type, bt, map[reflect.Type]bool{}); err != nil {
+					return false, err
+				}
+				if slices.ContainsFunc(projected, func(p reflect.StructField) bool { return p.Name == f.Name }) {
+					return false, fmt.Errorf("defgo: duplicate projected field %s", f.Name)
+				}
+				projected = append(projected, reflect.StructField{Name: f.Name, Type: f.Type, Tag: reflect.StructTag("json:" + strconv.Quote(rawVal))})
+				plan.projSteps = append(plan.projSteps, fieldStep{loc: loc, typ: f.Type, projIdx: len(projected) - 1})
+				return false, nil
+			}
+			if hasBody || len(projected) != 0 {
+				return false, errors.New("defgo: at most one body, without json projection")
+			}
+			mode, evalFn, err := compileBody(f.Type, name, bt)
+			if err != nil {
+				return false, err
+			}
+			hasBody = true
+			plan.steps = append(plan.steps, fieldStep{loc: loc, typ: f.Type, tag: "body", omit: omit, bodyMode: mode, evalBody: evalFn})
+			return false, nil
+		}
+		ps, err := compileParam(f.Type, tag == "query" || tag == "header", false, map[reflect.Type]bool{})
+		if err != nil {
+			return false, fmt.Errorf("defgo: %s: %w", f.Name, err)
+		}
+		st := fieldStep{loc: loc, tag: tag, name: name, field: f.Name, omit: omit, param: ps}
+		if tag == "query" {
+			st.qEq = url.QueryEscape(name) + "="
+			plan.querySteps = append(plan.querySteps, st)
+			return false, nil
+		}
+		if tag == "path" {
+			pathParams = append(pathParams, name)
+			for si, seg := range pt.segments {
+				if seg.param && seg.text == name {
+					st.pathSlots = append(st.pathSlots, si)
+				}
+			}
+		}
+		plan.steps = append(plan.steps, st)
+		return false, nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	tp := pt.Params()
+	for _, n := range tp {
+		if !seen["path:"+n] {
+			return nil, false, fmt.Errorf("defgo: missing path binding %q", n)
 		}
 	}
-	return true
+	for _, n := range pathParams {
+		if !slices.Contains(tp, n) {
+			return nil, false, fmt.Errorf("defgo: orphan path binding %q", n)
+		}
+	}
+	if len(plan.steps) == 0 && len(plan.querySteps) == 0 && len(plan.projSteps) == 0 {
+		return nil, true, nil
+	}
+	if len(projected) > 0 {
+		plan.projType = reflect.StructOf(projected)
+	}
+	slices.SortStableFunc(plan.querySteps, func(a, b fieldStep) int { return cmp.Compare(a.name, b.name) })
+	return plan, false, nil
 }
 
-type paramEncoder func(reflect.Value) ([]string, error)
+func appendQueryVal(qb *strings.Builder, val string) {
+	for i := range len(val) {
+		c := val[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+			qb.WriteString(url.QueryEscape(val))
+			return
+		}
+	}
+	qb.WriteString(val)
+}
 
-func compileParam(t reflect.Type, repeated bool, seen map[reflect.Type]bool) (paramEncoder, error) {
-	if seen[t] {
-		return nil, fmt.Errorf("unsupported recursive parameter type %s", t)
-	}
-	seen[t] = true
-	if t.Kind() == reflect.Pointer {
-		inner, err := compileParam(t.Elem(), repeated, seen)
-		if err != nil {
-			return nil, err
-		}
-		return func(v reflect.Value) ([]string, error) {
-			if v.IsNil() {
-				return nil, nil
+func applyStep(s *fieldStep, val string, direct bool, slots []string, hdrOut *http.Header, pPath *map[string]string) error {
+	if s.tag == "path" {
+		if !direct {
+			if *pPath == nil {
+				*pPath = make(map[string]string, 2)
 			}
-			return inner(v.Elem())
-		}, nil
-	}
-	text := reflect.TypeFor[encoding.TextMarshaler]()
-	if t.Implements(text) || reflect.PointerTo(t).Implements(text) {
-		pointer := !t.Implements(text)
-		return func(v reflect.Value) ([]string, error) {
-			if pointer {
-				cp := reflect.New(t)
-				cp.Elem().Set(v)
-				v = cp
-			}
-			b, err := v.Interface().(encoding.TextMarshaler).MarshalText()
-			return []string{string(b)}, err
-		}, nil
-	}
-	if t.Kind() == reflect.Slice && repeated {
-		inner, err := compileParam(t.Elem(), false, seen)
-		if err != nil {
-			return nil, err
+			(*pPath)[s.name] = val
+			return nil
 		}
-		return func(v reflect.Value) ([]string, error) {
-			var values []string
-			for i := range v.Len() {
-				items, err := inner(v.Index(i))
-				if err != nil {
-					return nil, err
+		for _, idx := range s.pathSlots {
+			slots[idx] = val
+		}
+		return nil
+	}
+	if s.tag == "cookie" && strings.ContainsFunc(val, unicode.IsControl) {
+		return fmt.Errorf("defgo: control character in cookie %s", s.name)
+	}
+	if *hdrOut == nil {
+		*hdrOut = make(http.Header, 4)
+	}
+	if s.tag == "cookie" {
+		(&http.Request{Header: *hdrOut}).AddCookie(&http.Cookie{Name: s.name, Value: val})
+	} else if cur := (*hdrOut)[s.name]; cur == nil {
+		(*hdrOut)[s.name] = []string{val}
+	} else {
+		(*hdrOut)[s.name] = append(cur, val)
+	}
+	return nil
+}
+
+func emitQuery(s *fieldStep, val string, direct bool, qb *strings.Builder, q *url.Values, nQuery int) {
+	if !direct {
+		if *q == nil {
+			*q = make(url.Values, nQuery)
+		}
+		(*q).Add(s.name, val)
+		return
+	}
+	if qb.Len() > 0 {
+		qb.WriteByte('&')
+	}
+	qb.WriteString(s.qEq)
+	appendQueryVal(qb, val)
+}
+
+func (plan *compiledPlan) eval(base unsafe.Pointer, direct bool) (p Placement, d DirectPlacement, err error) {
+	if base == nil {
+		if plan.nilRequired {
+			err = errors.New("defgo: nil input with non-optional fields")
+		}
+		return
+	}
+	var slotBuf [8]string
+	slots, hasPath, rawPath := slotBuf[:0], direct && len(plan.pt.params) > 0, plan.fastPaths
+	if hasPath {
+		if n := len(plan.pt.segments); n <= len(slotBuf) {
+			slots = slotBuf[:n]
+		} else {
+			slots = make([]string, n)
+		}
+	}
+	hdrOut, bodyOut := &p.Headers, &p.Body
+	if direct {
+		hdrOut, bodyOut = &d.Headers, &d.Body
+	}
+	for i := range plan.steps {
+		s := &plan.steps[i]
+		ptr := s.loc.resolve(base)
+		if s.bodyMode != bodyNone {
+			if ptr != nil && (!s.omit || !reflect.NewAt(s.typ, ptr).Elem().IsZero()) {
+				switch s.bodyMode {
+				case bodyCustom:
+					if *bodyOut, err = s.evalBody(ptr); err != nil {
+						return
+					}
+				case bodyJSONPtr:
+					if direct {
+						*bodyOut = reflect.NewAt(s.typ, ptr).Interface()
+					} else {
+						*bodyOut = reflect.NewAt(s.typ, ptr).Elem().Interface()
+					}
+				default:
+					*bodyOut = reflect.NewAt(s.typ, ptr).Elem().Interface()
 				}
-				values = append(values, items...)
 			}
-			return values, nil
-		}, nil
+			continue
+		}
+		var emitted bool
+		if ptr != nil && s.param.depth == 0 && s.param.kind == kindScalar {
+			if val, ok := encodeScalar(s.param.base, ptr, s.omit); ok {
+				if err = applyStep(s, val, direct, slots, hdrOut, &p.Path); err != nil {
+					return
+				}
+				emitted = true
+			}
+		} else if emitted, err = encodeParam(s.param, ptr, s.field, s.omit, func(val string, _ []byte, _ bool) error {
+			return applyStep(s, val, direct, slots, hdrOut, &p.Path)
+		}); err != nil {
+			return
+		}
+		if !emitted && s.tag == "path" {
+			err = fmt.Errorf("defgo: missing required path parameter %s (nil or omitted field)", s.name)
+			return
+		}
 	}
-	var scalar func(reflect.Value) string
+	var qb strings.Builder
+	if direct && len(plan.querySteps) > 0 {
+		qb.Grow(24 * len(plan.querySteps))
+	}
+	for i := range plan.querySteps {
+		s := &plan.querySteps[i]
+		ptr := s.loc.resolve(base)
+		if ptr != nil && s.param.depth == 0 && s.param.kind == kindScalar {
+			if val, ok := encodeScalar(s.param.base, ptr, s.omit); ok {
+				emitQuery(s, val, direct, &qb, &p.Query, len(plan.querySteps))
+			}
+			continue
+		}
+		if _, err = encodeParam(s.param, ptr, s.field, s.omit, func(val string, _ []byte, _ bool) error {
+			emitQuery(s, val, direct, &qb, &p.Query, len(plan.querySteps))
+			return nil
+		}); err != nil {
+			return
+		}
+	}
+	if direct {
+		d.Query = qb.String()
+		if !hasPath {
+			d.Path, d.RawPath = plan.pt.raw, plan.pt.fastStatic
+		} else {
+			var pb strings.Builder
+			pb.Grow(len(plan.pt.raw) + 16)
+			for i, seg := range plan.pt.segments {
+				if i > 0 {
+					pb.WriteByte('/')
+				}
+				if !seg.param {
+					pb.WriteString(seg.text)
+					continue
+				}
+				val := slots[i]
+				if val == "" || val == "." || val == ".." || hasControl(val) {
+					err = errors.New("defgo: invalid or missing path parameter: " + seg.text)
+					return
+				}
+				esc := url.PathEscape(val)
+				if rawPath && (strings.Contains(esc, "%2e") || strings.Contains(esc, "%2E") || strings.Contains(esc, "%2f") || strings.Contains(esc, "%2F")) {
+					rawPath = false
+				}
+				pb.WriteString(esc)
+			}
+			d.Path, d.RawPath = pb.String(), rawPath
+		}
+	}
+	if plan.projType != nil {
+		v := reflect.New(plan.projType).Elem()
+		for i := range plan.projSteps {
+			ps := &plan.projSteps[i]
+			if ptr := ps.loc.resolve(base); ptr != nil {
+				v.Field(ps.projIdx).Set(reflect.NewAt(ps.typ, ptr).Elem())
+			}
+		}
+		*bodyOut = v.Interface()
+	}
+	return
+}
+
+func unwrapPtrType(t reflect.Type, seen map[reflect.Type]bool, errMsg string) (reflect.Type, uint8, error) {
+	var depth uint8
+	for t.Kind() == reflect.Pointer {
+		if seen[t] {
+			return nil, 0, fmt.Errorf(errMsg, t)
+		}
+		seen[t], depth, t = true, depth+1, t.Elem()
+	}
+	return t, depth, nil
+}
+
+func encodeScalar(t reflect.Type, ptr unsafe.Pointer, omit bool) (string, bool) {
 	switch t.Kind() {
 	case reflect.String:
-		scalar = func(v reflect.Value) string { return v.String() }
+		s := *(*string)(ptr)
+		return s, !omit || s != ""
+	case reflect.Int:
+		v := *(*int)(ptr)
+		return strconv.FormatInt(int64(v), 10), !omit || v != 0
+	case reflect.Int64:
+		v := *(*int64)(ptr)
+		return strconv.FormatInt(v, 10), !omit || v != 0
 	case reflect.Bool:
-		scalar = func(v reflect.Value) string { return strconv.FormatBool(v.Bool()) }
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		scalar = func(v reflect.Value) string { return strconv.FormatInt(v.Int(), 10) }
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		scalar = func(v reflect.Value) string { return strconv.FormatUint(v.Uint(), 10) }
+		b := *(*bool)(ptr)
+		return strconv.FormatBool(b), !omit || b
+	}
+	rv := reflect.NewAt(t, ptr).Elem()
+	if omit && rv.IsZero() {
+		return "", false
+	}
+	switch rv.Kind() {
+	case reflect.Int8, reflect.Int16, reflect.Int32:
+		return strconv.FormatInt(rv.Int(), 10), true
 	case reflect.Float32, reflect.Float64:
-		scalar = func(v reflect.Value) string { return strconv.FormatFloat(v.Float(), 'g', -1, t.Bits()) }
+		return strconv.FormatFloat(rv.Float(), 'g', -1, t.Bits()), true
 	default:
-		return nil, fmt.Errorf("unsupported parameter type %s", t)
+		return strconv.FormatUint(rv.Uint(), 10), true
 	}
-	return func(v reflect.Value) ([]string, error) { return []string{scalar(v)}, nil }, nil
 }
 
-func rawType(t reflect.Type) bool {
-	return t == reflect.TypeFor[string]() || t == reflect.TypeFor[[]byte]() || t == reflect.TypeFor[url.Values]()
-}
-
-func compileBody(t reflect.Type, kind bodyKind, bt BodyTypes, seen map[reflect.Type]bool) (func(reflect.Value) (any, error), error) {
-	if seen[t] {
-		return nil, fmt.Errorf("defgo: unsupported recursive body pointer %s", t)
+func compileParam(t reflect.Type, repeated, allowBinary bool, seen map[reflect.Type]bool) (*paramDesc, error) {
+	errMsg := "unsupported recursive parameter type %s"
+	if allowBinary {
+		errMsg = "defgo: unsupported recursive multipart type %s"
 	}
-	seen[t] = true
-	if t.Kind() == reflect.Pointer {
-		inner, err := compileBody(t.Elem(), kind, bt, seen)
-		if err != nil {
+	base, depth, err := unwrapPtrType(t, seen, errMsg)
+	if err != nil {
+		return nil, err
+	}
+	ps := &paramDesc{base: base, depth: depth}
+	switch {
+	case allowBinary && base == bytesType:
+		ps.kind = kindBinary
+	case base.Implements(textType):
+		ps.kind = kindText
+	case reflect.PointerTo(base).Implements(textType):
+		ps.kind = kindPtrText
+	case base.Kind() == reflect.Slice && repeated:
+		ps.kind = kindSlice
+		if ps.elem, err = compileParam(base.Elem(), false, false, seen); err != nil {
 			return nil, err
 		}
-		return func(v reflect.Value) (any, error) {
-			if v.IsNil() {
+	default:
+		switch base.Kind() {
+		case reflect.String, reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr, reflect.Float32, reflect.Float64:
+		default:
+			return nil, fmt.Errorf("unsupported parameter type %s", base)
+		}
+	}
+	return ps, nil
+}
+
+func encodeParam(ps *paramDesc, ptr unsafe.Pointer, field string, omit bool, emit func(string, []byte, bool) error) (bool, error) {
+	if ptr == nil {
+		return false, nil
+	}
+	for range ps.depth {
+		if ptr = *(*unsafe.Pointer)(ptr); ptr == nil {
+			return false, nil
+		}
+		omit = false
+	}
+	var err error
+	emitted := false
+	switch ps.kind {
+	case kindBinary:
+		if b := *(*[]byte)(ptr); !omit || len(b) > 0 {
+			emitted, err = true, emit("", bytes.Clone(b), true)
+		}
+	case kindText, kindPtrText:
+		rv := reflect.NewAt(ps.base, ptr)
+		if !omit || !rv.Elem().IsZero() {
+			if ps.kind == kindText {
+				rv = rv.Elem()
+			}
+			var b []byte
+			if b, err = rv.Interface().(encoding.TextMarshaler).MarshalText(); err == nil {
+				emitted, err = true, emit(string(b), nil, false)
+			}
+		}
+	case kindSlice:
+		rv := reflect.NewAt(ps.base, ptr).Elem()
+		for i := range rv.Len() {
+			var ok bool
+			if ok, err = encodeParam(ps.elem, rv.Index(i).Addr().UnsafePointer(), "", false, emit); err != nil {
+				break
+			}
+			emitted = emitted || ok
+		}
+	default:
+		if val, ok := encodeScalar(ps.base, ptr, omit); ok {
+			emitted, err = true, emit(val, nil, false)
+		}
+	}
+	if err != nil && field != "" && !strings.HasPrefix(err.Error(), "defgo: ") {
+		return false, fmt.Errorf("defgo: %s: %w", field, err)
+	}
+	return emitted, err
+}
+
+func compileBody(t reflect.Type, kind string, bt BodyTypes) (uint8, func(unsafe.Pointer) (any, error), error) {
+	base, depth, err := unwrapPtrType(t, map[reflect.Type]bool{}, "defgo: unsupported recursive body pointer %s")
+	if err != nil {
+		return bodyNone, nil, err
+	}
+	isRaw := base == stringType || base == bytesType || base == valuesType
+	var fn func(unsafe.Pointer) (any, error)
+	switch kind {
+	case "raw":
+		if !isRaw {
+			return bodyNone, nil, fmt.Errorf("defgo: unsupported raw body %s", base)
+		}
+	case "stream":
+		if bt.Stream == nil || base != bt.Stream {
+			return bodyNone, nil, fmt.Errorf("defgo: invalid stream body type %s", base)
+		}
+	case "json":
+		if err := validateJSON(base, bt, map[reflect.Type]bool{}); err != nil {
+			return bodyNone, nil, err
+		}
+		if depth == 0 && !isRaw {
+			if base.Kind() == reflect.Struct && (!reflect.PointerTo(base).Implements(valType) || base.Implements(valType)) {
+				return bodyJSONPtr, nil, nil
+			}
+			return bodyCopy, nil, nil
+		}
+		if depth > 0 && !isRaw {
+			return bodyCustom, func(ptr unsafe.Pointer) (any, error) {
+				if rv := reflect.NewAt(t, ptr).Elem(); !rv.IsNil() {
+					return rv.Interface(), nil
+				}
+				return nil, nil
+			}, nil
+		}
+		fn = func(p unsafe.Pointer) (any, error) {
+			b, err := jsonv2.Marshal(reflect.NewAt(base, p).Elem().Interface())
+			return jsontext.Value(b), err
+		}
+	case "form":
+		if base != valuesType {
+			if base.Kind() != reflect.Struct {
+				return bodyNone, nil, fmt.Errorf("defgo: unsupported form body %s", base)
+			}
+			steps, explicit, err := compileKVStruct(base, "form", false)
+			if err != nil {
+				return bodyNone, nil, err
+			}
+			fn = func(p unsafe.Pointer) (any, error) {
+				form := make(url.Values, len(steps))
+				return form, evalKV(steps, explicit, "form", p, func(name, text string, _ []byte, _ bool) { form.Add(name, text) })
+			}
+		}
+	case "multipart":
+		if bt.Multipart == nil || base != bt.Multipart {
+			if bt.MakeMultipart == nil || (base.Kind() != reflect.Map && base.Kind() != reflect.Struct) || (base.Kind() == reflect.Map && base.Key().Kind() != reflect.String) {
+				return bodyNone, nil, fmt.Errorf("defgo: invalid multipart body type %s", base)
+			}
+			var steps []fieldStep
+			var explicit map[string]bool
+			label := ""
+			if base.Kind() == reflect.Map {
+				ps, err := compileParam(base.Elem(), true, true, map[reflect.Type]bool{})
+				if err != nil {
+					return bodyNone, nil, err
+				}
+				steps = []fieldStep{{typ: base, inline: true, param: ps}}
+			} else if steps, explicit, err = compileKVStruct(base, "multipart", true); err != nil {
+				return bodyNone, nil, err
+			} else {
+				label = "multipart"
+			}
+			fn = func(p unsafe.Pointer) (any, error) {
+				var parts []multipartPart
+				err := evalKV(steps, explicit, label, p, func(name, text string, raw []byte, bin bool) {
+					parts = append(parts, multipartPart{name, text, bin, raw})
+				})
+				return bt.MakeMultipart(func(w *multipart.Writer) error {
+					for _, pt := range parts {
+						if !pt.binary {
+							if err := w.WriteField(pt.name, pt.text); err != nil {
+								return err
+							}
+						} else if fw, err := w.CreateFormFile(pt.name, pt.name); err != nil {
+							return err
+						} else if _, err = fw.Write(pt.bytes); err != nil {
+							return err
+						}
+					}
+					return nil
+				}), err
+			}
+		}
+	default:
+		return bodyNone, nil, fmt.Errorf("defgo: invalid body mode %q", kind)
+	}
+	if fn == nil {
+		if depth == 0 {
+			return bodyCopy, nil, nil
+		}
+		fn = func(p unsafe.Pointer) (any, error) { return reflect.NewAt(base, p).Elem().Interface(), nil }
+	}
+	return bodyCustom, func(ptr unsafe.Pointer) (any, error) {
+		for range depth {
+			if ptr = *(*unsafe.Pointer)(ptr); ptr == nil {
 				return nil, nil
 			}
-			if kind == bodyJSON && !rawType(t.Elem()) {
-				return v.Interface(), nil
-			}
-			return inner(v.Elem())
-		}, nil
-	}
-	switch kind {
-	case bodyJSON:
-		if err := validateJSON(t, bt, make(map[reflect.Type]bool)); err != nil {
-			return nil, err
 		}
-	case bodyForm:
-		return compileFormBody(t)
-	case bodyRaw:
-		if !rawType(t) {
-			return nil, fmt.Errorf("defgo: unsupported raw body %s", t)
-		}
-	case bodyStream:
-		if bt.Stream == nil || t != bt.Stream {
-			return nil, fmt.Errorf("defgo: invalid stream body type %s", t)
-		}
-	case bodyMultipart:
-		return compileMultipartBody(t, bt)
-	default:
-		return nil, fmt.Errorf("defgo: invalid body mode %q", kind)
-	}
-	return func(v reflect.Value) (any, error) {
-		if kind == bodyJSON && rawType(t) {
-			data, err := jsonv2.Marshal(v.Interface())
-			if err != nil {
-				return nil, err
-			}
-			return jsontext.Value(data), nil
-		}
-		return v.Interface(), nil
+		return fn(ptr)
 	}, nil
-}
-
-func hasJSONFormatOption(tagValue string) bool {
-	_, option, hasOption := strings.Cut(tagValue, ",")
-	if !hasOption {
-		return false
-	}
-	return slices.ContainsFunc(strings.Split(option, ","), func(opt string) bool {
-		return strings.HasPrefix(opt, "format:")
-	})
 }
 
 func validateJSON(t reflect.Type, bt BodyTypes, seen map[reflect.Type]bool) error {
@@ -501,326 +794,97 @@ func validateJSON(t reflect.Type, bt BodyTypes, seen map[reflect.Type]bool) erro
 		return validateJSON(t.Elem(), bt, seen)
 	case reflect.Struct:
 		for i := range t.NumField() {
-			f := t.Field(i)
-			if !f.IsExported() || f.Tag.Get("json") == "-" {
-				continue
-			}
-			if hasJSONFormatOption(f.Tag.Get("json")) {
-				return fmt.Errorf("defgo: forbidden JSON format tag on %s", f.Name)
-			}
-			if err := validateJSON(f.Type, bt, seen); err != nil {
-				return err
+			if f := t.Field(i); f.IsExported() {
+				jt := f.Tag.Get("json")
+				if jt == "-" {
+					continue
+				}
+				if _, opt, ok := strings.Cut(jt, ","); ok && hasCSVOpt(opt, "format:") {
+					return fmt.Errorf("defgo: forbidden JSON format tag on %s", f.Name)
+				}
+				if err := validateJSON(f.Type, bt, seen); err != nil {
+					return err
+				}
 			}
 		}
 	}
 	return nil
 }
 
-type formFieldSpec struct {
-	fieldName string
-	index     []int
-	name      string
-	omit      bool
-	inline    bool
-	typ       reflect.Type
-}
-
-type mapEntry struct {
-	key string
-	val reflect.Value
-}
-
-type multipartVal struct {
-	binary bool
-	bytes  []byte
-	text   string
-}
-
-type multipartPart struct {
-	name   string
-	binary bool
-	bytes  []byte
-	text   string
-}
-
-func isEmptyFormValue(v reflect.Value) bool {
-	if !v.IsValid() {
-		return true
-	}
-	if v.Kind() == reflect.Slice || v.Kind() == reflect.Map {
-		return v.Len() == 0
-	}
-	return v.IsZero()
-}
-
-func sortedMapEntries(mv reflect.Value) []mapEntry {
-	entries := make([]mapEntry, 0, mv.Len())
-	iter := mv.MapRange()
-	for iter.Next() {
-		entries = append(entries, mapEntry{key: iter.Key().String(), val: iter.Value()})
-	}
-	slices.SortFunc(entries, func(a, b mapEntry) int {
-		return cmp.Compare(a.key, b.key)
-	})
-	return entries
-}
-
-func collectFormFields(typ reflect.Type, prefix []int, visiting map[reflect.Type]bool) ([]formFieldSpec, error) {
-	if visiting[typ] {
-		return nil, fmt.Errorf("defgo: recursive embedded struct %s", typ)
-	}
-	visiting[typ] = true
-	defer delete(visiting, typ)
-
-	var out []formFieldSpec
-	for i := range typ.NumField() {
-		f := typ.Field(i)
-		if !f.IsExported() || f.Tag.Get("defgo") == "-" {
-			continue
+func compileKVStruct(t reflect.Type, label string, multipart bool) ([]fieldStep, map[string]bool, error) {
+	explicit, steps := map[string]bool{}, []fieldStep(nil)
+	err := walkStruct(t, nil, 0, map[reflect.Type]bool{}, func(f reflect.StructField, loc fieldLoc, emb reflect.Type) (bool, error) {
+		if !f.IsExported() {
+			return false, nil
 		}
-		tagVal, hasForm := f.Tag.Lookup("form")
-		if !hasForm {
+		tagVal, ok := f.Tag.Lookup("form")
+		if !ok {
 			tagVal, _ = f.Tag.Lookup("json")
 		}
 		if tagVal == "-" {
-			continue
+			return false, nil
 		}
-		index := append(slices.Clone(prefix), i)
-		embedded := f.Type
-		if embedded.Kind() == reflect.Pointer {
-			embedded = embedded.Elem()
-		}
-		if f.Anonymous && tagVal == "" && embedded.Kind() == reflect.Struct {
-			children, err := collectFormFields(embedded, index, visiting)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, children...)
-			continue
+		if f.Anonymous && tagVal == "" && emb.Kind() == reflect.Struct {
+			return true, nil
 		}
 		name, rest, _ := strings.Cut(tagVal, ",")
-		opts := strings.Split(rest, ",")
-		omit := slices.Contains(opts, "omitzero") || slices.Contains(opts, "omitempty")
-		inline := slices.Contains(opts, "inline") || slices.Contains(opts, "embed")
+		omit, inline := hasCSVOpt(rest, "omitzero") || hasCSVOpt(rest, "omitempty"), hasCSVOpt(rest, "inline") || hasCSVOpt(rest, "embed")
+		valType := f.Type
 		if inline {
 			if f.Type.Kind() != reflect.Map || f.Type.Key().Kind() != reflect.String {
-				return nil, fmt.Errorf("defgo: inline field %s must be a string-keyed map", f.Name)
+				return false, fmt.Errorf("defgo: inline field %s must be a string-keyed map", f.Name)
 			}
-		} else if name == "" {
-			name = f.Name
+			valType = f.Type.Elem()
+		} else {
+			name = cmp.Or(name, f.Name)
+			if explicit[name] {
+				return false, fmt.Errorf("defgo: duplicate %s field %q", label, name)
+			}
+			explicit[name] = true
 		}
-		out = append(out, formFieldSpec{
-			fieldName: f.Name,
-			index:     index,
-			name:      name,
-			omit:      omit,
-			inline:    inline,
-			typ:       f.Type,
-		})
-	}
-	return out, nil
+		ps, err := compileParam(valType, true, multipart, map[reflect.Type]bool{})
+		if err != nil {
+			return false, fmt.Errorf("defgo: %s: %w", f.Name, err)
+		}
+		steps = append(steps, fieldStep{loc: loc, typ: f.Type, name: name, field: f.Name, omit: omit, inline: inline, param: ps})
+		return false, nil
+	})
+	return steps, explicit, err
 }
 
-func compileKVStruct[Sink, V any](
-	t reflect.Type,
-	label string,
-	compileVal func(reflect.Type) (func(reflect.Value) ([]V, error), error),
-	emit func(Sink, string, []V),
-) ([]func(reflect.Value, Sink) error, error) {
-	specs, err := collectFormFields(t, nil, make(map[reflect.Type]bool))
-	if err != nil {
-		return nil, err
-	}
-	explicit := make(map[string]bool)
-	steps := make([]func(reflect.Value, Sink) error, 0, len(specs))
-	for _, s := range specs {
-		if s.inline {
-			enc, err := compileVal(s.typ.Elem())
-			if err != nil {
-				return nil, fmt.Errorf("defgo: %s: %w", s.fieldName, err)
-			}
-			steps = append(steps, func(root reflect.Value, sink Sink) error {
-				mv := fieldValue(root, s.index)
-				if isEmptyFormValue(mv) {
-					return nil
-				}
-				for _, entry := range sortedMapEntries(mv) {
-					if explicit[entry.key] {
-						return fmt.Errorf("defgo: conflicting %s field %q", label, entry.key)
-					}
-					vals, err := enc(entry.val)
-					if err != nil {
-						return fmt.Errorf("defgo: %s[%q]: %w", s.fieldName, entry.key, err)
-					}
-					emit(sink, entry.key, vals)
-				}
-				return nil
-			})
+func evalKV(steps []fieldStep, explicit map[string]bool, label string, base unsafe.Pointer, emit func(string, string, []byte, bool)) error {
+	for i := range steps {
+		s := &steps[i]
+		ptr := s.loc.resolve(base)
+		if ptr == nil {
 			continue
 		}
-		if explicit[s.name] {
-			return nil, fmt.Errorf("defgo: duplicate %s field %q", label, s.name)
-		}
-		explicit[s.name] = true
-		enc, err := compileVal(s.typ)
-		if err != nil {
-			return nil, fmt.Errorf("defgo: %s: %w", s.fieldName, err)
-		}
-		steps = append(steps, func(root reflect.Value, sink Sink) error {
-			fv := fieldValue(root, s.index)
-			if !fv.IsValid() || (s.omit && isEmptyFormValue(fv)) {
-				return nil
-			}
-			vals, err := enc(fv)
-			if err != nil {
-				return fmt.Errorf("defgo: %s: %w", s.fieldName, err)
-			}
-			emit(sink, s.name, vals)
-			return nil
-		})
-	}
-	return steps, nil
-}
-
-func compileFormBody(t reflect.Type) (func(reflect.Value) (any, error), error) {
-	if t == reflect.TypeFor[url.Values]() {
-		return func(v reflect.Value) (any, error) {
-			return v.Interface(), nil
-		}, nil
-	}
-	if t.Kind() != reflect.Struct {
-		return nil, fmt.Errorf("defgo: unsupported form body %s", t)
-	}
-	steps, err := compileKVStruct(t, "form", func(ft reflect.Type) (func(reflect.Value) ([]string, error), error) {
-		return compileParam(ft, true, make(map[reflect.Type]bool))
-	}, func(form url.Values, name string, vals []string) {
-		for _, val := range vals {
-			form.Add(name, val)
-		}
-	})
-	if err != nil {
-		return nil, err
-	}
-	return func(v reflect.Value) (any, error) {
-		form := make(url.Values)
-		for _, step := range steps {
-			if err := step(v, form); err != nil {
-				return nil, err
-			}
-		}
-		return form, nil
-	}, nil
-}
-
-func compileMultipartValue(t reflect.Type, seen map[reflect.Type]bool) (func(reflect.Value) ([]multipartVal, error), error) {
-	if seen[t] {
-		return nil, fmt.Errorf("defgo: unsupported recursive multipart type %s", t)
-	}
-	seen[t] = true
-	if t.Kind() == reflect.Pointer {
-		inner, err := compileMultipartValue(t.Elem(), seen)
-		if err != nil {
-			return nil, err
-		}
-		return func(v reflect.Value) ([]multipartVal, error) {
-			if v.IsNil() {
-				return nil, nil
-			}
-			return inner(v.Elem())
-		}, nil
-	}
-	if t == reflect.TypeFor[[]byte]() {
-		return func(v reflect.Value) ([]multipartVal, error) {
-			return []multipartVal{{binary: true, bytes: bytes.Clone(v.Bytes())}}, nil
-		}, nil
-	}
-	enc, err := compileParam(t, true, make(map[reflect.Type]bool))
-	if err != nil {
-		return nil, err
-	}
-	return func(v reflect.Value) ([]multipartVal, error) {
-		vals, err := enc(v)
-		if err != nil {
-			return nil, err
-		}
-		out := make([]multipartVal, len(vals))
-		for i, s := range vals {
-			out[i] = multipartVal{text: s}
-		}
-		return out, nil
-	}, nil
-}
-
-func appendMultipartParts(dst *[]multipartPart, name string, vals []multipartVal) {
-	for _, mv := range vals {
-		*dst = append(*dst, multipartPart{name: name, binary: mv.binary, bytes: mv.bytes, text: mv.text})
-	}
-}
-
-func writeMultipartParts(parts []multipartPart) func(*multipart.Writer) error {
-	return func(w *multipart.Writer) error {
-		for _, part := range parts {
-			if part.binary {
-				fw, err := w.CreateFormFile(part.name, part.name)
-				if err != nil {
-					return err
-				}
-				if _, err := fw.Write(part.bytes); err != nil {
-					return err
-				}
+		if s.inline {
+			mv := reflect.NewAt(s.typ, ptr).Elem()
+			if mv.Len() == 0 {
 				continue
 			}
-			if err := w.WriteField(part.name, part.text); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-}
-
-func compileMultipartBody(t reflect.Type, bt BodyTypes) (func(reflect.Value) (any, error), error) {
-	if bt.Multipart != nil && t == bt.Multipart {
-		return func(v reflect.Value) (any, error) {
-			return v.Interface(), nil
-		}, nil
-	}
-	if bt.MakeMultipart == nil {
-		return nil, fmt.Errorf("defgo: invalid multipart body type %s", t)
-	}
-	switch {
-	case t.Kind() == reflect.Map && t.Key().Kind() == reflect.String:
-		enc, err := compileMultipartValue(t.Elem(), make(map[reflect.Type]bool))
-		if err != nil {
-			return nil, err
-		}
-		return func(v reflect.Value) (any, error) {
-			var parts []multipartPart
-			for _, entry := range sortedMapEntries(v) {
-				vals, err := enc(entry.val)
-				if err != nil {
-					return nil, fmt.Errorf("defgo: %s: %w", entry.key, err)
+			keys := mv.MapKeys()
+			slices.SortFunc(keys, func(a, b reflect.Value) int { return cmp.Compare(a.String(), b.String()) })
+			for _, k := range keys {
+				ks := k.String()
+				if explicit[ks] {
+					return fmt.Errorf("defgo: conflicting %s field %q", label, ks)
 				}
-				appendMultipartParts(&parts, entry.key, vals)
-			}
-			return bt.MakeMultipart(writeMultipartParts(parts)), nil
-		}, nil
-	case t.Kind() == reflect.Struct:
-		steps, err := compileKVStruct(t, "multipart", func(ft reflect.Type) (func(reflect.Value) ([]multipartVal, error), error) {
-			return compileMultipartValue(ft, make(map[reflect.Type]bool))
-		}, appendMultipartParts)
-		if err != nil {
-			return nil, err
-		}
-		return func(v reflect.Value) (any, error) {
-			var parts []multipartPart
-			for _, step := range steps {
-				if err := step(v, &parts); err != nil {
-					return nil, err
+				cp := reflect.New(mv.Type().Elem())
+				cp.Elem().Set(mv.MapIndex(k))
+				if _, err := encodeParam(s.param, cp.UnsafePointer(), "", false, func(val string, b []byte, bin bool) error { emit(ks, val, b, bin); return nil }); err != nil {
+					if s.field == "" {
+						return fmt.Errorf("defgo: %s: %w", ks, err)
+					}
+					return fmt.Errorf("defgo: %s[%q]: %w", s.field, ks, err)
 				}
 			}
-			return bt.MakeMultipart(writeMultipartParts(parts)), nil
-		}, nil
-	default:
-		return nil, fmt.Errorf("defgo: invalid multipart body type %s", t)
+			continue
+		}
+		if _, err := encodeParam(s.param, ptr, s.field, s.omit, func(val string, b []byte, bin bool) error { emit(s.name, val, b, bin); return nil }); err != nil {
+			return err
+		}
 	}
+	return nil
 }

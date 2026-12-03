@@ -7,12 +7,15 @@ import (
 	"errors"
 	"io"
 	"iter"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ecospec/defgo"
@@ -115,6 +118,62 @@ func TestOutgoingQueueFIFO(t *testing.T) {
 	for _, want := range []string{"one", "two", "three"} {
 		if got := await(t, second.writes); string(got.data) != want {
 			t.Fatalf("got %s want %s", got.data, want)
+		}
+	}
+}
+
+func TestOutgoingBinaryQueueClonesAndRealBytesRoundTrip(t *testing.T) {
+	assertNoGoroutineLeaks(t)
+	first, second := newFake(), newFake()
+	dialing, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int64
+	dial := DialerFunc(func(ctx context.Context, _ string, _ DialOptions) (DialResponse, error) {
+		if calls.Add(1) == 1 {
+			return DialResponse{Conn: first, Status: 101}, nil
+		}
+		close(dialing)
+		<-release
+		return DialResponse{Conn: second, Status: 101}, nil
+	})
+	s := fakeSession[[]byte, []byte](t, first, WithDialer(dial), WithRetry(fastRetry()), WithMaxOutgoingQueueSize(1))
+	first.fail(io.EOF)
+	await(t, dialing)
+	buf := []byte("queued-bytes")
+	if err := s.Send(testContext(t), buf); err != nil {
+		t.Fatal(err)
+	}
+	copy(buf, "MUTATED!!!!!")
+	close(release)
+	if got := await(t, second.writes); got.typ != MessageBinary || string(got.data) != "queued-bytes" {
+		t.Fatalf("queued bytes mutated: %+v", got)
+	}
+	s.Close()
+
+	// Exercise real *rfc6455Conn []byte send/decode fast paths.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := acceptTestSocket(t, w, r, "")
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		typ, data, err := conn.Read(r.Context())
+		if err == nil {
+			_ = conn.Write(r.Context(), typ, data)
+		}
+		_ = conn.Close(StatusNormalClosure, "")
+	}))
+	t.Cleanup(srv.Close)
+	rs, err := Define[struct{}, []byte, []byte]("/").Connect(testContext(t), defgo.NewClient(defgo.WithEndpoints(srv.URL)), struct{}{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rs.Close()
+	if err := rs.Send(testContext(t), []byte{1, 2, 3}); err != nil {
+		t.Fatal(err)
+	}
+	for msg, err := range rs.Messages() {
+		if err != nil || !slices.Equal(msg, []byte{1, 2, 3}) {
+			t.Fatalf("bytes roundtrip: %v %v", msg, err)
 		}
 	}
 }
@@ -411,6 +470,9 @@ func TestRawFramesAndJSONOptions(t *testing.T) {
 	if _, err := x.decode([]byte(`{"unknown":true}`)); err == nil {
 		t.Fatal("expected RejectUnknownMembers error")
 	}
+	if v, err := (&Session[wireMessage, wireMessage]{cr: wire.ExtractClient(defgo.NewClient())}).decode([]byte(`{"type":"ok"}`)); err != nil || v.Type != "ok" {
+		t.Fatalf("%+v %v", v, err)
+	}
 }
 
 func TestRetryExhaustionAndOutageReset(t *testing.T) {
@@ -597,7 +659,7 @@ func TestSendRechecksAfterWriteLock(t *testing.T) {
 			case "connection-swapped":
 				s.active = q
 			case "session-closed":
-				s.closed = true
+				s.closed.Store(true)
 			}
 			s.mu.Unlock()
 			p.writeMu.Unlock()
@@ -676,7 +738,7 @@ func TestReadLoopStopsBeforeEnqueue(t *testing.T) {
 				case "connection-canceled":
 					pcancel(context.Canceled)
 				case "session-closed":
-					s.closed = true
+					s.closed.Store(true)
 				case "session-canceled":
 					cancel()
 				}
@@ -704,7 +766,7 @@ func TestFlushStopsOnSessionState(t *testing.T) {
 			writes := 0
 			f.write = func(context.Context, MessageType, []byte) error {
 				writes++
-				s.closed = closed
+				s.closed.Store(closed)
 				if !closed {
 					cancel()
 				}
@@ -779,4 +841,173 @@ func TestCloseFallsBackToCloseNow(t *testing.T) {
 		t.Fatal(err)
 	}
 	await(t, f.closed)
+}
+
+func TestSendNoWatchContextsAndValidation(t *testing.T) {
+	assertNoGoroutineLeaks(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := acceptTestSocket(t, w, r, "")
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		for {
+			typ, data, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			if err := conn.Write(r.Context(), typ, data); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	parentCtx, cancelParent := context.WithCancel(testContext(t))
+	defer cancelParent()
+	s, err := Define[struct{}, string, string]("/").Connect(parentCtx, defgo.NewClient(defgo.WithEndpoints(srv.URL)), struct{}{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	childCtx, cancelChild := context.WithCancel(parentCtx)
+	defer cancelChild()
+	ctxs := []context.Context{parentCtx, context.Background(), s.ctx, childCtx}
+	for i, ctx := range ctxs {
+		if err := s.Send(ctx, "msg-"+strconv.Itoa(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	next, stop := iter.Pull2(s.Messages())
+	defer stop()
+	for i := range ctxs {
+		got, err, ok := next()
+		if !ok || err != nil || got != "msg-"+strconv.Itoa(i) {
+			t.Fatalf("msg %d: got=%q err=%v ok=%v", i, got, err, ok)
+		}
+	}
+	if err := s.Send(parentCtx, "\xff"); err == nil {
+		t.Fatal("expected invalid UTF-8 error from writeNoWatch")
+	}
+}
+
+type fastPathSwapCtx struct {
+	context.Context
+	calls int
+	swap  func()
+}
+
+func (c *fastPathSwapCtx) Err() error {
+	c.calls++
+	if c.calls == 2 && c.swap != nil {
+		c.swap()
+	}
+	return c.Context.Err()
+}
+
+func TestSendFastPathRecheckAndConnCancel(t *testing.T) {
+	a, b := newFake(), newFake()
+	p := &activeConn{ctx: t.Context(), conn: a}
+	q := &activeConn{ctx: t.Context(), conn: b}
+	s := &Session[string, string]{ctx: t.Context(), active: p, ready: true}
+	s.activeReady.Store(p)
+
+	ctx := &fastPathSwapCtx{
+		Context: t.Context(),
+		swap: func() {
+			s.mu.Lock()
+			s.active = q
+			s.activeReady.Store(nil)
+			s.mu.Unlock()
+		},
+	}
+	if err := s.Send(ctx, "fallback"); err != nil {
+		t.Fatal(err)
+	}
+	if got := await(t, b.writes); string(got.data) != "fallback" {
+		t.Fatalf("got %q, want fallback", got.data)
+	}
+	if len(a.writes) != 0 {
+		t.Fatal("wrote to stale activeReady connection")
+	}
+
+	assertNoGoroutineLeaks(t)
+	f := newFake()
+	s2 := fakeSession[string, string](t, f, WithRetry(defgo.RetryOptions{NoRetries: true}))
+	p2 := s2.activeReady.Load()
+	cause := errors.New("conn dropped")
+	f.write = func(context.Context, MessageType, []byte) error {
+		p2.cancel(cause)
+		return io.ErrClosedPipe
+	}
+	if err := s2.Send(t.Context(), "fail"); !errors.Is(err, cause) {
+		t.Fatalf("got %v, want %v", err, cause)
+	}
+}
+
+func TestMessagesBlockingSelectAndDoneDrain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		s := &Session[string, string]{ctx: ctx, incoming: make(chan incomingMessage[string], 1)}
+		gotErr := make(chan error, 1)
+		go func() {
+			for _, err := range s.Messages() {
+				gotErr <- err
+			}
+		}()
+		synctest.Wait()
+		cancel()
+		if err := <-gotErr; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected Canceled, got %v", err)
+		}
+	})
+
+	synctest.Test(t, func(t *testing.T) {
+		s := &Session[string, string]{ctx: t.Context(), incoming: make(chan incomingMessage[string], 1)}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for msg, err := range s.Messages() {
+				t.Errorf("unexpected item %q %v", msg, err)
+			}
+		}()
+		synctest.Wait()
+		s.closed.Store(true)
+		s.incoming <- incomingMessage[string]{value: "late"}
+		<-done
+	})
+
+	term := errors.New("terminal")
+	for range 20 {
+		synctest.Test(t, func(t *testing.T) {
+			s := &Session[string, string]{
+				ctx:         t.Context(),
+				incoming:    make(chan incomingMessage[string], 4),
+				done:        make(chan struct{}),
+				terminalErr: term,
+			}
+			var got []string
+			var gotErr error
+			finished := make(chan struct{})
+			go func() {
+				defer close(finished)
+				for msg, err := range s.Messages() {
+					if err != nil {
+						gotErr = err
+					} else {
+						got = append(got, msg)
+					}
+				}
+			}()
+			synctest.Wait()
+			s.incoming <- incomingMessage[string]{value: "a"}
+			s.incoming <- incomingMessage[string]{value: "b"}
+			close(s.done)
+			<-finished
+			if !slices.Equal(got, []string{"a", "b"}) || !errors.Is(gotErr, term) {
+				t.Fatalf("got=%v err=%v", got, gotErr)
+			}
+		})
+	}
 }

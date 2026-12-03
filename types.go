@@ -2,87 +2,120 @@ package defgo
 
 import (
 	"context"
-	"io"
 	"maps"
-	"mime/multipart"
 	"net/http"
+	"sync/atomic"
+
+	"github.com/ecospec/defgo/internal/wire"
 )
 
-// Middleware wraps an http.RoundTripper to implement cross-cutting behaviors such
-// as authentication, logging, tracing, rate limiting, or idempotency keys.
-type Middleware func(http.RoundTripper) http.RoundTripper
+type (
+	Middleware       func(http.RoundTripper) http.RoundTripper
+	RoundTripperFunc func(*http.Request) (*http.Response, error)
+	StreamBody       = wire.StreamBody
+	MultipartBody    = wire.MultipartBody
+	Validator        interface{ Validate() error }
+)
 
-// RoundTripperFunc adapts an ordinary function into an http.RoundTripper.
-type RoundTripperFunc func(*http.Request) (*http.Response, error)
+func (f RoundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// RoundTrip invokes f(req).
-func (f RoundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
-	return f(req)
-}
-
-// StreamBody represents a streaming request or response body.
-// If Rewind is set (or Reader implements io.Seeker), retries and auth refresh
-// middleware can replay the body across attempts.
-type StreamBody struct {
-	Reader        io.ReadCloser
-	ContentType   string
-	ContentLength int64
-	Rewind        func() (io.ReadCloser, error)
-}
-
-// MultipartBody streams a multipart/form-data payload built freshly per attempt.
-type MultipartBody struct {
-	Build func(*multipart.Writer) error
-}
-
-// Validator validates non-zero operation inputs before dispatch or decoded JSON
-// outputs before returning to callers.
-type Validator interface {
-	Validate() error
-}
-
-// ResponseMeta captures execution details from the final transport attempt.
 type ResponseMeta struct {
-	Status        int
-	Headers       http.Header
-	URL           string
-	Endpoint      string
-	Attempt       int
-	CorrelationID string
+	Status, Attempt              int
+	Headers                      http.Header
+	URL, Endpoint, CorrelationID string
 }
 
-// CallInfo describes the current logical operation or transport attempt stored
-// in the outgoing request's context.
 type CallInfo struct {
-	Kind          string
-	Method        string
-	Path          string
-	Endpoint      string
-	Attempt       int
-	CorrelationID string
-	Meta          map[string]any
+	Kind, Method, Path, Endpoint, CorrelationID string
+	Attempt                                     int
+	Meta                                        map[string]any
 }
 
 type callInfoKey struct{}
 
-// WithCallInfo attaches a copy of info to ctx. Request.Do and operations in sse
-// and ws attach CallInfo automatically before dispatching transport requests.
-// Callers typically read it with [CallInfoFromContext] and use WithCallInfo
-// directly in custom transport adapters or middleware tests.
+type lazyID struct{ p atomic.Pointer[string] }
+
+func (l *lazyID) get() string {
+	if s := l.p.Load(); s != nil {
+		return *s
+	}
+	v := wire.NewCorrelationID()
+	l.p.CompareAndSwap(nil, &v)
+	return *l.p.Load()
+}
+
+type callStatic struct {
+	kind, method, path string
+	meta               map[string]any
+}
+
+type lazyCallInfo struct {
+	own      lazyID
+	shared   *lazyID
+	static   *callStatic
+	endpoint string
+	attempt  int
+}
+
+func (l *lazyCallInfo) correlationID() string {
+	if l.shared != nil {
+		return l.shared.get()
+	}
+	return l.own.get()
+}
+
+type callCtx struct {
+	context.Context
+	lci lazyCallInfo
+}
+
+func (c *callCtx) Value(key any) any {
+	if key == (callInfoKey{}) {
+		return &c.lci
+	}
+	return c.Context.Value(key)
+}
+
 func WithCallInfo(ctx context.Context, info CallInfo) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	info.Meta = maps.Clone(info.Meta)
 	return context.WithValue(ctx, callInfoKey{}, info)
 }
 
-// CallInfoFromContext extracts CallInfo attached to ctx, if present.
-func CallInfoFromContext(ctx context.Context) (CallInfo, bool) {
+func init() {
+	wire.PeekCallInfo = peekCallInfo
+}
+
+// peekCallInfo returns a read-only call info view without cloning Meta.
+func peekCallInfo(ctx context.Context) (wire.CallInfoView, bool) {
 	if ctx == nil {
-		return CallInfo{}, false
+		return wire.CallInfoView{}, false
 	}
-	info, ok := ctx.Value(callInfoKey{}).(CallInfo)
+	switch v := ctx.Value(callInfoKey{}).(type) {
+	case *lazyCallInfo:
+		return wire.CallInfoView{
+			Kind: v.static.kind, Method: v.static.method, Path: v.static.path,
+			Endpoint: v.endpoint, Attempt: v.attempt, CorrelationID: v.correlationID(), Meta: v.static.meta,
+		}, true
+	case CallInfo:
+		return wire.CallInfoView{
+			Kind: v.Kind, Method: v.Method, Path: v.Path,
+			Endpoint: v.Endpoint, Attempt: v.Attempt, CorrelationID: v.CorrelationID, Meta: v.Meta,
+		}, true
+	default:
+		return wire.CallInfoView{}, false
+	}
+}
+
+func CallInfoFromContext(ctx context.Context) (CallInfo, bool) {
+	v, ok := peekCallInfo(ctx)
 	if !ok {
 		return CallInfo{}, false
 	}
-	info.Meta = maps.Clone(info.Meta)
-	return info, true
+	return CallInfo{
+		Kind: v.Kind, Method: v.Method, Path: v.Path,
+		Endpoint: v.Endpoint, Attempt: v.Attempt, CorrelationID: v.CorrelationID, Meta: maps.Clone(v.Meta),
+	}, true
 }

@@ -249,3 +249,51 @@ func TestNewCorrelationID(t *testing.T) {
 		t.Fatalf("unexpected IDs: %q, %q", a, b)
 	}
 }
+
+func TestURLFastHelpers(t *testing.T) {
+	if !IsFastRelPath("") || IsFastRelPath("a/%20") || IsFastRelPath("a/../b") || IsFastRelPath(" a ") {
+		t.Fatal("unexpected IsFastRelPath result")
+	}
+	if raw, trimmed, ok := (*PathTemplate)(nil).FastStatic(); ok || raw != "" || trimmed != "" {
+		t.Fatal("nil FastStatic must be false")
+	}
+	pt, err := CompilePathTemplate("/orders/list")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, trimmed, ok := pt.FastStatic()
+	if !ok || raw != "/orders/list" || trimmed != "orders/list" {
+		t.Fatalf("FastStatic = %q, %q, %v", raw, trimmed, ok)
+	}
+	baseRoot, _ := ParseBaseEndpoint("https://api.test")
+	if u := ResolveFast(baseRoot, "/orders/list", "a=1"); u.String() != "https://api.test/orders/list?a=1" {
+		t.Fatalf("ResolveFast root = %s", u)
+	}
+	if u := ResolveFast(&url.URL{Scheme: "https", Host: "api.test", Path: ""}, "a", ""); u.String() != "https://api.test/a" {
+		t.Fatalf("ResolveFast empty path = %s", u)
+	}
+	if u := ResolveFast(&url.URL{Scheme: "https", Host: "api.test", Path: "/v1"}, "a", ""); u.String() != "https://api.test/v1/a" {
+		t.Fatalf("ResolveFast no-slash path = %s", u)
+	}
+	if u, err := ResolveRequestURL(baseRoot, " /orders", url.Values{"b": {"1", "2"}}); err != nil || u.RawQuery != "b=1&b=2" {
+		t.Fatalf("ResolveRequestURL multi-val query = %v, %v", u, err)
+	}
+	for range 32 {
+		if u, err := ResolveRequestURL(baseRoot, "/x", url.Values{"z": {"1"}, "a": {"2"}}); err != nil || u.RawQuery != "a=2&z=1" {
+			t.Fatalf("ResolveRequestURL 2-query = %v, %v", u, err)
+		}
+	}
+	if u, err := ResolveRequestURL(baseRoot, "/x", url.Values{"a": {"1"}, "b": {"2"}, "c": {"3"}}); err != nil || u.RawQuery != "a=1&b=2&c=3" {
+		t.Fatalf("ResolveRequestURL 3-query = %v, %v", u, err)
+	}
+	baseSub, _ := ParseBaseEndpoint("https://api.test/v1")
+	if u := ResolveFast(baseSub, "/orders/list", ""); u.String() != "https://api.test/v1/orders/list" {
+		t.Fatalf("ResolveFast sub = %s", u)
+	}
+	if _, err := ResolveRequestURL(baseRoot, "a\\b", nil); err == nil {
+		t.Fatal("expected badPath error")
+	}
+	if _, err := ResolveRequestURL(baseRoot, " :invalid", nil); err == nil {
+		t.Fatal("expected invalid path error")
+	}
+}
