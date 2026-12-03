@@ -223,6 +223,15 @@ func TestPreflightPreventsPartialWrite(t *testing.T) {
 }
 
 func TestSyncHooks(t *testing.T) {
+	t.Run("lstatFile error", func(t *testing.T) {
+		old := lstatFile
+		defer func() { lstatFile = old }()
+		lstatFile = func(string) (os.FileInfo, error) { return nil, errors.New("lstat failed") }
+		if _, err := syncFiles(t.TempDir(), nil, "", false); err == nil || !strings.Contains(err.Error(), "lstat failed") {
+			t.Fatalf("lstatFile error = %v", err)
+		}
+	})
+
 	t.Run("readDir error", func(t *testing.T) {
 		old := readDir
 		defer func() { readDir = old }()

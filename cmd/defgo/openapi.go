@@ -484,6 +484,7 @@ func (l *lowerer) refID(p *base.SchemaProxy) (ref, id string, nullable bool, pos
 			}
 			if !strings.HasPrefix(src, "http://") && !strings.HasPrefix(src, "https://") {
 				src, _ = filepath.Abs(src)
+				src = filepath.ToSlash(src)
 			}
 			if u, err := url.Parse(src); err == nil {
 				if r, err := url.Parse(ref); err == nil {

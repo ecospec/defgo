@@ -182,7 +182,7 @@ func TestNestedRelativeRefs(t *testing.T) {
 	}
 	thing := declByName(t, b, "Thing")
 	child := fieldByWire(t, thing, "child").Schema
-	if len(child.Fields) != 1 || child.Fields[0].WireName != "value" || !strings.HasSuffix(child.Fields[0].Schema.Pos.File, "b/node.yaml") {
+	if len(child.Fields) != 1 || child.Fields[0].WireName != "value" || !strings.HasSuffix(filepath.ToSlash(child.Fields[0].Schema.Pos.File), "b/node.yaml") {
 		t.Fatalf("%+v", child)
 	}
 }

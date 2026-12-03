@@ -11,6 +11,7 @@ import (
 )
 
 var (
+	lstatFile  = os.Lstat
 	readDir    = os.ReadDir
 	removeFile = os.Remove
 	writeTemp  = func(f *os.File, data []byte) (int, error) { return f.Write(data) }
@@ -57,7 +58,7 @@ func syncFiles(outDir string, files []generatedFile, mode string, check bool) (*
 		desired[f.Name], names[i] = append([]byte(header), f.Content...), f.Name
 	}
 	slices.Sort(names)
-	if info, err := os.Lstat(outDir); err == nil && !info.IsDir() {
+	if info, err := lstatFile(outDir); err == nil && !info.IsDir() {
 		return r, fmt.Errorf("output is not a directory: %s", outDir)
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return r, err
