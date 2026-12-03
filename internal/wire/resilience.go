@@ -34,7 +34,10 @@ func boundedDur(v float64, limit time.Duration) time.Duration {
 	if limit > 0 && v >= float64(limit) {
 		return limit
 	}
-	return time.Duration(min(v, float64(math.MaxInt64)))
+	if v >= float64(math.MaxInt64) {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(v)
 }
 
 func randUnit(rng func() float64) float64 {

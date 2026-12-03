@@ -546,6 +546,9 @@ func TestP2CWallClockAndConcurrentStartEnd(t *testing.T) {
 	r := requirePick(t, p, info, "a")
 	r.Start()
 	r.Start() // idempotent Start on wall-clock path
+	p.mu.Lock()
+	p.states.m["a"].val.updated = p.states.m["a"].val.updated.Add(-100 * time.Millisecond)
+	p.mu.Unlock()
 	r.End(DoneInfo{Attempted: true, Duration: 250 * time.Microsecond})
 	r.Done(DoneInfo{Attempted: true, Duration: 250 * time.Microsecond})
 	st := &p.states.m["a"].val

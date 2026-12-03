@@ -48,7 +48,12 @@ func NewRetryBudget(cfg *RetryBudgetConfig) *RetryBudget {
 		t0 := time.Now()
 		c.Now = func() time.Duration { return time.Since(t0) }
 	}
-	clamp := func(v float64) int64 { return int64(min(v, float64(math.MaxInt64))) }
+	clamp := func(v float64) int64 {
+		if v >= float64(math.MaxInt64) {
+			return math.MaxInt64
+		}
+		return int64(v)
+	}
 	rb := &RetryBudget{disabled: c.Disabled, now: c.Now, slice: max(time.Nanosecond, c.TTL/10), reserve: clamp(float64(c.MinRetriesPerSecond) * c.TTL.Seconds() * float64(budgetCost))}
 	if c.PercentCanRetry > 0 {
 		tokens := c.PercentCanRetry * float64(budgetCost)
