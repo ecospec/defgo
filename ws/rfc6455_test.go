@@ -20,7 +20,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/defjs/defgo"
+	"github.com/ecospec/defgo"
+	internalwire "github.com/ecospec/defgo/internal/wire"
 )
 
 type testSocket struct {
@@ -319,8 +320,7 @@ func TestReadLimitBeforeAllocation(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			c, wire := memoryConn(input, 5)
 			_, _, err := c.Read(t.Context())
-			requireCode(t, err, defgo.FaultCapBufferExceeded)
-			if !errors.Is(err, defgo.ErrBufferExceeded) || !wire.closed {
+			if !errors.Is(err, defgo.ErrBodyTooLarge) || !wire.closed {
 				t.Fatalf("%v closed=%v", err, wire.closed)
 			}
 			f, err := decodeClientFrame(&wire.output)
@@ -510,10 +510,9 @@ func TestCustomRoundTripper(t *testing.T) {
 				t.Fatal(err)
 			}
 			if mode == "rejected" {
-				requireCode(t, err, defgo.FaultHTTPStatus)
-				f, _ := defgo.AsFault(err)
-				if f.Status != 403 || f.Headers.Get("Upgrade") != "websocket" || body.read > 4096 {
-					t.Fatalf("%+v read=%d", f, body.read)
+				httpErr, ok := errors.AsType[*defgo.HTTPError](err)
+				if !ok || httpErr.StatusCode != 403 || httpErr.Header.Get("Upgrade") != "websocket" || body.read > 4096 {
+					t.Fatalf("%+v read=%d err=%v", httpErr, body.read, err)
 				}
 			}
 		})
@@ -529,15 +528,14 @@ func TestDialTransportPrecedenceAndReadLimit(t *testing.T) {
 			return upgradeResponse(r, s), nil
 		})
 	}
-	d := defaultDialer{defgo.NewClient(defgo.WithTransport(makeTransport(0)), defgo.WithMaxResponseBytes(5))}
+	d := defaultDialer{internalwire.ExtractClient(defgo.NewClient(defgo.WithTransport(makeTransport(0)), defgo.WithMaxResponseBytes(5)))}
 	for _, client := range []*http.Client{nil, {}, {Transport: makeTransport(1)}} {
 		resp, err := d.Dial(t.Context(), "ws://example.test", DialOptions{HTTPClient: client})
 		if err != nil {
 			t.Fatal(err)
 		}
 		_, _, err = resp.Conn.Read(t.Context())
-		requireCode(t, err, defgo.FaultCapBufferExceeded)
-		if !errors.Is(err, defgo.ErrBufferExceeded) {
+		if !errors.Is(err, defgo.ErrBodyTooLarge) {
 			t.Fatal(err)
 		}
 	}

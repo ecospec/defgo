@@ -1,72 +1,41 @@
 package balancer
 
 import (
-	"math"
+	"maps"
+	"math/big"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 )
 
-type WeightedEndpoint struct {
-	URL    string
-	Weight float64
-}
-
-type RoundRobinOptions struct {
-	Weights []WeightedEndpoint
-	Outlier *OutlierOptions
-}
-
 type roundRobin struct {
-	next atomic.Uint64
+	next       atomic.Uint64
+	hasCredits atomic.Bool
+	mu         sync.Mutex
+	current    map[string]*big.Int
 }
 
-type weightedRoundRobin struct {
-	mu       sync.Mutex
-	weights  map[string]float64
-	current  map[string]smoothCredit
-	exponent int
-}
-
-type smoothCredit struct{ value, residual float64 }
-
-func (c *smoothCredit) add(weight float64) {
-	// Keep the addition's roundoff so equal weights retain their tie order.
-	sum := c.value + weight
-	part := sum - c.value
-	c.residual += (c.value - (sum - part)) + (weight - part)
-	c.value = sum + c.residual
-	c.residual -= c.value - sum
-}
-
-func NewRoundRobin(opts *RoundRobinOptions) Balancer {
-	if opts != nil && len(opts.Weights) > 0 {
-		return NewWeightedRoundRobin(opts.Weights, opts.Outlier)
-	}
+// NewRoundRobin rotates through endpoints. If any member has a weight greater
+// than one, it uses smooth weighted round-robin. Weights below one count as one.
+func NewRoundRobin() Balancer {
 	r := &roundRobin{}
 	r.next.Store(rand.Uint64())
-	if opts != nil && opts.Outlier != nil {
-		return OutlierDetection(r, *opts.Outlier)
-	}
-	return r
-}
-
-func NewWeightedRoundRobin(endpoints []WeightedEndpoint, opts *OutlierOptions) Balancer {
-	r := &weightedRoundRobin{weights: make(map[string]float64, len(endpoints)), current: make(map[string]smoothCredit)}
-	for _, endpoint := range endpoints {
-		weight := endpoint.Weight
-		if weight <= 0 || math.IsNaN(weight) || math.IsInf(weight, 0) {
-			weight = 1
-		}
-		r.weights[endpoint.URL] = weight
-	}
-	if opts != nil {
-		return OutlierDetection(r, *opts)
-	}
 	return r
 }
 
 func (r *roundRobin) Pick(info PickInfo) (PickResult, error) {
+	return r.pickCandidates(info, info.Members)
+}
+
+func (r *roundRobin) pickCandidates(info PickInfo, fullMembers []EndpointMember) (PickResult, error) {
+	weighted := slices.ContainsFunc(fullMembers, func(m EndpointMember) bool { return m.URL != "" && m.Weight > 1 })
+	if !weighted && r.hasCredits.Load() {
+		r.mu.Lock()
+		r.current = nil
+		r.hasCredits.Store(false)
+		r.mu.Unlock()
+	}
 	n := 0
 	for _, member := range info.Members {
 		if member.URL != "" {
@@ -75,6 +44,9 @@ func (r *roundRobin) Pick(info PickInfo) (PickResult, error) {
 	}
 	if n == 0 {
 		return PickResult{}, ErrNoCandidate
+	}
+	if weighted {
+		return PickResult{Endpoint: r.pickWeighted(info.Members, fullMembers)}, nil
 	}
 	i := int(r.next.Add(1) % uint64(n))
 	if n == len(info.Members) {
@@ -92,71 +64,41 @@ func (r *roundRobin) Pick(info PickInfo) (PickResult, error) {
 	}
 }
 
-func (r *weightedRoundRobin) Pick(info PickInfo) (PickResult, error) {
-	return r.pickCandidates(info, info.Members)
-}
-
-func (r *weightedRoundRobin) weight(member EndpointMember) float64 {
-	if weight, ok := r.weights[member.URL]; ok {
-		return weight
-	}
-	if member.Weight > 0 {
-		return float64(member.Weight)
-	}
-	return 1
-}
-
-func (r *weightedRoundRobin) pickCandidates(info PickInfo, fullMembers []EndpointMember) (PickResult, error) {
+func (r *roundRobin) pickWeighted(candidates, fullMembers []EndpointMember) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	full := make(map[string]float64, len(fullMembers))
-	maxWeight := 0.0
+	if r.current == nil {
+		r.current = make(map[string]*big.Int, len(fullMembers))
+		r.hasCredits.Store(true)
+	}
+	full := make(map[string]int, len(fullMembers))
 	for _, member := range fullMembers {
 		if member.URL != "" {
-			weight := r.weight(member)
-			full[member.URL] = weight
-			maxWeight = max(maxWeight, weight)
+			full[member.URL] = max(1, member.Weight)
 		}
 	}
-	_, exponent := math.Frexp(maxWeight)
-	exponent-- // Scaling by a power of two preserves representable weight ratios.
-	for endpoint, current := range r.current {
-		if _, ok := full[endpoint]; !ok {
-			delete(r.current, endpoint)
-		} else {
-			// Membership changes can change scale by more than the float exponent range.
-			current.value = math.Ldexp(current.value, r.exponent-exponent)
-			current.residual = math.Ldexp(current.residual, r.exponent-exponent)
-			if math.IsInf(current.value, 0) {
-				current.value = math.Copysign(math.MaxFloat64, current.value)
-				current.residual = 0
-			}
-			r.current[endpoint] = current
-		}
-	}
-	r.exponent = exponent
+	maps.DeleteFunc(r.current, func(endpoint string, _ *big.Int) bool { return full[endpoint] == 0 })
+	// The sum of valid int weights can exceed the range of a machine integer.
+	var total, weight big.Int
+	var best *big.Int
 	chosen := ""
-	var total, best smoothCredit
-	for _, member := range info.Members {
-		weight, ok := full[member.URL]
-		if !ok {
+	for _, member := range candidates {
+		if member.URL == "" {
 			continue
 		}
-		weight = max(math.SmallestNonzeroFloat64, math.Ldexp(weight, -exponent))
-		total.add(weight)
+		weight.SetInt64(int64(full[member.URL]))
+		total.Add(&total, &weight)
 		current := r.current[member.URL]
-		current.add(weight)
-		r.current[member.URL] = current
-		if chosen == "" || current.value > best.value || (current.value == best.value && current.residual > best.residual) {
+		if current == nil {
+			current = new(big.Int)
+			r.current[member.URL] = current
+		}
+		current.Add(current, &weight)
+		if best == nil || current.Cmp(best) > 0 {
 			chosen = member.URL
 			best = current
 		}
 	}
-	if chosen == "" {
-		return PickResult{}, ErrNoCandidate
-	}
-	best.add(-total.value)
-	best.add(-total.residual)
-	r.current[chosen] = best
-	return PickResult{Endpoint: chosen}, nil
+	best.Sub(best, &total)
+	return chosen
 }

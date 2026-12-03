@@ -13,4 +13,8 @@ func TestDiagnostic(t *testing.T) {
 	if d.String() != "error CLI_OPENAPI_INVALID: bad schema" {
 		t.Fatal(d.String())
 	}
+	w := Diagnostic{Code: CLI_UNSUPPORTED_PARAM_STYLE, Severity: SeverityWarning, Message: "unsupported style"}
+	if w.String() != "warning CLI_UNSUPPORTED_PARAM_STYLE: unsupported style" {
+		t.Fatal(w.String())
+	}
 }

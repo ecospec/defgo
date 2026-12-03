@@ -1,27 +1,40 @@
 package defgo
 
 import (
-	"context"
 	jsonv2 "encoding/json/v2"
 	"net/http"
 	"reflect"
-	"slices"
 	"sync"
 	"testing"
+	"time"
 
-	"github.com/defjs/defgo/balancer"
+	"github.com/ecospec/defgo/balancer"
+	"github.com/ecospec/defgo/internal/wire"
 )
 
 func TestClientWithIsolation(t *testing.T) {
-	rt := RoundTripperFunc(func(*http.Request) (*http.Response, error) { return &http.Response{StatusCode: 204}, nil })
-	op := OperationInterceptor(func(ctx context.Context, _ OperationInfo, next func(context.Context) error) error { return next(ctx) })
-	httpHook := HTTPInterceptor(func(ctx context.Context, r *HTTPRequest, next HTTPNext) (*HTTPResponse, error) { return next(ctx, r) })
-	sseHook := SSEInterceptor(func(context.Context, *SSERequest, SSENext) (*SSEOpenInfo, error) { return nil, nil })
-	wsHook := WSInterceptor(func(context.Context, *WSRequest, WSNext) (*WSConnectionInfo, error) { return nil, nil })
-	base := NewClient(WithEndpoint("http://one"), WithHeaders(http.Header{"X": {"base"}}), WithRetry(RetryOptions{}), WithTransport(rt), WithAdapter("base"), WithInterceptors(op, httpHook, sseHook, wsHook), WithJSONOptions(jsonv2.RejectUnknownMembers(true)), WithMaxResponseBytes(42), WithMaxDrainBytes(0))
-	derived := base.With(nil, WithEndpoint("http://two", "http://one"), WithHeaders(http.Header{"X": {"derived"}}), WithAdapter("derived"))
+	rt := RoundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 204, Header: make(http.Header), Body: http.NoBody}, nil
+	})
+	mw := Middleware(func(next http.RoundTripper) http.RoundTripper { return next })
+	amw := Middleware(func(next http.RoundTripper) http.RoundTripper { return next })
+	base := NewClient(
+		WithEndpoints("http://one"),
+		WithHeaders(http.Header{"X": {"base"}}),
+		WithRetry(RetryOptions{}),
+		WithTransport(rt),
+		WithMiddleware(mw),
+		WithAttemptMiddleware(amw),
+		WithJSONOptions(jsonv2.RejectUnknownMembers(true)),
+		WithMaxResponseBytes(42),
+		WithMaxDrainBytes(0),
+	)
+	derived := base.With(nil, WithEndpoints("http://two", "http://one"), WithHeaders(http.Header{"X": {"derived"}}))
 	if base.headers.Get("X") != "base" || len(base.members) != 1 || len(derived.members) != 2 || derived.headers.Get("X") != "derived" {
 		t.Fatal("derived configuration mutated parent")
+	}
+	if !reflect.DeepEqual(base.Endpoints(), []string{"http://one"}) || !reflect.DeepEqual(derived.Endpoints(), []string{"http://one", "http://two"}) {
+		t.Fatal("Endpoints mismatch")
 	}
 	if base.budget != derived.budget || base.balancer != derived.balancer || derived.httpTransport == nil || derived.jsonOpts != base.jsonOpts || derived.maxRespBytes != 42 || derived.maxDrainBytes != 0 {
 		t.Fatal("shared configuration was lost")
@@ -33,20 +46,14 @@ func TestClientWithIsolation(t *testing.T) {
 	derived.retry.Methods[0] = "CHANGED"
 	derived.retry.StatusCodes[0] = 999
 	derived.retry.Budget.Disabled = true
-	derived.operationInterceptors[0], derived.httpInterceptors[0], derived.sseInterceptors[0], derived.wsInterceptors[0] = nil, nil, nil, nil
-	if base.members[0].URL != "http://one" || base.retry.Methods[0] != "GET" || base.retry.StatusCodes[0] != 429 || base.retry.Budget.Disabled || base.operationInterceptors[0] == nil || base.httpInterceptors[0] == nil || base.sseInterceptors[0] == nil || base.wsInterceptors[0] == nil {
+	derived.middleware[0], derived.attemptMiddleware[0] = nil, nil
+	if base.members[0].URL != "http://one" || base.retry.Methods[0] != "GET" || base.retry.StatusCodes[0] != 429 || base.retry.Budget.Disabled || base.middleware[0] == nil || base.attemptMiddleware[0] == nil {
 		t.Fatal("clone aliases slices or retry budget configuration")
-	}
-	if got, ok := AdapterOf[string](base); !ok || got != "base" {
-		t.Fatal(got, ok)
-	}
-	if got, ok := AdapterOf[string](derived); !ok || got != "derived" {
-		t.Fatal(got, ok)
 	}
 	if base.With(WithRetry(RetryOptions{MaxRetries: 1})).budget == base.budget {
 		t.Fatal("new retry policy reused old budget")
 	}
-	bad := base.With(WithEndpoint("bad://endpoint", "bad://endpoint"))
+	bad := base.With(WithEndpoints("bad://endpoint", "bad://endpoint"))
 	if bad.parseErr == nil || len(bad.members) != 2 || base.parseErr != nil {
 		t.Fatal("endpoint parsing or deduplication")
 	}
@@ -59,54 +66,88 @@ func TestClientWithIsolation(t *testing.T) {
 			t.Fatal("missing defaults")
 		}
 	}
-}
-
-func TestAdapters(t *testing.T) {
-	for _, c := range []*Client{nil, new(Client), NewClient(WithAdapter[any](nil))} {
-		if v, ok := AdapterOf[string](c); ok || v != "" {
-			t.Fatal(v, ok)
-		}
+	if (*Client)(nil).Endpoints() != nil || new(Client).Endpoints() != nil {
+		t.Fatal("empty client should return nil Endpoints")
 	}
-	var nilTransport *http.Transport
-	c := NewClient(WithAdapter[http.RoundTripper](nilTransport), WithAdapter("string"), WithAdapter[any]("interface"), WithAdapter([]int{1, 2}))
-	if v, ok := AdapterOf[http.RoundTripper](c); !ok || v != nilTransport {
-		t.Fatal(v, ok)
-	}
-	if v, ok := AdapterOf[any](c); !ok || v != "interface" {
-		t.Fatal(v, ok)
-	}
-	if v, ok := AdapterOf[[]int](c); !ok || !slices.Equal(v, []int{1, 2}) {
-		t.Fatal(v, ok)
-	}
-	c.adapters[reflect.TypeFor[int]()] = "wrong type"
-	if v, ok := AdapterOf[int](c); ok || v != 0 {
-		t.Fatal(v, ok)
+	if (*Client)(nil).Transport() != http.DefaultTransport || new(Client).Transport() != http.DefaultTransport {
+		t.Fatal("empty client should return http.DefaultTransport")
 	}
 }
 
 func TestConcurrentClientWithAndDo(t *testing.T) {
-	base := NewClient(WithEndpoint("http://base"), WithHeaders(http.Header{"X": {"base"}}), WithAdapter("base"), WithRetry(RetryOptions{}), WithTransportFunc(func(r *http.Request) (*http.Response, error) {
-		if x := r.Header.Get("X"); x != "base" && x != "derived" {
-			t.Errorf("header = %q", x)
-		}
-		return &http.Response{StatusCode: 204}, nil
-	}))
-	op := GET0[NoBody, NoBody]("concurrent", QuerySpec0[NoBody, NoBody]{Path: "/"})
+	base := NewClient(
+		WithEndpoints("http://base"),
+		WithHeaders(http.Header{"X": {"base"}}),
+		WithRetry(RetryOptions{}),
+		WithTransport(RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			if x := r.Header.Get("X"); x != "base" && x != "derived" {
+				t.Errorf("header = %q", x)
+			}
+			return &http.Response{StatusCode: 204, Header: make(http.Header), Body: http.NoBody}, nil
+		})),
+	)
+	op := GET[struct{}, struct{}]("/", WithMeta(map[string]any{"name": "concurrent"}))
 	var wg sync.WaitGroup
 	for range 32 {
 		wg.Go(func() {
 			for range 20 {
-				derived := base.With(WithEndpoint("http://derived"), WithHeaders(http.Header{"X": {"derived"}}), WithAdapter("derived"))
+				derived := base.With(WithEndpoints("http://derived"), WithHeaders(http.Header{"X": {"derived"}}))
 				for _, c := range []*Client{base, derived} {
-					if _, err := c.Do0(t.Context(), op); err != nil {
+					if _, err := c.Do(t.Context(), op, struct{}{}); err != nil {
 						t.Error(err)
 					}
-				}
-				if v, ok := AdapterOf[string](base); !ok || v != "base" {
-					t.Errorf("base adapter = %q, %v", v, ok)
 				}
 			}
 		})
 	}
 	wg.Wait()
+}
+
+func TestClientRuntimeBridgeAndDefaults(t *testing.T) {
+	if wire.ExtractClient(nil) != nil || wire.ExtractClient((*Client)(nil)) != nil || wire.ExtractClient("wrong") != nil {
+		t.Fatal("ExtractClient should return nil for nil or non-Client")
+	}
+	rt := RoundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 204, Header: make(http.Header), Body: http.NoBody}, nil
+	})
+	c := NewClient(
+		WithEndpointMembers(balancer.EndpointMember{URL: "http://one", Weight: 2}),
+		WithTransport(rt),
+		WithMiddleware(func(next http.RoundTripper) http.RoundTripper { return next }),
+		WithAttemptMiddleware(func(next http.RoundTripper) http.RoundTripper { return next }),
+		WithRetry(RetryOptions{
+			MaxRetries: 1,
+			Budget:     &RetryBudgetOptions{Disabled: true, PercentCanRetry: .5, MinRetriesPerSecond: 3, TTL: time.Second},
+			ShouldRetry: func(rc RetryContext) (bool, error) {
+				return rc.Status == 503, nil
+			},
+		}),
+	)
+	if c.Transport() == http.DefaultTransport {
+		t.Fatal("expected custom Transport")
+	}
+	cr := wire.ExtractClient(c)
+	if cr == nil || len(cr.Endpoints) != 1 || cr.Retry == nil || len(cr.Middleware) != 1 || len(cr.AttemptMiddleware) != 1 {
+		t.Fatalf("unexpected ClientRuntime: %+v", cr)
+	}
+	if cfg := cr.Retry.Budget; cfg == nil || !cfg.Disabled || cfg.PercentCanRetry != .5 || cfg.MinRetriesPerSecond != 3 || cfg.TTL != time.Second || cfg.Now != nil || cr.RetryBudget != c.budget {
+		t.Fatalf("unexpected runtime retry budget: %+v", cfg)
+	}
+	if retry, err := cr.Retry.ShouldRetry(wire.RetryDecisionInput{Status: 503}); err != nil || !retry {
+		t.Fatalf("Retry.ShouldRetry = %v, %v", retry, err)
+	}
+
+	var zero Client
+	if zero.effectiveMaxResponseBytes() != 64<<20 || zero.effectiveMaxDrainBytes() != 4096 || zero.effectiveBalancer() == nil {
+		t.Fatal("zero Client effective defaults wrong")
+	}
+	if zrt := wire.ExtractClient(&zero); zrt == nil || zrt.Retry != nil {
+		t.Fatal("zero Client runtime should have nil Retry")
+	}
+	if u, err := zero.resolveEndpointURL("http://one/api", "/v1", nil, false); err != nil || u.String() != "http://one/api/v1" {
+		t.Fatal(u, err)
+	}
+	if u, err := zero.resolveEndpointURL("http://one/api", "/ws", nil, true); err != nil || u.String() != "ws://one/api/ws" {
+		t.Fatal(u, err)
+	}
 }

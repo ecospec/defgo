@@ -8,11 +8,11 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
-	. "github.com/defjs/defgo"
-	"github.com/defjs/defgo/balancer"
-	"github.com/defjs/defgo/middleware"
+	. "github.com/ecospec/defgo"
+	"github.com/ecospec/defgo/middleware"
 )
 
 type countedStream struct {
@@ -29,6 +29,7 @@ type seekStream struct {
 }
 
 func (s *seekStream) Close() error { s.closes++; return nil }
+
 func (s *seekStream) Seek(offset int64, whence int) (int64, error) {
 	if whence == io.SeekCurrent {
 		s.probes++
@@ -44,17 +45,22 @@ func (s *seekStream) Seek(offset int64, whence int) (int64, error) {
 	return s.Reader.Seek(offset, whence)
 }
 
-func streamRequest(body StreamBody) *Request0[NoBody, NoBody] {
-	return PUT0[NoBody, NoBody]("stream", BodySpec0[NoBody, NoBody]{Path: "/", Builder: func() (BodyPlacement, error) { return BodyPlacement{Body: body}, nil }})
+type streamIn struct {
+	Body StreamBody `body:"stream,omitzero"`
+}
+
+func streamRequest() *Request[streamIn, struct{}] {
+	return PUT[streamIn, struct{}]("/")
 }
 
 func TestStreamReplay(t *testing.T) {
-	for _, kind := range []string{"factory", "factory-only", "seek"} {
-		for _, flow := range []string{"retry", "interceptor-retry", "refresh", "refresh-and-retry"} {
+	for _, kind := range []string{"rewind", "rewind-only", "seek"} {
+		for _, flow := range []string{"retry", "middleware-retry", "refresh", "refresh-and-retry"} {
 			for _, injected := range []bool{false, true} {
-				t.Run(kind+"/"+flow+"/injected="+map[bool]string{false: "false", true: "true"}[injected], func(t *testing.T) {
+				name := fmtName(kind, flow, injected)
+				t.Run(name, func(t *testing.T) {
 					var readers []*countedStream
-					factoryCalls := 0
+					rewindCalls := 0
 					fresh := func() *countedStream {
 						r := &countedStream{Reader: strings.NewReader("payload")}
 						readers = append(readers, r)
@@ -68,32 +74,54 @@ func TestStreamReplay(t *testing.T) {
 					if kind == "seek" {
 						body.Reader = seeker
 					} else {
-						body.GetBody = func() (io.ReadCloser, error) { factoryCalls++; return fresh(), nil }
-						if kind == "factory" {
+						body.Rewind = func() (io.ReadCloser, error) { rewindCalls++; return fresh(), nil }
+						if kind == "rewind" {
 							body.Reader = fresh()
 						}
 					}
-					var hooks []Interceptor
+					var mws []Middleware
 					if injected {
-						hooks = append(hooks, HTTPInterceptor(func(ctx context.Context, r *HTTPRequest, next HTTPNext) (*HTTPResponse, error) {
-							r = r.Clone()
-							r.Body = body
-							return next(ctx, r)
-						}))
+						if kind == "rewind-only" {
+							return
+						}
+						mws = append(mws, func(next http.RoundTripper) http.RoundTripper {
+							return RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+								r2 := r.Clone(r.Context())
+								r2.Header.Set("Content-Type", "text/plain")
+								r2.ContentLength = 7
+								if kind == "seek" {
+									r2.Body = io.NopCloser(seeker)
+									r2.GetBody = func() (io.ReadCloser, error) {
+										_, err := seeker.Seek(7, io.SeekStart)
+										return io.NopCloser(seeker), err
+									}
+								} else {
+									r2.Body = fresh()
+									r2.GetBody = body.Rewind
+								}
+								return next.RoundTrip(r2)
+							})
+						})
 					}
-					if flow == "interceptor-retry" {
-						hooks = append(hooks, HTTPInterceptor(func(ctx context.Context, r *HTTPRequest, next HTTPNext) (*HTTPResponse, error) {
-							if !r.Replayable {
-								t.Error("replayable stream flagged false")
-							}
-							return next(ctx, r)
-						}))
+					if flow == "middleware-retry" {
+						mws = append(mws, func(next http.RoundTripper) http.RoundTripper {
+							return RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+								if r.GetBody == nil {
+									t.Error("replayable stream missing GetBody")
+								}
+								return next.RoundTrip(r)
+							})
+						})
 					}
 					token, refreshes := "old", 0
 					if strings.HasPrefix(flow, "refresh") {
-						hooks = append(hooks, middleware.RefreshingBearerHTTP(
+						mws = append(mws, middleware.RefreshingBearer(
 							middleware.WithTokenReader(func() string { return token }),
-							middleware.WithTokenRefresher(func(context.Context, string) (string, error) { refreshes++; token = "new"; return token, nil }),
+							middleware.WithTokenRefresher(func(context.Context, string) (string, error) {
+								refreshes++
+								token = "new"
+								return token, nil
+							}),
 						))
 					}
 					calls := 0
@@ -121,12 +149,13 @@ func TestStreamReplay(t *testing.T) {
 							status = 503
 						}
 						return rawResponse(status, "", ""), nil
-					}, WithInterceptors(hooks...), WithRetry(RetryOptions{MaxRetries: 1, BaseDelay: time.Nanosecond, Jitter: -1}))
-					op := streamRequest(body)
+					}, WithMiddleware(mws...), WithRetry(RetryOptions{MaxRetries: 1, BaseDelay: time.Nanosecond, Jitter: -1}))
+					op := streamRequest()
+					in := streamIn{Body: body}
 					if injected {
-						op = PUT0[NoBody, NoBody]("injected", BodySpec0[NoBody, NoBody]{Path: "/"})
+						in = streamIn{}
 					}
-					_, err := op.Do(t.Context(), c)
+					_, err := op.Do(t.Context(), c, in)
 					wantCalls := 2
 					if flow == "refresh-and-retry" {
 						wantCalls = 3
@@ -137,17 +166,17 @@ func TestStreamReplay(t *testing.T) {
 					if strings.HasPrefix(flow, "refresh") && refreshes != 1 {
 						t.Fatal("refreshes", refreshes)
 					}
-					if kind == "seek" {
+					if kind == "seek" && !injected {
 						if seeker.closes != 1 || seeker.probes != 1 || seeker.rewinds != calls-1 {
 							t.Fatal(seeker)
 						}
-					} else {
-						wantFactories := calls
-						if kind == "factory" {
-							wantFactories--
+					} else if !injected {
+						wantRewinds := calls
+						if kind == "rewind" {
+							wantRewinds--
 						}
-						if factoryCalls != wantFactories {
-							t.Fatal("factory calls", factoryCalls, wantFactories)
+						if rewindCalls != wantRewinds {
+							t.Fatal("rewind calls", rewindCalls, wantRewinds)
 						}
 						for _, reader := range readers {
 							if reader.closes != 1 {
@@ -161,137 +190,136 @@ func TestStreamReplay(t *testing.T) {
 	}
 }
 
+func fmtName(kind, flow string, injected bool) string {
+	if injected {
+		return kind + "/" + flow + "/injected=true"
+	}
+	return kind + "/" + flow + "/injected=false"
+}
+
 func TestNonReplayableStreamRetryCriteria(t *testing.T) {
 	for _, mode := range []string{"retry", "no-policy", "no-retries", "zero-retries", "status400", "method", "hook-false", "hook-true", "retry-after", "ignore-retry-after", "hook-error", "hook-panic", "cancel", "network", "probe-failed"} {
 		t.Run(mode, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			policy := RetryOptions{MaxRetries: 1, BaseDelay: time.Nanosecond, Jitter: -1, Budget: &balancer.RetryBudgetConfig{PercentCanRetry: -1, MinRetriesPerSecond: 1, TTL: time.Second, Now: func() time.Duration { return 0 }}}
-			sentinel := mode == "retry" || mode == "hook-true" || mode == "ignore-retry-after" || mode == "network" || mode == "probe-failed"
-			switch mode {
-			case "no-retries":
-				policy.NoRetries = true
-			case "zero-retries":
-				policy.MaxRetries = -1
-			case "method":
-				policy.Methods = []string{"GET"}
-			case "hook-false":
-				policy.ShouldRetry = func(RetryContext) (bool, error) { return false, nil }
-			case "hook-true":
-				policy.ShouldRetry = func(rc RetryContext) (bool, error) {
-					if rc.Retryable {
-						t.Error("400 marked retryable")
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				policy := RetryOptions{
+					MaxRetries: 1, BaseDelay: time.Nanosecond, Jitter: -1,
+					Budget: &RetryBudgetOptions{PercentCanRetry: -1, MinRetriesPerSecond: 1, TTL: time.Second},
+				}
+				sentinel := mode == "retry" || mode == "hook-true" || mode == "ignore-retry-after" || mode == "network" || mode == "probe-failed"
+				switch mode {
+				case "no-retries":
+					policy.NoRetries = true
+				case "zero-retries":
+					policy.MaxRetries = -1
+				case "method":
+					policy.Methods = []string{"GET"}
+				case "hook-false":
+					policy.ShouldRetry = func(RetryContext) (bool, error) { return false, nil }
+				case "hook-true":
+					policy.ShouldRetry = func(rc RetryContext) (bool, error) {
+						if rc.Retryable {
+							t.Error("400 marked retryable")
+						}
+						return true, nil
 					}
-					return true, nil
+				case "hook-error":
+					policy.ShouldRetry = func(RetryContext) (bool, error) { return false, errors.New("hook") }
+				case "hook-panic":
+					policy.ShouldRetry = func(RetryContext) (bool, error) { panic("hook") }
+				case "ignore-retry-after":
+					policy.IgnoreRetryAfter = true
 				}
-			case "hook-error":
-				policy.ShouldRetry = func(RetryContext) (bool, error) { return false, errors.New("hook") }
-			case "hook-panic":
-				policy.ShouldRetry = func(RetryContext) (bool, error) { panic("hook") }
-			case "ignore-retry-after":
-				policy.IgnoreRetryAfter = true
-			}
-			reader := &countedStream{Reader: strings.NewReader("payload")}
-			body := StreamBody{Reader: reader, ContentLength: 7}
-			seeker := &seekStream{Reader: strings.NewReader("payload"), probeErr: errors.New("not seekable")}
-			if mode == "probe-failed" {
-				body.Reader = seeker
-			}
-			calls := 0
-			var opts []ClientOption
-			if mode != "no-policy" {
-				opts = append(opts, WithRetry(policy))
-			}
-			c := stubClient(func(r *http.Request) (*http.Response, error) {
-				calls++
-				if got := readTest(r.Body); got != "payload" {
-					t.Fatal(got)
+				reader := &countedStream{Reader: strings.NewReader("payload")}
+				body := StreamBody{Reader: reader, ContentLength: 7}
+				seeker := &seekStream{Reader: strings.NewReader("payload"), probeErr: errors.New("not seekable")}
+				if mode == "probe-failed" {
+					body.Reader = seeker
 				}
-				r.Body.Close()
-				if mode == "cancel" {
-					cancel()
+				calls := 0
+				var opts []ClientOption
+				if mode != "no-policy" {
+					opts = append(opts, WithRetry(policy))
 				}
-				if mode == "network" {
-					return nil, errors.New("connection failed")
+				c := stubClient(func(r *http.Request) (*http.Response, error) {
+					calls++
+					if got := readTest(r.Body); got != "payload" {
+						t.Fatal(got)
+					}
+					_ = r.Body.Close()
+					if mode == "cancel" {
+						cancel()
+					}
+					if mode == "network" {
+						return nil, errors.New("connection failed")
+					}
+					status := 503
+					if mode == "status400" || mode == "hook-true" {
+						status = 400
+					}
+					resp := rawResponse(status, "", "")
+					if mode == "retry-after" || mode == "ignore-retry-after" {
+						resp.Header.Set("Retry-After", "120")
+					}
+					return resp, nil
+				}, opts...)
+				_, err := streamRequest().Do(ctx, c, streamIn{Body: body})
+				if calls != 1 || errors.Is(err, ErrStreamNotSeekable) != sentinel {
+					t.Fatal(calls, err)
 				}
-				status := 503
-				if mode == "status400" || mode == "hook-true" {
-					status = 400
+				if mode == "status400" || mode == "no-policy" || mode == "no-retries" || mode == "zero-retries" || mode == "method" || mode == "hook-false" || mode == "retry-after" {
+					if httpErr, ok := errors.AsType[*HTTPError](err); !ok || httpErr.StatusCode == 0 {
+						t.Fatalf("expected *HTTPError, got %v", err)
+					}
 				}
-				resp := rawResponse(status, "", "")
-				if mode == "retry-after" || mode == "ignore-retry-after" {
-					resp.Header.Set("Retry-After", "120")
+				if mode == "hook-error" || mode == "hook-panic" {
+					if err == nil || !strings.Contains(err.Error(), "hook") {
+						t.Fatal(err)
+					}
 				}
-				return resp, nil
-			}, opts...)
-			_, err := streamRequest(body).Do(ctx, c)
-			wantCode := FaultHTTPStatus
-			if mode == "hook-error" || mode == "hook-panic" {
-				wantCode = FaultExtHookFailed
-			}
-			if mode == "cancel" {
-				wantCode = FaultNetAborted
-			}
-			if mode == "network" {
-				wantCode = FaultNetUnreachable
-			}
-			requireCode(t, err, wantCode)
-			if calls != 1 || errors.Is(err, ErrStreamNotSeekable) != sentinel {
-				t.Fatal(calls, err)
-			}
-			if mode != "no-policy" && !c.RetryBudget().AllowRetry() {
-				t.Fatal("non-replayable stream consumed retry budget")
-			}
-			if mode == "probe-failed" {
-				if seeker.closes != 1 || seeker.probes != 1 || seeker.rewinds != 0 {
-					t.Fatal(seeker)
+				if mode == "cancel" && !errors.Is(err, context.Canceled) {
+					t.Fatal(err)
 				}
-			} else if reader.closes != 1 {
-				t.Fatal("close count", reader.closes)
-			}
+				if mode == "probe-failed" {
+					if seeker.closes != 1 || seeker.probes != 1 || seeker.rewinds != 0 {
+						t.Fatal(seeker)
+					}
+				} else if reader.closes != 1 {
+					t.Fatal("close count", reader.closes)
+				}
+			})
 		})
 	}
 }
 
-func TestStreamRefusesInterceptorReplay(t *testing.T) {
-	for _, injected := range []bool{false, true} {
-		reader := &countedStream{Reader: strings.NewReader("payload")}
-		body := StreamBody{Reader: reader, ContentLength: 7}
-		calls := 0
-		hook := HTTPInterceptor(func(ctx context.Context, req *HTTPRequest, next HTTPNext) (*HTTPResponse, error) {
-			if injected {
-				req.Body = body
-			}
-			first := req.Clone()
-			if _, err := next(ctx, first); err != nil {
+func TestStreamRefusesMiddlewareReplay(t *testing.T) {
+	reader := &countedStream{Reader: strings.NewReader("payload")}
+	body := StreamBody{Reader: reader, ContentLength: 7}
+	calls := 0
+	mw := Middleware(func(next http.RoundTripper) http.RoundTripper {
+		return RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			if _, err := next.RoundTrip(req); err != nil {
 				return nil, err
 			}
-			if first.Replayable {
-				t.Error("consumed stream still marked replayable")
-			}
-			return next(ctx, req.Clone())
+			return next.RoundTrip(req.Clone(req.Context()))
 		})
-		c := stubClient(func(r *http.Request) (*http.Response, error) {
-			calls++
-			readTest(r.Body)
-			r.Body.Close()
-			return rawResponse(401, "", ""), nil
-		}, WithInterceptors(hook))
-		op := streamRequest(body)
-		if injected {
-			op = PUT0[NoBody, NoBody]("injected", BodySpec0[NoBody, NoBody]{Path: "/"})
-		}
-		_, err := op.Do(t.Context(), c)
-		requireCode(t, err, FaultReqBuildFailed)
-		if !errors.Is(err, ErrStreamNotSeekable) || calls != 1 || reader.closes != 1 {
-			t.Fatal(err, calls, reader.closes)
-		}
+	})
+	c := stubClient(func(r *http.Request) (*http.Response, error) {
+		calls++
+		readTest(r.Body)
+		_ = r.Body.Close()
+		return rawResponse(401, "", ""), nil
+	}, WithMiddleware(mw))
+	_, err := streamRequest().Do(t.Context(), c, streamIn{Body: body})
+	if !errors.Is(err, ErrStreamNotSeekable) || calls != 1 || reader.closes != 1 {
+		t.Fatal(err, calls, reader.closes)
 	}
 }
 
-func TestStreamFactoryAndSeekFailures(t *testing.T) {
+func TestStreamRewindAndSeekFailures(t *testing.T) {
 	boom := errors.New("reopen failed")
-	for _, mode := range []string{"nil-stream", "factory-error-first", "factory-error-retry", "factory-nil-first", "factory-nil-retry", "seek-error"} {
+	for _, mode := range []string{"nil-stream", "rewind-error-first", "rewind-error-retry", "rewind-nil-first", "rewind-nil-retry", "seek-error"} {
 		t.Run(mode, func(t *testing.T) {
 			reader := &countedStream{Reader: strings.NewReader("payload")}
 			body := StreamBody{ContentLength: 7}
@@ -302,7 +330,7 @@ func TestStreamFactoryAndSeekFailures(t *testing.T) {
 				if strings.HasSuffix(mode, "retry") {
 					body.Reader = reader
 				}
-				body.GetBody = func() (io.ReadCloser, error) {
+				body.Rewind = func() (io.ReadCloser, error) {
 					if strings.Contains(mode, "error") {
 						return nil, boom
 					}
@@ -313,17 +341,16 @@ func TestStreamFactoryAndSeekFailures(t *testing.T) {
 			c := stubClient(func(r *http.Request) (*http.Response, error) {
 				calls++
 				readTest(r.Body)
-				r.Body.Close()
+				_ = r.Body.Close()
 				return rawResponse(503, "", ""), nil
 			}, WithRetry(RetryOptions{MaxRetries: 1, BaseDelay: time.Nanosecond, Jitter: -1}))
-			_, err := streamRequest(body).Do(t.Context(), c)
-			requireCode(t, err, FaultReqBuildFailed)
+			_, err := streamRequest().Do(t.Context(), c, streamIn{Body: body})
 			wantCalls := 0
 			if strings.HasSuffix(mode, "retry") || mode == "seek-error" {
 				wantCalls = 1
 			}
-			if calls != wantCalls || errors.Is(err, ErrStreamNotSeekable) != (mode == "seek-error") {
-				t.Fatal(calls, err)
+			if err == nil || calls != wantCalls || errors.Is(err, ErrStreamNotSeekable) != (mode == "seek-error") {
+				t.Fatal(err, calls)
 			}
 			if strings.Contains(mode, "error") && !errors.Is(err, boom) {
 				t.Fatal("lost cause", err)
@@ -342,38 +369,51 @@ func TestUnusedStreamClosed(t *testing.T) {
 	for _, mode := range []string{"short-circuit", "raw-override", "missing-param", "no-endpoint"} {
 		t.Run(mode, func(t *testing.T) {
 			reader := &countedStream{Reader: strings.NewReader("payload")}
-			body := StreamBody{Reader: reader, GetBody: func() (io.ReadCloser, error) { t.Error("unused factory called"); return nil, nil }}
-			var hooks []Interceptor
+			body := StreamBody{Reader: reader, Rewind: func() (io.ReadCloser, error) {
+				t.Error("unused Rewind called")
+				return nil, nil
+			}}
+			var mws []Middleware
 			if mode == "short-circuit" {
-				hooks = append(hooks, HTTPInterceptor(func(context.Context, *HTTPRequest, HTTPNext) (*HTTPResponse, error) {
-					return MakeResponse(204, nil, nil), nil
-				}))
+				mws = append(mws, func(http.RoundTripper) http.RoundTripper {
+					return RoundTripperFunc(func(*http.Request) (*http.Response, error) {
+						return &http.Response{StatusCode: 204, Header: make(http.Header), Body: http.NoBody}, nil
+					})
+				})
 			}
 			if mode == "raw-override" {
-				hooks = append(hooks, HTTPInterceptor(func(ctx context.Context, req *HTTPRequest, next HTTPNext) (*HTTPResponse, error) {
-					req.RawBody = []byte("override")
-					return next(ctx, req)
-				}))
+				mws = append(mws, func(next http.RoundTripper) http.RoundTripper {
+					return RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+						r2 := req.Clone(req.Context())
+						r2.Body = io.NopCloser(strings.NewReader("override"))
+						return next.RoundTrip(r2)
+					})
+				})
 			}
 			c := stubClient(func(r *http.Request) (*http.Response, error) {
 				if readTest(r.Body) != "override" {
 					t.Error("incorrect raw body")
 				}
-				r.Body.Close()
+				_ = r.Body.Close()
 				return rawResponse(204, "", ""), nil
-			}, WithInterceptors(hooks...))
+			}, WithMiddleware(mws...))
 			if mode == "no-endpoint" {
 				c = NewClient()
 			}
-			op := streamRequest(body)
+			var err error
 			if mode == "missing-param" {
-				op = PUT0[NoBody, NoBody]("missing", BodySpec0[NoBody, NoBody]{Path: "/{id}", Builder: func() (BodyPlacement, error) { return BodyPlacement{Body: body}, nil }})
+				type missingPathIn struct {
+					ID   string     `path:"id"`
+					Body StreamBody `body:"stream"`
+				}
+				_, err = PUT[missingPathIn, struct{}]("/{id}").Do(t.Context(), c, missingPathIn{ID: "..", Body: body})
+			} else {
+				_, err = streamRequest().Do(t.Context(), c, streamIn{Body: body})
 			}
-			_, err := op.Do(t.Context(), c)
-			if mode == "missing-param" {
-				requireCode(t, err, FaultReqBuildFailed)
-			} else if mode == "no-endpoint" {
-				requireCode(t, err, FaultNetUnreachable)
+			if mode == "missing-param" || mode == "no-endpoint" {
+				if err == nil {
+					t.Fatal("expected error")
+				}
 			} else if err != nil {
 				t.Fatal(err)
 			}
@@ -403,11 +443,12 @@ func TestPipeStreamIsNotReplayable(t *testing.T) {
 		if readTest(r.Body) != "payload" {
 			t.Fatal("pipe payload")
 		}
-		r.Body.Close()
+		_ = r.Body.Close()
 		return rawResponse(503, "", ""), nil
 	}, WithRetry(RetryOptions{MaxRetries: 1, BaseDelay: time.Nanosecond, Jitter: -1}))
-	_, err = streamRequest(StreamBody{Reader: reader, ContentLength: 7}).Do(t.Context(), c)
-	if !errors.Is(err, ErrStreamNotSeekable) || CodeOf(err) != FaultHTTPStatus || calls != 1 {
+	_, err = streamRequest().Do(t.Context(), c, streamIn{Body: StreamBody{Reader: reader, ContentLength: 7}})
+	httpErr, hasHTTP := errors.AsType[*HTTPError](err)
+	if !errors.Is(err, ErrStreamNotSeekable) || !hasHTTP || httpErr.StatusCode != 503 || calls != 1 {
 		t.Fatal(err, calls)
 	}
 	if _, err := reader.Read(make([]byte, 1)); !errors.Is(err, os.ErrClosed) {

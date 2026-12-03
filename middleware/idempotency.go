@@ -1,56 +1,42 @@
 package middleware
 
 import (
-	"container/list"
-	"context"
 	"net/http"
 	"strings"
-	"sync"
+	"uuid"
 
-	"github.com/defjs/defgo"
+	"github.com/ecospec/defgo"
 )
 
-type idempotencyEntry struct{ id, key string }
-
-func IdempotencyKeyHTTP(headerName string, keyFn ...func(defgo.HTTPRequest) string) defgo.HTTPInterceptor {
-	if headerName == "" {
+// IdempotencyKey injects an idempotency header (defaulting to "Idempotency-Key"
+// and a UUIDv4 value) when absent. Register it with defgo.WithMiddleware so
+// automatic retries reuse the same key across attempts.
+func IdempotencyKey(headerName string, keyFn ...func(*http.Request) string) defgo.Middleware {
+	if strings.TrimSpace(headerName) == "" {
 		headerName = "Idempotency-Key"
 	}
-	var fn func(defgo.HTTPRequest) string
-	if len(keyFn) > 0 {
-		fn = keyFn[0]
+	var generate func(*http.Request) string
+	if len(keyFn) > 0 && keyFn[0] != nil {
+		generate = keyFn[0]
+	} else {
+		generate = func(*http.Request) string { return uuid.New().String() }
 	}
-	var mu sync.Mutex
-	var lru list.List
-	entries := make(map[string]*list.Element)
-	getKey := func(req *defgo.HTTPRequest) string {
-		if fn == nil {
-			return req.CorrelationID
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		if e := entries[req.CorrelationID]; e != nil {
-			lru.MoveToFront(e)
-			return e.Value.(idempotencyEntry).key
-		}
-		key := fn(*req)
-		entries[req.CorrelationID] = lru.PushFront(idempotencyEntry{req.CorrelationID, key})
-		if lru.Len() > 4096 {
-			e := lru.Back()
-			delete(entries, e.Value.(idempotencyEntry).id)
-			lru.Remove(e)
-		}
-		return key
-	}
-	return func(ctx context.Context, req *defgo.HTTPRequest, next defgo.HTTPNext) (*defgo.HTTPResponse, error) {
-		if (!strings.EqualFold(req.Method, "POST") && !strings.EqualFold(req.Method, "PATCH")) || req.Headers.Get(headerName) != "" {
-			return next(ctx, req)
-		}
-		r := req.Clone()
-		if r.Headers == nil {
-			r.Headers = make(http.Header)
-		}
-		r.Headers.Set(headerName, getKey(req))
-		return next(ctx, r)
+	return func(next http.RoundTripper) http.RoundTripper {
+		return defgo.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			method := strings.ToUpper(req.Method)
+			if (method != http.MethodPost && method != http.MethodPatch) || (req.Header != nil && req.Header.Get(headerName) != "") {
+				return next.RoundTrip(req)
+			}
+			key := generate(req)
+			if key == "" {
+				return next.RoundTrip(req)
+			}
+			r := req.Clone(req.Context())
+			if r.Header == nil {
+				r.Header = make(http.Header)
+			}
+			r.Header.Set(headerName, key)
+			return next.RoundTrip(r)
+		})
 	}
 }

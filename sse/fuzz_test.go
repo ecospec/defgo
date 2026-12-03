@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/defjs/defgo"
+	"github.com/ecospec/defgo"
 )
 
 type chunkedReader struct {
@@ -35,20 +35,16 @@ func FuzzSSEParser(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte, chunk uint8, buffer uint16) {
 		chunkSize := 1 + int(chunk)%64
 		maxBuf := 16 + int(buffer)%4081
-		r := NewReader(&chunkedReader{Reader: bytes.NewReader(data), chunkSize: chunkSize}, maxBuf)
+		r := newReader(&chunkedReader{Reader: bytes.NewReader(data), chunkSize: chunkSize}, maxBuf)
 		maxEvents := len(data) + 16
 		for range maxEvents {
-			ev, err := r.Next()
+			ev, err := r.next()
 			if strings.ContainsRune(ev.ID, '\x00') || len(ev.Data) > maxBuf {
 				t.Fatalf("invalid event: ID=%q, data bytes=%d, limit=%d", ev.ID, len(ev.Data), maxBuf)
 			}
 			if err != nil {
-				if fault, ok := errors.AsType[*defgo.Fault](err); ok {
-					if fault.Code != defgo.FaultCapBufferExceeded {
-						t.Fatalf("unexpected parser fault: %v", err)
-					}
-				} else if !errors.Is(err, io.EOF) {
-					t.Fatalf("unexpected reader error: %v", err)
+				if !errors.Is(err, defgo.ErrBodyTooLarge) && !errors.Is(err, io.EOF) {
+					t.Fatalf("unexpected parser error: %v", err)
 				}
 				return
 			}

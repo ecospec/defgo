@@ -6,9 +6,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/defjs/defgo/cmd/defgo/internal/diag"
-	"github.com/defjs/defgo/cmd/defgo/internal/loader"
-	"github.com/defjs/defgo/cmd/defgo/internal/params"
+	"github.com/ecospec/defgo/cmd/defgo/internal/diag"
+	"github.com/ecospec/defgo/cmd/defgo/internal/loader"
+	"github.com/ecospec/defgo/cmd/defgo/internal/params"
 )
 
 type lowering struct {
@@ -134,7 +134,7 @@ func (l *lowering) schema(s *loader.Schema, name, file string) SchemaRef {
 		if s.Discriminator != nil && mode == "oneOf" {
 			d.Kind = KindDiscriminatedUnion
 			disc := s.Discriminator
-			d.DiscriminatedUnion = &DiscriminatedUnionSchema{InterfaceName: d.Name, TagWireName: disc.PropertyName, TagFieldName: params.GoName(disc.PropertyName)}
+			d.DiscriminatedUnion = &DiscriminatedUnionSchema{TagWireName: disc.PropertyName, TagFieldName: params.GoName(disc.PropertyName)}
 			for i, m := range members {
 				variant := UnionVariant{Schema: l.schema(m, fmt.Sprintf("%sVariant%d", name, i+1), file)}
 				for _, mapping := range disc.Mapping {

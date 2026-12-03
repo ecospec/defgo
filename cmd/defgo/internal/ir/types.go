@@ -6,9 +6,9 @@ import (
 	"encoding/json/jsontext"
 	"strconv"
 
-	"github.com/defjs/defgo/cmd/defgo/internal/diag"
-	"github.com/defjs/defgo/cmd/defgo/internal/params"
-	"github.com/defjs/defgo/cmd/defgo/internal/scc"
+	"github.com/ecospec/defgo/cmd/defgo/internal/diag"
+	"github.com/ecospec/defgo/cmd/defgo/internal/params"
+	"github.com/ecospec/defgo/cmd/defgo/internal/scc"
 )
 
 type ErrorStrategy string
@@ -54,7 +54,6 @@ const (
 	FieldRequiredValue Nullability = iota
 	FieldRequiredNullable
 	FieldOptionalOmit
-	FieldOptionalPatch
 )
 
 func FieldNullability(required, nullable bool) Nullability {
@@ -63,9 +62,6 @@ func FieldNullability(required, nullable bool) Nullability {
 			return FieldRequiredNullable
 		}
 		return FieldRequiredValue
-	}
-	if nullable {
-		return FieldOptionalPatch
 	}
 	return FieldOptionalOmit
 }
@@ -102,6 +98,7 @@ type ObjectSchema struct {
 }
 type ObjectField struct {
 	GoName, WireName   string
+	BindingTag         string
 	Schema             SchemaRef
 	Required, Nullable bool
 	Nullability        Nullability
@@ -119,14 +116,17 @@ func (f ObjectField) JSONTag() string {
 	}
 	return "json:" + strconv.Quote(f.WireName+options)
 }
+
+// StructTag returns BindingTag when set on operation input structs, or JSONTag.
+func (f ObjectField) StructTag() string {
+	if f.BindingTag != "" {
+		return f.BindingTag
+	}
+	return f.JSONTag()
+}
 func (f ObjectField) GoType() string {
 	t := f.Schema.GoType()
 	switch f.Nullability {
-	case FieldOptionalPatch:
-		if f.PointerPromoted {
-			return "defgo.Patch[*" + t + "]"
-		}
-		return "defgo.Patch[" + t + "]"
 	case FieldRequiredNullable, FieldOptionalOmit:
 		return "*" + t
 	}
@@ -190,8 +190,8 @@ type UnionVariant struct {
 	Schema              SchemaRef
 }
 type DiscriminatedUnionSchema struct {
-	InterfaceName, TagWireName, TagFieldName string
-	Variants                                 []UnionVariant
+	TagWireName, TagFieldName string
+	Variants                  []UnionVariant
 }
 type UnionSchema struct {
 	Members []SchemaRef
@@ -219,8 +219,7 @@ type SSEEvent struct {
 }
 type SSEOperation struct{ Events []SSEEvent }
 type Bundle struct {
-	Operations  []*Operation
-	Schemas     []*SchemaDecl
-	UtilClosure []params.UtilHelperSpec
-	Cycles      scc.Result
+	Operations []*Operation
+	Schemas    []*SchemaDecl
+	Cycles     scc.Result
 }

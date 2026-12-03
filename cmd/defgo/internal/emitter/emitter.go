@@ -12,8 +12,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/defjs/defgo/cmd/defgo/internal/ir"
-	"github.com/defjs/defgo/cmd/defgo/internal/params"
+	"github.com/ecospec/defgo/cmd/defgo/internal/ir"
+	"github.com/ecospec/defgo/cmd/defgo/internal/params"
 )
 
 type GeneratedFile struct {
@@ -108,7 +108,7 @@ func expr(s string) ast.Expr {
 func quote(s string) string { return strconv.Quote(s) }
 
 var imports = map[string]string{
-	"bytes": "bytes", "fmt": "fmt", "strings": "strings", "strconv": "strconv", "reflect": "reflect", "url": "net/url", "http": "net/http", "multipart": "mime/multipart", "time": "time", "jsonv2": "encoding/json/v2", "jsontext": "encoding/json/jsontext", "defgo": "github.com/defjs/defgo", "sse": "github.com/defjs/defgo/sse",
+	"bytes": "bytes", "fmt": "fmt", "strings": "strings", "time": "time", "jsonv2": "encoding/json/v2", "jsontext": "encoding/json/jsontext", "defgo": "github.com/ecospec/defgo", "sse": "github.com/ecospec/defgo/sse",
 }
 
 func (s *source) format(pkg string) ([]byte, error) {
@@ -183,19 +183,8 @@ func Emit(bundle *ir.Bundle, opts Options) ([]GeneratedFile, error) {
 			return nil, err
 		}
 	}
-	helpers := []params.HelperID{}
-	for _, h := range bundle.UtilClosure {
-		helpers = append(helpers, h.ID)
-	}
 	for _, op := range bundle.Operations {
-		hs, err := e.operation(file("request_"+params.KebabName(op.Group, "default")+"_gen.go"), op)
-		if err != nil {
-			return nil, err
-		}
-		helpers = append(helpers, hs...)
-	}
-	if len(helpers) > 0 {
-		if err := emitHelpers(file("util_gen.go"), params.ResolveHelperClosure(helpers)); err != nil {
+		if err := e.operation(file("request_"+params.KebabName(op.Group, "default")+"_gen.go"), op); err != nil {
 			return nil, err
 		}
 	}

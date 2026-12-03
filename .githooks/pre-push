@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+
+RACE="${RACE--race}"
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+
+modules=(. ext/otel cmd/defgo test/bench)
+
+echo "==> pre-push: checking gofmt -s"
+unformatted=$(gofmt -s -l .)
+if [ -n "$unformatted" ]; then
+  printf 'Files requiring gofmt -s:\n%s\nRun: gofmt -s -w .\n' "$unformatted" >&2
+  exit 1
+fi
+
+echo "==> pre-push: checking zero external root dependencies"
+root_mods=$(go list -m all)
+if [ "$root_mods" != "github.com/ecospec/defgo" ]; then
+  printf 'Unexpected root module dependencies:\n%s\n' "$root_mods" >&2
+  exit 1
+fi
+
+echo "==> pre-push: scanning design red lines"
+if grep -RnE --include='*.go' '"encoding/json"([^/]|$)|json:",format:|,format:|\bOpt\[|DiscriminatedRegistry|defgo/concurrent|\bt\.Skip' .; then
+  echo 'Red-line matches found' >&2
+  exit 1
+else
+  test "$?" -eq 1
+fi
+
+echo "==> pre-push: scanning forbidden Go-source tests"
+go_src_tests=$(grep -RnE --include='*_test.go' --exclude-dir=.git '"go/(ast|build|format|parser|token|types)"|exec\.Command(Context)?\([^)]*"go"|os\.(Read|Write)File\([^)]*\.go"|go tool ' . || [ "$?" -eq 1 ])
+go_src_tests=$(printf '%s\n' "$go_src_tests" | grep -vE '^\./cmd/defgo/(e2e_test\.go|main_test\.go|internal/(emitter|fssync)/)' | grep -v '^$' || true)
+if [ -n "$go_src_tests" ]; then
+  printf '%s\n' "$go_src_tests" >&2
+  echo 'Forbidden Go-source-code testing found in non-codegen tests' >&2
+  exit 1
+fi
+
+echo "==> pre-push: enforcing 1:1 test files"
+missing_tests=""
+while IFS= read -r src; do
+  [ -z "$src" ] && continue
+  base=$(basename "$src")
+  case "$base" in
+    *_test.go|doc.go|*_gen.go) continue ;;
+  esac
+  test_file="${src%.go}_test.go"
+  if [ ! -f "$test_file" ]; then
+    missing_tests="${missing_tests}${src} (missing ${test_file})"$'\n'
+  fi
+done < <(find . -name '*.go' -not -path './.git/*' | sort)
+if [ -n "$missing_tests" ]; then
+  printf 'Missing matching *_test.go files:\n%s' "$missing_tests" >&2
+  exit 1
+fi
+
+printf 'package | covered/total | pct%% | threshold\n'
+for module in "${modules[@]}"; do
+  (
+    cd "$module"
+    echo "Checking module: $module"
+    go vet ./...
+    fix_status=0
+    diff_out=$(go fix -embedlit=false -stditerators=false -diff ./... 2>&1) || fix_status=$?
+    if [ "$fix_status" -ne 0 ] || [ -n "$diff_out" ]; then
+      printf '%s\n' "$diff_out" >&2
+      echo "FAIL: go fix lint check failed in $module (hint: run go fix -embedlit=false -stditerators=false ./...)" >&2
+      exit 1
+    fi
+
+    test_args=(-json -count=1)
+    if [ "$module" != test/bench ]; then
+      go list ./... > "$tmpdir/packages"
+      test -s "$tmpdir/packages"
+      test_args+=("-coverprofile=$tmpdir/coverage.out")
+    fi
+
+    test_status=0
+    # RACE intentionally splits into flags; an explicit empty value disables it.
+    go test "${test_args[@]}" $RACE ./... > "$tmpdir/test.json" 2>&1 || test_status=$?
+    skip_status=0
+    grep -E '^\{"Time":"[^"]*","Action":"skip"' "$tmpdir/test.json" > /dev/null || skip_status=$?
+    if [ "$test_status" -ne 0 ] || [ "$skip_status" -ne 1 ]; then
+      cat "$tmpdir/test.json"
+      echo "FAIL: $module (go test exit=$test_status, skip scan exit=$skip_status; expected 0 and 1)" >&2
+      exit 1
+    fi
+
+    if [ "$module" = test/bench ]; then
+      echo 'test/bench | n/a | n/a | tests pass, zero skips'
+      exit 0
+    fi
+    threshold=100
+    if [ "$module" = cmd/defgo ]; then threshold=90; fi
+    if ! awk -v threshold="$threshold" -v module="$module" '
+      FNR == NR {
+        packages[++count] = $0
+        listed[$0] = 1
+        next
+      }
+      FNR == 1 { next }
+      {
+        package = $1
+        sub(/\/[^\/]*$/, "", package)
+        total[package] += $2
+        if ($3 > 0) covered[package] += $2
+      }
+      END {
+        if (module == ".") {
+          root = "github.com/ecospec/defgo"
+          required[1] = root
+          n = split("balancer defgotest internal/wire middleware sse ws", suffixes, " ")
+          for (i = 1; i <= n; i++) required[i + 1] = root "/" suffixes[i]
+          for (i = 1; i <= n + 1; i++) {
+            if (!(required[i] in listed)) {
+              print "FAIL: missing required package " required[i]
+              failed = 1
+            }
+          }
+        }
+        for (i = 1; i <= count; i++) {
+          package = packages[i]
+          statements = total[package] + 0
+          hits = covered[package] + 0
+          pct = statements > 0 ? hits * 100 / statements : 0
+          printf "%s | %d/%d | %.1f%% | %d%%\n", package, hits, statements, pct, threshold
+          if (statements <= 0 || (threshold == 100 ? hits != statements : hits * 10 < statements * 9)) {
+            print "FAIL: missing statement coverage or below threshold: " package
+            failed = 1
+          }
+        }
+        exit failed
+      }
+    ' "$tmpdir/packages" "$tmpdir/coverage.out"; then
+      cat "$tmpdir/test.json"
+      exit 1
+    fi
+  )
+done
+
+echo "==> pre-push: all checks passed"

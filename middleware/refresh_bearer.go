@@ -2,35 +2,49 @@ package middleware
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"strings"
 	"sync"
 
-	"github.com/defjs/defgo"
+	"github.com/ecospec/defgo"
 )
 
 type refreshingBearerOptions struct {
+	header        string
 	read          func() string
 	refresh       func(context.Context, string) (string, error)
-	header        string
-	shouldRefresh func(*defgo.HTTPResponse) bool
+	shouldRefresh func(*http.Response) bool
 }
+
+// RefreshingBearerOption configures RefreshingBearer.
 type RefreshingBearerOption func(*refreshingBearerOptions)
 
+// WithTokenReader supplies a callback returning the current bearer token.
 func WithTokenReader(fn func() string) RefreshingBearerOption {
 	return func(o *refreshingBearerOptions) { o.read = fn }
 }
+
+// WithTokenRefresher supplies the singleflight token refresh callback receiving
+// the token that just failed authentication and returning the new token.
 func WithTokenRefresher(fn func(context.Context, string) (string, error)) RefreshingBearerOption {
 	return func(o *refreshingBearerOptions) { o.refresh = fn }
 }
+
+// WithRefreshHeader overrides the authorization header name (default "Authorization").
 func WithRefreshHeader(name string) RefreshingBearerOption {
 	return func(o *refreshingBearerOptions) {
-		if name != "" {
+		if strings.TrimSpace(name) != "" {
 			o.header = name
 		}
 	}
 }
-func WithShouldRefresh(fn func(*defgo.HTTPResponse) bool) RefreshingBearerOption {
+
+// WithShouldRefresh overrides the response predicate triggering token refresh
+// (default: status == 401 Unauthorized).
+func WithShouldRefresh(fn func(*http.Response) bool) RefreshingBearerOption {
 	return func(o *refreshingBearerOptions) {
 		if fn != nil {
 			o.shouldRefresh = fn
@@ -39,18 +53,26 @@ func WithShouldRefresh(fn func(*defgo.HTTPResponse) bool) RefreshingBearerOption
 }
 
 type tokenFlight struct {
-	done         chan struct{}
-	stale, token string
-	err          error
+	done  chan struct{}
+	stale string
+	token string
+	err   error
 }
 
-func RefreshingBearerHTTP(opts ...RefreshingBearerOption) defgo.HTTPInterceptor {
-	o := refreshingBearerOptions{header: "Authorization", shouldRefresh: func(r *defgo.HTTPResponse) bool { return r != nil && r.Status == http.StatusUnauthorized }}
+// RefreshingBearer injects a bearer token on outgoing requests and coalesces
+// concurrent token refreshes via singleflight before replaying replayable
+// requests.
+func RefreshingBearer(opts ...RefreshingBearerOption) defgo.Middleware {
+	o := refreshingBearerOptions{
+		header:        "Authorization",
+		shouldRefresh: func(resp *http.Response) bool { return resp != nil && resp.StatusCode == http.StatusUnauthorized },
+	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&o)
 		}
 	}
+
 	var mu sync.Mutex
 	var flight *tokenFlight
 	// A generation observed before sending distinguishes delayed 401s from a new call.
@@ -102,30 +124,48 @@ func RefreshingBearerHTTP(opts ...RefreshingBearerOption) defgo.HTTPInterceptor 
 		}
 	}
 
-	authorize := func(req *defgo.HTTPRequest, token string) *defgo.HTTPRequest {
-		r := req.Clone()
-		if r.Headers == nil {
-			r.Headers = make(http.Header)
+	authorize := func(req *http.Request, token string) *http.Request {
+		r := req.Clone(req.Context())
+		if r.Header == nil {
+			r.Header = make(http.Header)
 		}
-		r.Headers.Set(o.header, "Bearer "+token)
+		r.Header.Set(o.header, "Bearer "+token)
 		return r
 	}
-	return func(ctx context.Context, req *defgo.HTTPRequest, next defgo.HTTPNext) (*defgo.HTTPResponse, error) {
-		if o.read == nil || o.refresh == nil {
-			return nil, defgo.NewFault(defgo.FaultExtInterceptorFailed, "token reader and refresher are required", nil)
-		}
-		mu.Lock()
-		seen := flight
-		mu.Unlock()
-		used := o.read()
-		resp, err := next(ctx, authorize(req, used))
-		if err != nil || !req.Replayable || !o.shouldRefresh(resp) {
-			return resp, err
-		}
-		token, err := refresh(ctx, used, seen)
-		if err != nil {
-			return resp, defgo.NewFault(defgo.FaultExtInterceptorFailed, "token refresh failed", err)
-		}
-		return next(ctx, authorize(req, token))
+
+	return func(next http.RoundTripper) http.RoundTripper {
+		return defgo.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			if o.read == nil || o.refresh == nil {
+				closeReqBody(req)
+				return nil, errors.New("middleware: token reader and refresher are required")
+			}
+			mu.Lock()
+			seen := flight
+			mu.Unlock()
+			used := o.read()
+
+			firstReq := authorize(req, used)
+			resp, err := next.RoundTrip(firstReq)
+			if err != nil || !o.shouldRefresh(resp) || (req.Body != nil && req.GetBody == nil) {
+				return resp, err
+			}
+			if resp != nil && resp.Body != nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+			}
+			token, refreshErr := refresh(req.Context(), used, seen)
+			if refreshErr != nil {
+				return nil, fmt.Errorf("middleware: token refresh failed: %w", refreshErr)
+			}
+			retryReq := authorize(req, token)
+			if req.GetBody != nil {
+				body, bodyErr := req.GetBody()
+				if bodyErr != nil {
+					return nil, bodyErr
+				}
+				retryReq.Body = body
+			}
+			return next.RoundTrip(retryReq)
+		})
 	}
 }

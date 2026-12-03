@@ -5,36 +5,56 @@ import (
 	"context"
 	jsonv2 "encoding/json/v2"
 	"errors"
+	"fmt"
 	"iter"
+	"net/http"
+	"net/url"
 	"sync"
 	"sync/atomic"
 
-	"github.com/defjs/defgo"
+	"github.com/ecospec/defgo"
+	"github.com/ecospec/defgo/internal/wire"
 )
 
 type frame struct {
 	typ  MessageType
 	data []byte
 }
+
 type incomingMessage[T any] struct {
 	value T
 	err   error
 }
 
+type terminalError struct{ cause error }
+
+func (e terminalError) Error() string { return e.cause.Error() }
+func (e terminalError) Unwrap() error { return e.cause }
+
 // Session owns a single-consumer message stream and its reconnecting transport.
 // Close or exhaust Messages to release the session. Callbacks must return promptly.
 type Session[InMsg, OutMsg any] struct {
-	ctx              context.Context
-	cancel           context.CancelFunc
-	client           *defgo.Client
-	options          connectOptions
-	heartbeat        *HeartbeatConfig[InMsg, OutMsg]
-	request          *defgo.WSRequest
+	ctx           context.Context
+	cancel        context.CancelFunc
+	cr            *wire.ClientRuntime
+	jsonOpts      jsonv2.Options
+	options       connectOptions
+	heartbeat     *HeartbeatConfig[InMsg, OutMsg]
+	opPath        string
+	relPath       string
+	query         url.Values
+	headers       http.Header
+	subprotocols  []string
+	meta          map[string]any
+	correlationID string
+	policy        *wire.RetryPolicy
+	budget        *wire.RetryBudget
+
 	totalAttempt     int
 	mu               sync.Mutex
 	active           *activeConn
 	ready            bool
-	info             defgo.WSConnectionInfo
+	info             ConnectionInfo
 	closed, terminal bool
 	terminalErr      error
 	outgoing         []frame
@@ -44,67 +64,66 @@ type Session[InMsg, OutMsg any] struct {
 	consuming        atomic.Bool
 }
 
+func (s *Session[InMsg, OutMsg]) jsonOptions() jsonv2.Options {
+	if s.cr != nil {
+		return s.cr.JSONOptions
+	}
+	return s.jsonOpts
+}
+
 func (s *Session[InMsg, OutMsg]) signal() {
 	select {
 	case s.notify <- struct{}{}:
 	default:
 	}
 }
-func (s *Session[InMsg, OutMsg]) Info() defgo.WSConnectionInfo {
+
+// Info returns a snapshot of the active connection's handshake metadata.
+func (s *Session[InMsg, OutMsg]) Info() ConnectionInfo {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	info := s.info
 	info.Headers = info.Headers.Clone()
 	return info
 }
+
 func (s *Session[InMsg, OutMsg]) encode(msg OutMsg) (f frame, err error) {
-	defer recoverFault(&err, defgo.FaultReqBuildFailed)
-	if err = validate(msg, defgo.FaultReqInputInvalid); err != nil {
+	defer recoverError(&err)
+	if err = validate(msg); err != nil {
 		return f, err
 	}
 	f.typ = MessageText
 	switch v := any(msg).(type) {
 	case string:
 		f.data = []byte(v)
-	case defgo.Text:
-		f.data = []byte(v)
 	case []byte:
 		f.typ, f.data = MessageBinary, bytes.Clone(v)
-	case defgo.Bytes:
-		f.typ, f.data = MessageBinary, bytes.Clone(v)
 	default:
-		f.data, err = jsonv2.Marshal(msg, s.client.JSONOptions())
+		f.data, err = jsonv2.Marshal(msg, s.jsonOptions())
 		if err != nil {
-			return f, buildFault("websocket encoding failed", err)
+			return f, fmt.Errorf("ws: encoding failed: %w", err)
 		}
 	}
 	return f, nil
 }
+
 func (s *Session[InMsg, OutMsg]) decode(data []byte) (msg InMsg, err error) {
-	defer recoverFault(&err, defgo.FaultResStructMismatch)
+	defer recoverError(&err)
 	switch dst := any(&msg).(type) {
 	case *string:
 		*dst = string(data)
-	case *defgo.Text:
-		*dst = defgo.Text(data)
 	case *[]byte:
 		*dst = bytes.Clone(data)
-	case *defgo.Bytes:
-		*dst = defgo.Bytes(bytes.Clone(data))
 	default:
-		if err = jsonv2.Unmarshal(data, &msg, s.client.JSONOptions()); err != nil {
-			code := defgo.ClassifyJSONError(err)
-			if code == "" {
-				code = defgo.FaultResDecodeFailed
-			}
+		if err = jsonv2.Unmarshal(data, &msg, s.jsonOptions()); err != nil {
 			var zero InMsg
-			return zero, defgo.NewFault(code, "websocket decoding failed", err)
+			return zero, fmt.Errorf("ws: decoding failed: %w", err)
 		}
 	}
 	if _, ok := any(&msg).(defgo.Validator); ok {
-		err = validate(&msg, defgo.FaultResStructMismatch)
+		err = validate(&msg)
 	} else {
-		err = validate(msg, defgo.FaultResStructMismatch)
+		err = validate(msg)
 	}
 	if err != nil {
 		var zero InMsg
@@ -116,34 +135,39 @@ func (s *Session[InMsg, OutMsg]) decode(data []byte) (msg InMsg, err error) {
 // stateError is called with mu held.
 func (s *Session[InMsg, OutMsg]) stateError() error {
 	if s.closed {
-		return defgo.NewFault(defgo.FaultNetAborted, "websocket session closed", nil)
+		return fmt.Errorf("ws: websocket session closed: %w", context.Canceled)
 	}
-	if err := contextFault(s.ctx); err != nil {
-		return err
+	if s.ctx.Err() != nil {
+		return context.Cause(s.ctx)
 	}
 	if s.terminal {
 		if s.terminalErr != nil {
 			return s.terminalErr
 		}
-		return defgo.NewFault(defgo.FaultNetUnreachable, "websocket session ended", nil)
+		return errors.New("ws: websocket session ended")
 	}
 	return nil
 }
+
+// Send encodes and writes msg on the active WebSocket connection, or queues it while reconnecting.
 func (s *Session[InMsg, OutMsg]) Send(ctx context.Context, msg OutMsg) (err error) {
-	defer recoverFault(&err, defgo.FaultReqBuildFailed)
-	if err = contextFault(ctx); err != nil {
-		return err
+	defer recoverError(&err)
+	if ctx == nil {
+		return errors.New("ws: nil context")
+	}
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
 	}
 	if s == nil {
-		return buildFault("nil websocket session", nil)
+		return errors.New("ws: nil websocket session")
 	}
 	f, err := s.encode(msg)
 	if err != nil {
 		return err
 	}
 	for {
-		if err = contextFault(ctx); err != nil {
-			return err
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
 		}
 		s.mu.Lock()
 		if err = s.stateError(); err != nil {
@@ -154,7 +178,7 @@ func (s *Session[InMsg, OutMsg]) Send(ctx context.Context, msg OutMsg) (err erro
 		if !s.ready || p == nil || p.ctx.Err() != nil {
 			if s.options.outgoing <= 0 || len(s.outgoing) >= s.options.outgoing {
 				s.mu.Unlock()
-				return defgo.NewFault(defgo.FaultCapBufferExceeded, "websocket outgoing queue exceeded", defgo.ErrBufferExceeded)
+				return fmt.Errorf("%w: websocket outgoing queue exceeded", defgo.ErrBodyTooLarge)
 			}
 			s.outgoing = append(s.outgoing, f)
 			s.mu.Unlock()
@@ -162,9 +186,9 @@ func (s *Session[InMsg, OutMsg]) Send(ctx context.Context, msg OutMsg) (err erro
 		}
 		s.mu.Unlock()
 		p.writeMu.Lock()
-		if err = contextFault(ctx); err != nil {
+		if ctx.Err() != nil {
 			p.writeMu.Unlock()
-			return err
+			return context.Cause(ctx)
 		}
 		s.mu.Lock()
 		current := s.active == p && s.ready && p.ctx.Err() == nil
@@ -186,27 +210,30 @@ func (s *Session[InMsg, OutMsg]) Send(ctx context.Context, msg OutMsg) (err erro
 		cancel()
 		p.writeMu.Unlock()
 		if err != nil {
-			if e := contextFault(ctx); e != nil {
-				return e
+			if ctx.Err() != nil {
+				return context.Cause(ctx)
 			}
-			if e := contextFault(s.ctx); e != nil {
-				return e
+			if s.ctx.Err() != nil {
+				return context.Cause(s.ctx)
 			}
-			fault := connectionFault(err)
-			p.cancel(fault)
-			if errors.Is(fault, errCleanClose) {
-				return defgo.NewFault(defgo.FaultNetUnreachable, "websocket closed normally", nil)
+			connErr := connectionErr(err)
+			p.cancel(connErr)
+			if errors.Is(connErr, errCleanClose) {
+				return errors.New("ws: websocket closed normally")
 			}
-			return fault
+			return connErr
 		}
 		return nil
 	}
 }
+
+// Messages iterates decoded incoming WebSocket messages until session closure or terminal error.
+// Messages may only be consumed once per Session.
 func (s *Session[InMsg, OutMsg]) Messages() iter.Seq2[InMsg, error] {
 	return func(yield func(InMsg, error) bool) {
 		var zero InMsg
 		if !s.consuming.CompareAndSwap(false, true) {
-			yield(zero, buildFault("websocket messages already consumed", nil))
+			yield(zero, errors.New("ws: websocket messages already consumed"))
 			return
 		}
 		defer s.Close()
@@ -216,7 +243,8 @@ func (s *Session[InMsg, OutMsg]) Messages() iter.Seq2[InMsg, error] {
 				s.mu.Unlock()
 				return
 			}
-			if err := contextFault(s.ctx); err != nil {
+			if s.ctx.Err() != nil {
+				err := context.Cause(s.ctx)
 				s.mu.Unlock()
 				yield(zero, err)
 				return
@@ -245,6 +273,8 @@ func (s *Session[InMsg, OutMsg]) Messages() iter.Seq2[InMsg, error] {
 		}
 	}
 }
+
+// Close terminates the active WebSocket connection and stops reconnect handling.
 func (s *Session[InMsg, OutMsg]) Close() error {
 	s.mu.Lock()
 	first := !s.closed
@@ -266,11 +296,12 @@ func (s *Session[InMsg, OutMsg]) Close() error {
 	<-s.done
 	return nil
 }
+
 func (s *Session[InMsg, OutMsg]) readLoop(p *activeConn, heartbeat *heartbeatState) {
 	for {
 		typ, data, err := p.conn.Read(p.ctx)
 		if err != nil {
-			p.cancel(connectionFault(err))
+			p.cancel(connectionErr(err))
 			return
 		}
 		if typ == 0 {
@@ -307,11 +338,12 @@ func (s *Session[InMsg, OutMsg]) readLoop(p *activeConn, heartbeat *heartbeatSta
 			s.signal()
 		default:
 			s.mu.Unlock()
-			p.cancel(defgo.NewFault(defgo.FaultCapBufferExceeded, "websocket incoming queue exceeded", defgo.ErrBufferExceeded))
+			p.cancel(fmt.Errorf("%w: websocket incoming queue exceeded", defgo.ErrBodyTooLarge))
 			return
 		}
 	}
 }
+
 func (s *Session[InMsg, OutMsg]) flush(p *activeConn) error {
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
@@ -320,9 +352,13 @@ func (s *Session[InMsg, OutMsg]) flush(p *activeConn) error {
 			return context.Cause(p.ctx)
 		}
 		s.mu.Lock()
-		if s.closed || s.ctx.Err() != nil {
+		if s.closed {
 			s.mu.Unlock()
-			return contextFault(s.ctx)
+			return fmt.Errorf("ws: websocket session closed: %w", context.Canceled)
+		}
+		if s.ctx.Err() != nil {
+			s.mu.Unlock()
+			return context.Cause(s.ctx)
 		}
 		if len(s.outgoing) == 0 {
 			s.ready = true
@@ -333,7 +369,7 @@ func (s *Session[InMsg, OutMsg]) flush(p *activeConn) error {
 		f := s.outgoing[0]
 		s.mu.Unlock()
 		if err := p.write(p.ctx, f); err != nil {
-			return connectionFault(err)
+			return connectionErr(err)
 		}
 		s.mu.Lock()
 		// Close may have cleared the queue while the write was in flight.
@@ -344,13 +380,15 @@ func (s *Session[InMsg, OutMsg]) flush(p *activeConn) error {
 		s.mu.Unlock()
 	}
 }
+
 func (s *Session[InMsg, OutMsg]) observe(p *activeConn, cause error) (err error) {
-	defer recoverFault(&err, defgo.FaultExtObserverFailed)
+	defer recoverTerminalError(&err)
 	if fn := s.options.onReconnect; fn != nil {
 		fn(ReconnectInfo{Attempt: p.info.Attempt, Endpoint: p.info.Endpoint, URL: p.info.URL, CorrelationID: p.info.CorrelationID, Err: cause})
 	}
 	return nil
 }
+
 func (s *Session[InMsg, OutMsg]) serve(p *activeConn, reconnectCause error) error {
 	var wg sync.WaitGroup
 	heartbeat := &heartbeatState{}
@@ -378,14 +416,18 @@ func (s *Session[InMsg, OutMsg]) serve(p *activeConn, reconnectCause error) erro
 	if s.ctx.Err() != nil || errors.Is(err, errCleanClose) {
 		err = nil
 	}
-	if f, ok := defgo.AsFault(err); ok {
-		// Each fault owns its metadata; callers may still hold the original Send error.
-		clone := *f
-		err = clone.WithMeta(defgo.ResponseMeta{Status: p.status, Headers: p.info.Headers, URL: p.info.URL, Endpoint: p.info.Endpoint, Attempt: p.info.Attempt, CorrelationID: p.info.CorrelationID})
-	}
 	p.finish(err)
 	return err
 }
+
+func isTerminalSessionError(err error) bool {
+	if errors.Is(err, defgo.ErrBodyTooLarge) {
+		return true
+	}
+	var te terminalError
+	return errors.As(err, &te)
+}
+
 func (s *Session[InMsg, OutMsg]) loop(p *activeConn) {
 	var terminal error
 	defer func() {
@@ -400,19 +442,18 @@ func (s *Session[InMsg, OutMsg]) loop(p *activeConn) {
 	for {
 		err := s.serve(p, reconnectCause)
 		if s.ctx.Err() != nil {
-			terminal = contextFault(s.ctx)
+			terminal = context.Cause(s.ctx)
 			return
 		}
 		if err == nil {
 			return
 		}
-		switch defgo.CodeOf(err) {
-		case defgo.FaultCapBufferExceeded, defgo.FaultExtObserverFailed, defgo.FaultExtHookFailed:
+		if isTerminalSessionError(err) {
 			terminal = err
 			return
 		}
 		reconnectCause = err
-		p, err = s.open(err)
+		p, err = s.open(s.ctx, err)
 		if err != nil {
 			terminal = err
 			return

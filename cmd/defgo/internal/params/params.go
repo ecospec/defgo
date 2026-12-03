@@ -1,4 +1,4 @@
-// Package params plans parameter serialization without depending on schema IR.
+// Package params plans OpenAPI parameters onto modern defgo wire bindings.
 package params
 
 import (
@@ -7,7 +7,7 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/defjs/defgo/cmd/defgo/internal/diag"
+	"github.com/ecospec/defgo/cmd/defgo/internal/diag"
 )
 
 type Shape string
@@ -26,32 +26,26 @@ type Parameter struct {
 	Shape                                   Shape
 	Pos                                     diag.SourcePos
 }
+
 type PathParamPlan struct {
-	TemplateName, RawName, PropName, Style  string
-	Explode, NeedsSerializer, IsJSONContent bool
+	TemplateName, RawName, PropName string
+	FallbackString                  bool
 }
+
 type QueryFieldPlan struct {
-	Delimiter                               string
-	PropName, WireName, Style               string
-	Explode, IsJSONContent, NeedsSerializer bool
+	PropName, WireName string
+	Required           bool
 }
-type QueryStringPlan struct {
-	PropName, MediaType string
-	Required            bool
-	Description         string
-}
+
 type HeaderParamPlan struct {
-	WireName, PropName                                          string
-	Required, Nullable, Explode, NeedsSerializer, IsJSONContent bool
+	WireName, PropName string
+	Required           bool
 }
+
 type BuilderPlan struct {
-	PathParams                                []PathParamPlan
-	PathWrapperProp                           string
-	HasQuery, QueryRequired, NeedsCustomQuery bool
-	QueryFields                               []QueryFieldPlan
-	QueryString                               *QueryStringPlan
-	Headers                                   []HeaderParamPlan
-	HeadersRequired, HasBody, BodyRequired    bool
+	PathParams  []PathParamPlan
+	QueryFields []QueryFieldPlan
+	Headers     []HeaderParamPlan
 }
 
 func words(s string) []string {
@@ -104,6 +98,7 @@ func GoName(s string) string {
 	}
 	return name
 }
+
 func TemplateName(s string) string {
 	ws := words(s)
 	if len(ws) == 0 {
@@ -120,6 +115,7 @@ func TemplateName(s string) string {
 	}
 	return name
 }
+
 func KebabName(s, fallback string) string {
 	ws := words(s)
 	if len(ws) == 0 {
@@ -173,9 +169,22 @@ func ConvertPath(path string, pos diag.SourcePos) (string, []diag.Diagnostic) {
 	return b.String(), nil
 }
 
-// Plan returns a converted path and an emission plan. Unsupported parameters
-// are omitted with diagnostics, so they cannot leak into generated inputs.
-func Plan(path string, parameters []Parameter, hasBody, bodyRequired bool, pos diag.SourcePos) (string, *BuilderPlan, []diag.Diagnostic) {
+func validHeaderToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r <= 0x20 || r >= 0x7f || strings.ContainsRune("()<>@,;:\\\"/[]?={}", r) {
+			return false
+		}
+	}
+	return true
+}
+
+// Plan returns a converted path and flat wire-tag plan. Legacy parameter styles
+// and non-standard locations emit warnings; non-scalar or styled path params fall
+// back to string so the generated path binding stays valid.
+func Plan(path string, parameters []Parameter, hasBody bool, pos diag.SourcePos) (string, *BuilderPlan, []diag.Diagnostic) {
 	converted, ds := ConvertPath(path, pos)
 	if len(ds) == 0 {
 		parameters = slices.Clone(parameters)
@@ -188,93 +197,71 @@ func Plan(path string, parameters []Parameter, hasBody, bodyRequired bool, pos d
 			}
 		}
 	}
-	b := &BuilderPlan{HasBody: hasBody, BodyRequired: bodyRequired}
-	hasQuery := false
-	for _, p := range parameters {
-		if p.In == "query" {
-			hasQuery = true
-		}
-	}
+	b := &BuilderPlan{}
 	used := map[string]int{}
+	if hasBody {
+		used["Body"] = 1
+	}
+	allocProp := func(raw string) string {
+		prop := GoName(raw)
+		used[prop]++
+		if used[prop] > 1 {
+			prop += fmt.Sprint(used[prop])
+		}
+		return prop
+	}
 	for _, p := range parameters {
 		warn := func(code diag.Code, msg string) {
 			ds = append(ds, diag.Diagnostic{Code: code, Severity: diag.SeverityWarning, Message: msg, Location: p.In + " " + p.Name, Pos: p.Pos})
 		}
-		if p.In == "cookie" {
+		switch p.In {
+		case "cookie":
 			warn(diag.CLI_UNSUPPORTED_COOKIE_PARAM, "cookie parameter omitted")
-			continue
-		}
-		if p.In == "querystring" {
-			if p.MediaType != "application/x-www-form-urlencoded" || hasQuery || b.QueryString != nil {
-				warn(diag.CLI_UNSUPPORTED_QUERYSTRING_PARAM, "querystring requires form content and no query parameters")
-				continue
-			}
-			b.QueryString = &QueryStringPlan{PropName: GoName(p.Name), MediaType: p.MediaType, Required: p.Required, Description: p.Description}
-			b.HasQuery = true
-			b.QueryRequired = p.Required
-			continue
-		}
-		style := p.Style
-		if style == "" {
-			if p.In == "query" {
-				style = "form"
-			} else {
+		case "querystring":
+			warn(diag.CLI_UNSUPPORTED_QUERYSTRING_PARAM, "querystring parameter omitted; use standard query parameters")
+		case "path":
+			style := p.Style
+			if style == "" {
 				style = "simple"
 			}
-		}
-		explode := style == "form"
-		if p.Explode != nil {
-			explode = *p.Explode
-		}
-		isJSON := p.MediaType == "application/json" || strings.HasSuffix(p.MediaType, "+json")
-		if p.MediaType != "" && !isJSON {
-			warn(diag.CLI_OPENAPI_INVALID, "unsupported parameter content type: "+p.MediaType)
-			continue
-		}
-		prop := GoName(p.Name)
-		key := p.In + ":" + prop
-		used[key]++
-		if used[key] > 1 {
-			prop += fmt.Sprint(used[key])
-		}
-		complex := p.Shape == Array || p.Shape == Object
-		switch p.In {
-		case "path":
-			if style != "simple" && style != "label" && style != "matrix" {
-				warn(diag.CLI_OPENAPI_INVALID, "unsupported path style: "+style)
-				continue
+			fallback := p.MediaType != "" || style != "simple" || p.Shape != Scalar
+			if fallback {
+				warn(diag.CLI_UNSUPPORTED_PARAM_STYLE, "legacy path parameter style or complex shape mapped to string")
 			}
-			switch prop {
-			case "Query", "Headers", "Body", "Path":
-				b.PathWrapperProp = "Path"
-			}
-			b.PathParams = append(b.PathParams, PathParamPlan{TemplateName: TemplateName(p.Name), RawName: p.Name, PropName: prop, Style: style, Explode: explode, NeedsSerializer: complex || style != "simple" || isJSON, IsJSONContent: isJSON})
+			b.PathParams = append(b.PathParams, PathParamPlan{
+				TemplateName:   TemplateName(p.Name),
+				RawName:        p.Name,
+				PropName:       allocProp(p.Name),
+				FallbackString: fallback,
+			})
 		case "header":
-			if style != "simple" {
-				warn(diag.CLI_OPENAPI_INVALID, "unsupported header style: "+style)
+			if !validHeaderToken(p.Name) {
+				warn(diag.CLI_OPENAPI_INVALID, "invalid header name: "+p.Name)
 				continue
 			}
-			b.Headers = append(b.Headers, HeaderParamPlan{WireName: p.Name, PropName: prop, Required: p.Required, Nullable: p.Nullable, Explode: explode, NeedsSerializer: complex || isJSON, IsJSONContent: isJSON})
-			b.HeadersRequired = b.HeadersRequired || p.Required
+			style := p.Style
+			if style == "" {
+				style = "simple"
+			}
+			if p.MediaType != "" || style != "simple" || p.Shape == Object {
+				warn(diag.CLI_UNSUPPORTED_PARAM_STYLE, "unsupported legacy header style, content, or object parameter omitted")
+				continue
+			}
+			b.Headers = append(b.Headers, HeaderParamPlan{WireName: p.Name, PropName: allocProp(p.Name), Required: p.Required})
 		case "query":
-			if isJSON {
-				style = "json"
+			style := p.Style
+			if style == "" {
+				style = "form"
 			}
-			switch style {
-			case "form", "spaceDelimited", "pipeDelimited", "tabDelimited", "deepObject", "json":
-			default:
-				warn(diag.CLI_OPENAPI_INVALID, "unsupported query style: "+style)
+			explode := style == "form"
+			if p.Explode != nil {
+				explode = *p.Explode
+			}
+			if p.MediaType != "" || style != "form" || p.Shape == Object || (p.Shape == Array && !explode) {
+				warn(diag.CLI_UNSUPPORTED_PARAM_STYLE, "unsupported legacy query style, content, or complex parameter omitted")
 				continue
 			}
-			custom := style != "form" || !explode || p.Shape == Object
-			delimiter := ""
-			if style == "tabDelimited" {
-				delimiter = "\t"
-			}
-			b.QueryFields = append(b.QueryFields, QueryFieldPlan{Delimiter: delimiter, PropName: prop, WireName: p.Name, Style: style, Explode: explode, IsJSONContent: isJSON, NeedsSerializer: custom})
-			b.HasQuery = true
-			b.QueryRequired = b.QueryRequired || p.Required
-			b.NeedsCustomQuery = b.NeedsCustomQuery || custom
+			b.QueryFields = append(b.QueryFields, QueryFieldPlan{WireName: p.Name, PropName: allocProp(p.Name), Required: p.Required})
 		default:
 			warn(diag.CLI_OPENAPI_INVALID, "unsupported parameter location: "+p.In)
 		}

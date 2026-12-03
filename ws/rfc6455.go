@@ -19,56 +19,15 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/defjs/defgo"
+	"github.com/ecospec/defgo"
+	"github.com/ecospec/defgo/internal/wire"
 )
-
-// StatusCode is a WebSocket close status, including locally reported statuses.
-type StatusCode int
-
-const (
-	StatusNormalClosure           StatusCode = 1000
-	StatusGoingAway               StatusCode = 1001
-	StatusProtocolError           StatusCode = 1002
-	StatusUnsupportedData         StatusCode = 1003
-	StatusNoStatusRcvd            StatusCode = 1005
-	StatusAbnormalClosure         StatusCode = 1006
-	StatusInvalidFramePayloadData StatusCode = 1007
-	StatusPolicyViolation         StatusCode = 1008
-	StatusMessageTooBig           StatusCode = 1009
-	StatusMandatoryExtension      StatusCode = 1010
-	StatusInternalError           StatusCode = 1011
-	StatusServiceRestart          StatusCode = 1012
-	StatusTryAgainLater           StatusCode = 1013
-	StatusBadGateway              StatusCode = 1014
-	StatusTLSHandshake            StatusCode = 1015
-)
-
-// CloseError reports the status and reason received from a peer or a protocol failure.
-type CloseError struct {
-	Code   StatusCode
-	Reason string
-}
-
-func (e CloseError) Error() string {
-	return fmt.Sprintf("websocket closed: %d %s", e.Code, e.Reason)
-}
-
-// CloseStatus extracts a close status through wrapped errors, or returns -1.
-func CloseStatus(err error) StatusCode {
-	if e, ok := errors.AsType[CloseError](err); ok {
-		return e.Code
-	}
-	if e, ok := errors.AsType[*CloseError](err); ok && e != nil {
-		return e.Code
-	}
-	return -1
-}
 
 func isValidWireCloseCode(code int) bool {
 	return code >= 1000 && code <= 1003 || code >= 1007 && code <= 1014 || code >= 3000 && code <= 4999
 }
 
-type defaultDialer struct{ client *defgo.Client }
+type defaultDialer struct{ cr *wire.ClientRuntime }
 
 func (d defaultDialer) Dial(ctx context.Context, u string, o DialOptions) (DialResponse, error) {
 	result := DialResponse{}
@@ -83,7 +42,7 @@ func (d defaultDialer) Dial(ctx context.Context, u string, o DialOptions) (DialR
 		parsed.Scheme = "https"
 	case "http", "https":
 	default:
-		return result, errors.New("unsupported websocket URL scheme")
+		return result, errors.New("ws: unsupported websocket URL scheme")
 	}
 	if err := validateProtocols(o.Subprotocols); err != nil {
 		return result, err
@@ -119,8 +78,8 @@ func (d defaultDialer) Dial(ctx context.Context, u string, o DialOptions) (DialR
 	rt := http.DefaultTransport
 	if o.HTTPClient != nil && o.HTTPClient.Transport != nil {
 		rt = o.HTTPClient.Transport
-	} else if d.client != nil && d.client.HTTPTransport() != nil {
-		rt = d.client.HTTPTransport()
+	} else if d.cr != nil && d.cr.Transport != nil {
+		rt = d.cr.Transport
 	}
 	if t, ok := rt.(*http.Transport); ok {
 		cloned := t.Clone()
@@ -137,26 +96,39 @@ func (d defaultDialer) Dial(ctx context.Context, u string, o DialOptions) (DialR
 		// Upgraded connections are detached; failed upgrades must not retain idle connections.
 		defer cloned.CloseIdleConnections()
 	}
+	if d.cr != nil {
+		for _, mw := range slices.Backward(d.cr.AttemptMiddleware) {
+			rt = mw(rt)
+		}
+	}
 	resp, err := rt.RoundTrip(req)
 	if err != nil {
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
-		return result, networkFault(ctx, err)
+		if ctx.Err() != nil {
+			return result, context.Cause(ctx)
+		}
+		return result, err
 	}
 	if resp == nil {
-		return result, errors.New("websocket transport returned nil response")
+		return result, errors.New("ws: websocket transport returned nil response")
 	}
 	result.Status, result.Headers = resp.StatusCode, resp.Header.Clone()
 	if resp.StatusCode != http.StatusSwitchingProtocols {
 		maxDrainBytes := int64(4096)
-		if d.client != nil {
-			maxDrainBytes = d.client.MaxDrainBytes()
+		if d.cr != nil {
+			maxDrainBytes = d.cr.MaxDrainBytes
 		}
 		if resp.Body != nil {
-			_ = defgo.DrainAndClose(resp.Body, maxDrainBytes)
+			_ = wire.DrainAndClose(resp.Body, maxDrainBytes)
 		}
-		return result, defgo.NewFault(defgo.FaultHTTPStatus, "websocket upgrade rejected", nil).WithMeta(defgo.ResponseMeta{Status: result.Status, Headers: result.Headers})
+		return result, &defgo.HTTPError{
+			StatusCode: result.Status,
+			Header:     result.Headers.Clone(),
+			Method:     http.MethodGet,
+			URL:        u,
+		}
 	}
 	fail := func(message string) (DialResponse, error) {
 		if resp.Body != nil {
@@ -192,8 +164,8 @@ func (d defaultDialer) Dial(ctx context.Context, u string, o DialOptions) (DialR
 		return fail("websocket upgrade body is not an io.ReadWriteCloser")
 	}
 	readLimit := int64(64 << 20)
-	if d.client != nil && d.client.MaxResponseBytes() > 0 {
-		readLimit = d.client.MaxResponseBytes()
+	if d.cr != nil && d.cr.MaxResponseBytes > 0 {
+		readLimit = d.cr.MaxResponseBytes
 	}
 	result.Conn = &rfc6455Conn{rwc: rwc, reader: bufio.NewReaderSize(rwc, 4096), readLimit: readLimit}
 	return result, nil
@@ -236,7 +208,7 @@ type rfc6455Conn struct {
 	closeNowErr  error
 }
 
-var _ WSConn = (*rfc6455Conn)(nil)
+var _ Conn = (*rfc6455Conn)(nil)
 
 // interruptIO owns cancellation only while a call is active, never for the session lifetime.
 func (c *rfc6455Conn) interruptIO(ctx context.Context) func() {
@@ -391,7 +363,7 @@ func (c *rfc6455Conn) Read(ctx context.Context) (typ MessageType, data []byte, e
 		}
 		if n > uint64(int(^uint(0)>>1))-accumulated || c.readLimit > 0 && (n > uint64(c.readLimit) || accumulated+n > uint64(c.readLimit)) {
 			_ = c.Close(int(StatusMessageTooBig), "message too big")
-			return 0, nil, defgo.NewFault(defgo.FaultCapBufferExceeded, "websocket message exceeded read limit", defgo.ErrBufferExceeded)
+			return 0, nil, fmt.Errorf("%w: websocket message exceeded read limit", defgo.ErrBodyTooLarge)
 		}
 		payload := make([]byte, int(n))
 		if _, err := io.ReadFull(c.reader, payload); err != nil {

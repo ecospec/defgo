@@ -1,3 +1,10 @@
+// Command defgo generates typed Go 1.27 SDKs from Swagger 2.0 and OpenAPI 3.0–3.2 specs.
+//
+// Usage:
+//
+//	defgo generate [flags]
+//	defgo version
+//	defgo help [command]
 package main
 
 import (
@@ -5,71 +12,166 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"go/token"
 	"io"
 	"os"
+	"os/signal"
+	"runtime/debug"
+	"syscall"
 
-	"github.com/defjs/defgo/cmd/defgo/openapi"
+	"github.com/ecospec/defgo/cmd/defgo/internal/diag"
+	"github.com/ecospec/defgo/cmd/defgo/internal/fssync"
 )
 
 var version = "dev"
 
-const usage = "Usage: defgo openapi generate [-c config] [-i input] [-o output] [--pkg sdk] [--mode sync|scaffold] [--error-strategy none|union] [--mixed-2xx omit|split] [--strict-required] [--check]\n       defgo openapi export --pkg package [--dir directory] [-o file] [--title title] [--version version] [--description description] [--server url]\n       defgo version\n       defgo help\n"
+const usage = `Usage: defgo <command>
 
-func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
+Commands:
+  generate   Generate a Go SDK from Swagger or OpenAPI
+  version    Print the CLI version
+  help       Show help for a command
+
+Run 'defgo help <command>' for command details.
+`
+
+const generateUsage = `Usage: defgo generate [flags]
+
+Flags:
+  -c, --config <file>           YAML or JSON configuration file
+  -i, --input <spec>            Local path or HTTP(S) URL of the input specification
+  -o, --output <dir>            Output directory
+      --pkg <name>              Go package name (default sdk)
+  -m, --mode <mode>             sync or scaffold (default sync)
+      --error-strategy <mode>   none or union (default none)
+      --mixed-2xx <mode>        omit or split (default omit)
+      --strict-required         Reject missing required response fields
+      --check                   Check generated files without writing
+  -h, --help                    Show this help
+`
+
+const versionUsage = "Usage: defgo version\n       defgo --version\n       defgo -version\n"
+const helpUsage = "Usage: defgo help [command]\n"
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := runWithContext(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code)
+}
+
 func run(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 1 && (args[0] == "help" || args[0] == "--help" || args[0] == "-h") {
-		fmt.Fprint(stdout, usage)
-		return 0
-	}
-	if len(args) == 1 && args[0] == "version" {
-		fmt.Fprintln(stdout, "defgo", version)
-		return 0
-	}
-	if len(args) >= 2 && args[0] == "openapi" && args[1] == "export" {
-		return runExport(args[2:], stdout, stderr)
-	}
-	if len(args) < 2 || args[0] != "openapi" || args[1] != "generate" {
+	return runWithContext(context.Background(), args, stdout, stderr)
+}
+
+func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
 		fmt.Fprint(stderr, usage)
 		return 2
 	}
-	flags := flag.NewFlagSet("openapi generate", flag.ContinueOnError)
-	flags.SetOutput(stderr)
-	var overrides openapi.Config
+	switch args[0] {
+	case "generate":
+		return generateCmd(ctx, args[1:], stdout, stderr)
+	case "version", "--version", "-version":
+		return versionCmd(args[1:], stdout, stderr)
+	case "help", "-h", "--help":
+		return helpCmd(ctx, args[1:], stdout, stderr)
+	default:
+		return unknownCommand(args[0], stderr)
+	}
+}
+
+func helpCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprint(stdout, usage)
+		return 0
+	}
+	if len(args) > 1 {
+		fmt.Fprint(stderr, helpUsage)
+		return 2
+	}
+	switch args[0] {
+	case "generate":
+		return generateCmd(ctx, []string{"--help"}, stdout, stderr)
+	case "version":
+		fmt.Fprint(stdout, versionUsage)
+	case "help", "-h", "--help":
+		fmt.Fprint(stdout, helpUsage)
+	default:
+		return unknownCommand(args[0], stderr)
+	}
+	return 0
+}
+
+func unknownCommand(command string, stderr io.Writer) int {
+	fmt.Fprintf(stderr, "defgo: unknown command %q\nRun 'defgo help' for usage.\n", command)
+	return 2
+}
+
+func versionCmd(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
+		fmt.Fprint(stdout, versionUsage)
+		return 0
+	}
+	if len(args) != 0 {
+		fmt.Fprint(stderr, versionUsage)
+		return 2
+	}
+	info, _ := debug.ReadBuildInfo()
+	fmt.Fprintln(stdout, "defgo", resolveVersion(version, info))
+	return 0
+}
+
+func resolveVersion(override string, info *debug.BuildInfo) string {
+	if override != "" && override != "dev" {
+		return override
+	}
+	if info != nil && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return "dev"
+}
+
+func generateCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("generate", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	flags.Usage = func() {}
+	var overrides genConfig
 	var config string
 	for _, name := range []string{"c", "config"} {
-		flags.StringVar(&config, name, "", "configuration file")
+		flags.StringVar(&config, name, "", "")
 	}
 	for _, name := range []string{"i", "input"} {
-		flags.StringVar(&overrides.Input, name, "", "OpenAPI input")
+		flags.StringVar(&overrides.Input, name, "", "")
 	}
 	for _, name := range []string{"o", "output"} {
-		flags.StringVar(&overrides.Output, name, "", "output directory")
+		flags.StringVar(&overrides.Output, name, "", "")
 	}
 	for _, name := range []string{"m", "mode"} {
-		flags.StringVar(&overrides.Mode, name, "", "sync or scaffold")
+		flags.StringVar(&overrides.Mode, name, "", "")
 	}
-	flags.StringVar(&overrides.Package, "pkg", "", "package name")
-	flags.StringVar(&overrides.ErrorStrategy, "error-strategy", "", "none or union")
-	flags.StringVar(&overrides.Mixed2xxStrategy, "mixed-2xx", "", "omit or split")
-	flags.BoolVar(&overrides.StrictRequired, "strict-required", false, "reject missing required response fields")
-	flags.BoolVar(&overrides.Check, "check", false, "check generated files without writing")
-	if err := flags.Parse(args[2:]); err != nil {
+	flags.StringVar(&overrides.Package, "pkg", "", "")
+	flags.StringVar(&overrides.ErrorStrategy, "error-strategy", "", "")
+	flags.StringVar(&overrides.Mixed2xxStrategy, "mixed-2xx", "", "")
+	flags.BoolVar(&overrides.StrictRequired, "strict-required", false, "")
+	flags.BoolVar(&overrides.Check, "check", false, "")
+	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(stdout, generateUsage)
 			return 0
 		}
+		fmt.Fprintf(stderr, "defgo: %v\nRun 'defgo help generate' for usage.\n", err)
 		return 2
 	}
 	if flags.NArg() != 0 {
-		fmt.Fprintln(stderr, "unexpected arguments:", flags.Args())
+		fmt.Fprintf(stderr, "defgo: unexpected arguments %q\n", flags.Args())
 		return 2
 	}
-	cfg := openapi.Config{}
+	var cfg genConfig
 	if config != "" {
 		var err error
-		cfg, err = openapi.LoadConfig(config)
+		cfg, err = loadConfig(config)
 		if err != nil {
-			fmt.Fprintln(stderr, err)
+			fmt.Fprintf(stderr, "defgo: %v\n", err)
 			return 1
 		}
 	}
@@ -93,75 +195,28 @@ func run(args []string, stdout, stderr io.Writer) int {
 			cfg.Check = overrides.Check
 		}
 	})
-	if cfg.Package != "" && (!token.IsIdentifier(cfg.Package) || cfg.Package == "_") {
-		fmt.Fprintln(stderr, "invalid package name")
-		return 2
-	}
-	if cfg.Input == "" || cfg.Output == "" {
-		fmt.Fprintln(stderr, "input and output are required")
-		return 2
-	}
-	if cfg.Mode != "" && cfg.Mode != "sync" && cfg.Mode != "scaffold" || cfg.ErrorStrategy != "" && cfg.ErrorStrategy != "none" && cfg.ErrorStrategy != "union" || cfg.Mixed2xxStrategy != "" && cfg.Mixed2xxStrategy != "omit" && cfg.Mixed2xxStrategy != "split" {
-		fmt.Fprintln(stderr, "invalid generation strategy or mode")
-		return 2
-	}
-	result, err := openapi.Generate(context.Background(), cfg)
-	if result != nil {
-		for _, d := range result.Diagnostics {
-			fmt.Fprintln(stderr, d.String())
-		}
+	result, err := generate(ctx, cfg)
+	hasErrorDiagnostic := false
+	for _, d := range result.Diagnostics {
+		fmt.Fprintln(stderr, d.String())
+		hasErrorDiagnostic = hasErrorDiagnostic || d.Severity == diag.SeverityError
 	}
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		if _, ok := errors.AsType[genConfigError](err); ok {
+			fmt.Fprintf(stderr, "defgo: %v\n", err)
+			return 2
+		}
+		if drift, ok := errors.AsType[*fssync.DriftError](err); ok {
+			fmt.Fprintf(stderr, "defgo: %v\nRun 'defgo generate' without --check to update generated files.\n", drift)
+		} else if !hasErrorDiagnostic {
+			fmt.Fprintf(stderr, "defgo: %v\n", err)
+		}
 		return 1
+	}
+	if cfg.Check {
+		fmt.Fprintf(stdout, "defgo: check passed (%d files checked, all up to date)\n", len(result.Sync.Unchanged))
+		return 0
 	}
 	fmt.Fprintf(stdout, "defgo: %d generated files, %d written, %d unchanged, %d skipped, %d deleted\n", len(result.Files), len(result.Sync.Written), len(result.Sync.Unchanged), len(result.Sync.Skipped), len(result.Sync.Deleted))
-	return 0
-}
-
-func runExport(args []string, stdout, stderr io.Writer) int {
-	flags := flag.NewFlagSet("openapi export", flag.ContinueOnError)
-	flags.SetOutput(stderr)
-	var cfg openapi.ExportConfig
-	for _, name := range []string{"pkg", "p"} {
-		flags.StringVar(&cfg.Package, name, "", "Go package pattern or directory (required)")
-	}
-	for _, name := range []string{"o", "out"} {
-		flags.StringVar(&cfg.Output, name, "", "OpenAPI JSON output file (default stdout)")
-	}
-	flags.StringVar(&cfg.Dir, "dir", "", "working directory")
-	flags.StringVar(&cfg.Title, "title", "", "OpenAPI title")
-	flags.StringVar(&cfg.Version, "version", "", "OpenAPI version of the API")
-	flags.StringVar(&cfg.Description, "description", "", "OpenAPI description")
-	flags.Func("server", "server URL (repeatable)", func(value string) error { cfg.Servers = append(cfg.Servers, value); return nil })
-	if err := flags.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 2
-	}
-	if flags.NArg() != 0 {
-		fmt.Fprintln(stderr, "unexpected arguments:", flags.Args())
-		return 2
-	}
-	if cfg.Package == "" {
-		fmt.Fprintln(stderr, "--pkg is required")
-		return 2
-	}
-	result, err := openapi.Export(context.Background(), cfg)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	if cfg.Output == "" {
-		n, err := stdout.Write(result.JSON)
-		if err == nil && n != len(result.JSON) {
-			err = io.ErrShortWrite
-		}
-		if err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
-	}
 	return 0
 }

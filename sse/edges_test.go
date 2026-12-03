@@ -3,16 +3,18 @@ package sse_test
 import (
 	"bytes"
 	"context"
-	"encoding/json/jsontext"
-	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
+	"mime/multipart"
 	"net/http"
+	"net/url"
+	"strings"
 	"testing"
+	"time"
 
-	"github.com/defjs/defgo"
-	"github.com/defjs/defgo/balancer"
-	"github.com/defjs/defgo/sse"
+	"github.com/ecospec/defgo"
+	"github.com/ecospec/defgo/balancer"
+	"github.com/ecospec/defgo/sse"
 )
 
 func TestDefaultEventError(t *testing.T) {
@@ -22,7 +24,8 @@ func TestDefaultEventError(t *testing.T) {
 	c := client(func(*http.Request) (*http.Response, error) {
 		return response(200, "text/event-stream", body("event: unknown\ndata: bad\n\ndata: ok\n\n")), nil
 	})
-	stream, err := sse.GET0("fallback", sse.QuerySpec0[string, apiError]{Events: events}).Open(t.Context(), c, sse.WithOnInvalidEvent(func(e sse.InvalidEvent) { invalid = append(invalid, e) }))
+	stream, err := sse.GET[struct{}, string]("/", sse.WithMeta(map[string]any{"name": "fallback"}), sse.WithEvents(events)).
+		Open(t.Context(), c, struct{}{}, sse.WithOnInvalidEvent(func(e sse.InvalidEvent) { invalid = append(invalid, e) }))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,28 +37,43 @@ func TestDefaultEventError(t *testing.T) {
 	}
 }
 
-func TestNilBuildersAndDescriptors(t *testing.T) {
+func TestDescriptorsAndInputErrors(t *testing.T) {
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic for non-struct input")
+			}
+		}()
+		_ = sse.GET[int, string]("/events", sse.WithEvents(mux()))
+	}()
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		if _, err := sse.New[struct {
+			Body string `body:"raw"`
+		}, string](method, "/events", sse.WithEvents(mux())); err == nil || !strings.Contains(err.Error(), "cannot have a body") {
+			t.Fatalf("%s expected body rejection error, got %v", method, err)
+		}
+	}
+
+	type ignoredIn struct {
+		Unused int `defgo:"-"`
+	}
 	c := client(func(*http.Request) (*http.Response, error) { return response(200, "text/event-stream", nil), nil })
-	operation := sse.GET("input", sse.QuerySpec[int, string, apiError]{Path: "/events", Events: mux()})
-	stream, err := operation.Open(t.Context(), c, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := collect(t, stream); len(got) != 0 {
-		t.Fatal(got)
-	}
-	for _, operation := range []*sse.EventStreamOp0[string, apiError]{
-		sse.GET0("events", sse.QuerySpec0[string, apiError]{Path: "/events", Events: mux(), Meta: map[string]any{"owner": "test"}, Builder: func() (defgo.QueryPlacement, error) { return defgo.QueryPlacement{}, nil }}),
-		sse.DefineEventStream0("events", sse.Spec0[string, apiError]{Method: "POST", Path: "/events", Events: mux(), Meta: map[string]any{"owner": "test"}}),
+	var firstOp *sse.EventStreamOp[ignoredIn, string]
+	for _, opItem := range []*sse.EventStreamOp[ignoredIn, string]{
+		sse.GET[ignoredIn, string]("/events", sse.WithEvents(mux()), sse.WithMeta(map[string]any{"name": "events", "owner": "test"})),
+		sse.Define[ignoredIn, string](http.MethodPost, "/events", sse.WithEvents(mux()), sse.WithMeta(map[string]any{"name": "events", "owner": "test"})),
 	} {
-		if operation.Name() != "events" || operation.Path() != "/events" || operation.Meta()["owner"] != "test" {
+		if firstOp == nil {
+			firstOp = opItem
+		}
+		if opItem.Path() != "/events" || opItem.Meta()["name"] != "events" || opItem.Meta()["owner"] != "test" {
 			t.Fatal("descriptors")
 		}
-		operation.Meta()["owner"] = "changed"
-		if operation.Meta()["owner"] != "test" {
+		opItem.Meta()["owner"] = "changed"
+		if opItem.Meta()["owner"] != "test" {
 			t.Fatal("metadata aliased")
 		}
-		stream, err := operation.Open(t.Context(), c)
+		stream, err := opItem.Open(t.Context(), c, ignoredIn{Unused: 1})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -63,191 +81,91 @@ func TestNilBuildersAndDescriptors(t *testing.T) {
 			t.Fatal(got)
 		}
 	}
-	c = client(func(*http.Request) (*http.Response, error) {
+
+	cErr := client(func(*http.Request) (*http.Response, error) {
 		return response(409, "application/json", body(`{"message":"conflict"}`)), nil
 	})
-	_, err = operation.Open(t.Context(), c, 1)
-	fault, ok := operation.AsStatusError(err)
-	if !ok || fault.Data.Message != "conflict" || fault.Status != 409 {
-		t.Fatal(err)
+	_, err := firstOp.Open(t.Context(), cErr, ignoredIn{})
+	httpErr, ok := errors.AsType[*defgo.HTTPError](err)
+	if !ok || httpErr.StatusCode != 409 {
+		t.Fatalf("expected 409 HTTPError, got %v", err)
 	}
-	if _, ok := operation.AsStatusError(errors.New("other")); ok {
-		t.Fatal("non-status accepted")
+	var decoded apiError
+	if err := httpErr.DecodeJSON(&decoded); err != nil || decoded.Message != "conflict" {
+		t.Fatalf("DecodeJSON = %+v, %v", decoded, err)
 	}
 }
 
-func TestOperationContinuationEdges(t *testing.T) {
-	for _, mode := range []string{"nil context", "canceled context", "twice"} {
+func TestMiddlewareContextAndErrors(t *testing.T) {
+	for _, mode := range []string{"canceled context", "short-circuit", "plain error", "nil response"} {
 		t.Run(mode, func(t *testing.T) {
-			b := body("")
+			b := body("data: ok\n\n")
 			calls := 0
+			cause := errors.New("middleware error")
 			c := client(func(*http.Request) (*http.Response, error) {
 				calls++
 				return response(200, "text/event-stream", b), nil
-			}, defgo.WithInterceptors(defgo.OperationInterceptor(func(ctx context.Context, _ defgo.OperationInfo, next func(context.Context) error) error {
-				switch mode {
-				case "nil context":
-					return next(nil)
-				case "canceled context":
-					child, cancel := context.WithCancel(ctx)
-					cancel()
-					return next(child)
-				default:
-					if err := next(ctx); err != nil {
-						return err
+			}, defgo.WithMiddleware(func(next http.RoundTripper) http.RoundTripper {
+				return defgo.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					switch mode {
+					case "canceled context":
+						child, cancel := context.WithCancel(req.Context())
+						cancel()
+						return next.RoundTrip(req.Clone(child))
+					case "short-circuit":
+						return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: body("data: mocked\n\n")}, nil
+					case "plain error":
+						return nil, cause
+					default:
+						return nil, nil
 					}
-					return next(ctx)
+				})
+			}))
+			stream, err := op().Open(t.Context(), c, struct{}{})
+			if mode == "short-circuit" {
+				if err != nil || calls != 0 {
+					t.Fatal(err, calls)
 				}
-			})))
-			stream, err := op().Open(t.Context(), c)
-			want := defgo.FaultReqBuildFailed
-			if mode == "canceled context" {
-				want = defgo.FaultNetAborted
-			}
-			requireCode(t, err, want)
-			if stream != nil {
-				t.Fatal("stream on failure")
-			}
-			if mode == "twice" {
-				if calls != 1 || b.closed.Load() != 1 {
-					t.Fatal(calls, b.closed.Load())
+				if got := collect(t, stream); len(got) != 1 || got[0] != "mocked" {
+					t.Fatal(got)
 				}
-			} else if calls != 0 {
-				t.Fatal(calls)
+				return
+			}
+			if err == nil || stream != nil {
+				t.Fatal(err, stream)
+			}
+			if mode == "canceled context" && !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+			if mode == "plain error" && !errors.Is(err, cause) {
+				t.Fatal(err)
 			}
 		})
 	}
-	// A zero client uses the transport fallback but must still honor cancellation.
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	stream, err := op().Open(ctx, &defgo.Client{})
-	requireCode(t, err, defgo.FaultNetAborted)
-	if stream != nil {
-		t.Fatal("stream on cancellation")
-	}
-}
-
-func TestSSEInterceptorRequestEdges(t *testing.T) {
-	for _, mode := range []string{"nil context", "nil request", "twice", "GET body", "invalid endpoint", "invalid body", "invalid method", "invalid stream method", "stream", "nil headers", "plain error", "nil info body"} {
-		t.Run(mode, func(t *testing.T) {
-			responseBody, requestBody := body(""), body("upload")
-			calls := 0
-			cause := errors.New("interceptor error")
-			c := client(func(req *http.Request) (*http.Response, error) {
-				calls++
-				if mode == "nil headers" && req.Header.Get("Content-Type") != "text/plain; charset=utf-8" {
-					t.Fatal(req.Header)
-				}
-				if mode == "stream" {
-					var data bytes.Buffer
-					_, err := data.ReadFrom(req.Body)
-					if err != nil || data.String() != "upload" || req.ContentLength != 6 || req.Header.Get("Content-Type") != "custom/type" {
-						t.Fatal(data.String(), err, req.Header)
-					}
-					req.Body.Close()
-				}
-				return response(200, "text/event-stream", responseBody), nil
-			}, defgo.WithInterceptors(defgo.SSEInterceptor(func(ctx context.Context, req *defgo.SSERequest, next defgo.SSENext) (*defgo.SSEOpenInfo, error) {
-				switch mode {
-				case "nil context":
-					return next(nil, req)
-				case "nil request":
-					return next(ctx, nil)
-				case "twice":
-					info, err := next(ctx, req)
-					if err != nil {
-						return info, err
-					}
-					_, err = next(ctx, req)
-					return info, err
-				case "GET body":
-					req.Body = "forbidden"
-				case "invalid endpoint":
-					req.BaseEndpoint = "://invalid"
-				case "invalid body":
-					req.Method = "POST"
-					req.Body = defgo.StreamBody{}
-				case "invalid method":
-					req.Method = "bad method"
-				case "invalid stream method":
-					req.Method = "bad method"
-					req.Body = defgo.StreamBody{Reader: requestBody}
-				case "stream":
-					req.Method = "POST"
-					req.Body = defgo.StreamBody{Reader: requestBody, ContentType: "custom/type", ContentLength: 6}
-				case "nil headers":
-					req.Method = "POST"
-					req.Headers = nil
-					req.Body = defgo.Text("text")
-				case "plain error":
-					return nil, cause
-				case "nil info body":
-					return &defgo.SSEOpenInfo{Status: 200, Headers: http.Header{"Content-Type": {"text/event-stream"}}}, nil
-				}
-				return next(ctx, req)
-			})))
-			stream, err := op().Open(t.Context(), c)
-			success := mode == "stream" || mode == "nil headers" || mode == "nil info body"
-			if success {
-				if err != nil {
-					t.Fatal(err)
-				}
-				collect(t, stream)
-			} else {
-				want := defgo.FaultReqBuildFailed
-				if mode == "plain error" {
-					want = defgo.FaultExtInterceptorFailed
-					if !errors.Is(err, cause) {
-						t.Fatal(err)
-					}
-				}
-				requireCode(t, err, want)
-				if stream != nil {
-					t.Fatal("stream on failure")
-				}
-			}
-			wantCalls := 0
-			if mode == "twice" || mode == "stream" || mode == "nil headers" {
-				wantCalls = 1
-			}
-			if calls != wantCalls {
-				t.Fatalf("transport calls = %d", calls)
-			}
-			if calls > 0 && responseBody.closed.Load() != 1 {
-				t.Fatalf("response closes = %d", responseBody.closed.Load())
-			}
-			if (mode == "invalid stream method" || mode == "stream") && requestBody.closed.Load() != 1 {
-				t.Fatalf("request closes = %d", requestBody.closed.Load())
-			}
-		})
+	if stream, err := op().Open(ctx, &defgo.Client{}, struct{}{}); !errors.Is(err, context.Canceled) || stream != nil {
+		t.Fatal(stream, err)
 	}
 }
 
 func TestTransportFailures(t *testing.T) {
-	for _, mode := range []string{"response and error", "typed fault", "timeout", "nil response"} {
+	for _, mode := range []string{"response and error", "timeout", "nil response"} {
 		t.Run(mode, func(t *testing.T) {
 			b := body("discard")
-			cause := defgo.NewFault(defgo.FaultNetUnreachable, "transport", nil)
 			c := client(func(*http.Request) (*http.Response, error) {
 				switch mode {
 				case "response and error":
 					return response(503, "text/plain", b), errors.New("transport failed")
-				case "typed fault":
-					return nil, cause
 				case "timeout":
 					return nil, &timeoutError{}
 				default:
 					return nil, nil
 				}
 			})
-			_, err := op().Open(t.Context(), c)
-			want := defgo.FaultNetUnreachable
-			if mode == "timeout" {
-				want = defgo.FaultNetTimeout
-			}
-			requireCode(t, err, want)
-			if mode == "typed fault" && !errors.Is(err, cause) {
-				t.Fatal(err)
+			_, err := op().Open(t.Context(), c, struct{}{})
+			if err == nil {
+				t.Fatal("expected error")
 			}
 			if mode == "response and error" && b.closed.Load() != 1 {
 				t.Fatal(b.closed.Load())
@@ -275,17 +193,16 @@ func TestCanceledBeforeStreamInstall(t *testing.T) {
 			}
 		}}, nil
 	})))
-	stream, err := op().Open(ctx, c)
-	requireCode(t, err, defgo.FaultNetAborted)
-	if stream != nil || b.closed.Load() != 1 || done != 1 {
-		t.Fatal(stream, b.closed.Load(), done)
+	stream, err := op().Open(ctx, c, struct{}{})
+	if !errors.Is(err, context.Canceled) || stream != nil || b.closed.Load() != 1 || done != 1 {
+		t.Fatal(err, stream, b.closed.Load(), done)
 	}
 }
 
 func TestClosedStreamEvents(t *testing.T) {
 	b := body("data: unused\n\n")
 	c := client(func(*http.Request) (*http.Response, error) { return response(200, "text/event-stream", b), nil })
-	stream, err := op().Open(t.Context(), c)
+	stream, err := op().Open(t.Context(), c, struct{}{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +212,9 @@ func TestClosedStreamEvents(t *testing.T) {
 	count := 0
 	for _, err := range stream.Events() {
 		count++
-		requireCode(t, err, defgo.FaultNetAborted)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
 	}
 	if count != 1 || b.closed.Load() != 1 || b.read.Load() != 0 {
 		t.Fatal(count, b.closed.Load(), b.read.Load())
@@ -307,37 +226,41 @@ func TestPointerInputAndBodyValidation(t *testing.T) {
 		t.Fatal("invalid input reached transport")
 		return nil, nil
 	})
-	operation := sse.POST("pointer", sse.BodySpec[*payload, string, apiError]{Events: mux()})
+	operation := sse.POST[*payload, string]("/", sse.WithEvents(mux()))
 	_, err := operation.Open(t.Context(), c, &payload{Text: "invalid"})
-	requireCode(t, err, defgo.FaultReqInputInvalid)
-	bodyOp := sse.POST0("body", sse.BodySpec0[string, apiError]{Events: mux(), Builder: func() (defgo.BodyPlacement, error) { return defgo.BodyPlacement{Body: &payload{Text: "invalid"}}, nil }})
-	_, err = bodyOp.Open(t.Context(), c)
-	requireCode(t, err, defgo.FaultReqInputInvalid)
-}
-
-func TestErrorTextAndBytes(t *testing.T) {
-	c := client(func(*http.Request) (*http.Response, error) { return response(400, "text/plain", body("denied")), nil })
-	textOp := sse.GET0("text", sse.QuerySpec0[string, defgo.Text]{Events: mux()})
-	_, err := textOp.Open(t.Context(), c)
-	textFault, ok := textOp.AsStatusError(err)
-	if !ok || textFault.Data != "denied" {
+	if err == nil || !strings.Contains(err.Error(), "validation failed") {
 		t.Fatal(err)
 	}
-	bytesOp := sse.GET0("bytes", sse.QuerySpec0[string, []byte]{Events: mux()})
-	_, err = bytesOp.Open(t.Context(), c)
-	bytesFault, ok := bytesOp.AsStatusError(err)
-	if !ok || string(bytesFault.Data) != "denied" {
+	type bodyIn struct {
+		Body *payload `body:"json"`
+	}
+	bodyOp := sse.POST[bodyIn, string]("/", sse.WithEvents(mux()))
+	_, err = bodyOp.Open(t.Context(), c, bodyIn{Body: &payload{Text: "invalid"}})
+	if err == nil || !strings.Contains(err.Error(), "validation failed") {
 		t.Fatal(err)
 	}
 }
 
-func TestErrorBodyNoProgress(t *testing.T) {
+func TestErrorBodyNoProgressAndTruncated(t *testing.T) {
 	b := &trackedBody{reader: noProgressReader{}}
 	c := client(func(*http.Request) (*http.Response, error) { return response(400, "application/json", b), nil })
-	_, err := op().Open(t.Context(), c)
-	requireCode(t, err, defgo.FaultNetBodyIncomplete)
-	if !errors.Is(err, io.ErrNoProgress) || b.closed.Load() != 1 {
+	if _, err := op().Open(t.Context(), c, struct{}{}); !errors.Is(err, io.ErrNoProgress) || b.closed.Load() != 1 {
 		t.Fatal(err, b.closed.Load())
+	}
+
+	truncResp := response(400, "application/json", body("short"))
+	truncResp.ContentLength = 20
+	cTrunc := client(func(*http.Request) (*http.Response, error) { return truncResp, nil })
+	if _, err := op().Open(t.Context(), cTrunc, struct{}{}); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected ErrUnexpectedEOF, got %v", err)
+	}
+
+	readErr := errors.New("boom read")
+	cErr := client(func(*http.Request) (*http.Response, error) {
+		return response(400, "application/json", &trackedBody{reader: errReader{err: readErr}}), nil
+	})
+	if _, err := op().Open(t.Context(), cErr, struct{}{}); !errors.Is(err, readErr) {
+		t.Fatalf("expected readErr, got %v", err)
 	}
 }
 
@@ -345,25 +268,374 @@ type noProgressReader struct{}
 
 func (noProgressReader) Read([]byte) (int, error) { return 0, nil }
 
-// A custom decoder can return an I/O error from an ancillary JSON source.
-func TestCustomErrorDecoderIOFailure(t *testing.T) {
-	cause := errors.New("ancillary JSON unavailable")
-	c := client(func(*http.Request) (*http.Response, error) {
-		return response(400, "application/json", body(`{"message":"denied"}`)), nil
-	}, defgo.WithJSONOptions(jsonv2.WithUnmarshalers(jsonv2.UnmarshalFromFunc(func(dec *jsontext.Decoder, dst *apiError) error {
-		if _, err := dec.ReadValue(); err != nil {
-			return err
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
+
+type seekerBody struct {
+	*bytes.Reader
+	failNextSeek bool
+	failErr      error
+	closed       int
+}
+
+func (s *seekerBody) Seek(offset int64, whence int) (int64, error) {
+	if s.failNextSeek {
+		return 0, s.failErr
+	}
+	return s.Reader.Seek(offset, whence)
+}
+
+func (s *seekerBody) Close() error {
+	s.closed++
+	return nil
+}
+
+func runRetryBodyTest[In any](t *testing.T, name string, in In, retryOpt sse.OpenOption) {
+	t.Helper()
+	t.Run(name, func(t *testing.T) {
+		attempt := 0
+		var seen []string
+		c := client(func(r *http.Request) (*http.Response, error) {
+			attempt++
+			raw, _ := io.ReadAll(r.Body)
+			seen = append(seen, string(raw))
+			if attempt == 1 {
+				return response(503, "text/plain", body("retry")), nil
+			}
+			return response(200, "text/event-stream", body("data: ok\n\n")), nil
+		})
+		s, err := sse.POST[In, string]("/events", sse.WithEvents(mux())).Open(t.Context(), c, in, retryOpt)
+		if err != nil {
+			t.Fatalf("%s failed: %v", name, err)
 		}
-		_, err := jsontext.NewDecoder(failingJSONReader{cause}).ReadValue()
-		return err
-	}))))
-	_, err := op().Open(t.Context(), c)
-	requireCode(t, err, defgo.FaultResDecodeFailed)
-	if !errors.Is(err, cause) {
+		if got := collect(t, s); len(got) != 1 || got[0] != "ok" || len(seen) != 2 || seen[0] == "" || seen[1] == "" {
+			t.Fatalf("%s got=%v seen=%v", name, got, seen)
+		}
+	})
+}
+
+func TestStreamAndTypedBodyRetries(t *testing.T) {
+	retryOpt := sse.WithRetry(defgo.RetryOptions{
+		MaxRetries: 1,
+		BaseDelay:  time.Millisecond,
+		Jitter:     -1,
+		Methods:    []string{http.MethodPost},
+		Budget:     &defgo.RetryBudgetOptions{MinRetriesPerSecond: 10},
+	})
+
+	type rawTextIn struct {
+		Body string `body:"raw"`
+	}
+	type rawBytesIn struct {
+		Body []byte `body:"raw"`
+	}
+	type formIn struct {
+		Body url.Values `body:"form"`
+	}
+	type jsonIn struct {
+		Body map[string]string `body:"json"`
+	}
+	type multipartIn struct {
+		Body defgo.MultipartBody `body:"multipart"`
+	}
+	type multipartMapIn struct {
+		Body map[string]string `body:"multipart"`
+	}
+	runRetryBodyTest(t, "raw-string", rawTextIn{Body: "text payload"}, retryOpt)
+	runRetryBodyTest(t, "raw-bytes", rawBytesIn{Body: []byte("byte payload")}, retryOpt)
+	runRetryBodyTest(t, "form", formIn{Body: url.Values{"k": {"v"}}}, retryOpt)
+	runRetryBodyTest(t, "json", jsonIn{Body: map[string]string{"a": "b"}}, retryOpt)
+	runRetryBodyTest(t, "multipart", multipartIn{Body: defgo.MultipartBody{Build: func(w *multipart.Writer) error { return w.WriteField("k", "v") }}}, retryOpt)
+	runRetryBodyTest(t, "multipart-map", multipartMapIn{Body: map[string]string{"k": "v"}}, retryOpt)
+
+	// MultipartBody failing on second Build during retry.
+	mpCalls := 0
+	mpFailOp := sse.POST[multipartIn, string]("/events", sse.WithEvents(mux()))
+	cMP := client(func(*http.Request) (*http.Response, error) {
+		return response(503, "text/plain", body("retry")), nil
+	})
+	if _, err := mpFailOp.Open(t.Context(), cMP, multipartIn{Body: defgo.MultipartBody{Build: func(w *multipart.Writer) error {
+		mpCalls++
+		if mpCalls == 2 {
+			return errors.New("retry build fail")
+		}
+		return w.WriteField("k", "v")
+	}}}, retryOpt); err == nil {
+		t.Fatal("expected multipart retry build error")
+	}
+
+	// StreamBody with Reader + Rewind.
+	type streamIn struct {
+		Body defgo.StreamBody `body:"stream"`
+	}
+	r1 := body("hello")
+	r2 := body("hello")
+	calls := 0
+	sbRewindOp := sse.POST[streamIn, string]("/events", sse.WithEvents(mux()))
+	cSB := client(func(*http.Request) (*http.Response, error) {
+		calls++
+		if calls == 1 {
+			return response(503, "text/plain", body("retry")), nil
+		}
+		return response(200, "text/event-stream", body("data: rewound\n\n")), nil
+	})
+	s, err := sbRewindOp.Open(t.Context(), cSB, streamIn{Body: defgo.StreamBody{
+		Reader: r1,
+		Rewind: func() (io.ReadCloser, error) { return r2, nil },
+	}}, retryOpt)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if got := collect(t, s); len(got) != 1 || got[0] != "rewound" || r1.closed.Load() != 1 || r2.closed.Load() != 1 {
+		t.Fatalf("got=%v closes=%d/%d", got, r1.closed.Load(), r2.closed.Load())
+	}
+
+	// StreamBody Rewind edge cases (nil initial Reader, errors, nil returned reader).
+	for _, mode := range []string{"ok", "init err", "init nil", "retry err", "retry nil"} {
+		t.Run("rewind_"+mode, func(t *testing.T) {
+			n := 0
+			rewindOp := sse.POST[streamIn, string]("/events", sse.WithEvents(mux()))
+			a := 0
+			c := client(func(*http.Request) (*http.Response, error) {
+				a++
+				if a == 1 {
+					return response(503, "text/plain", body("retry")), nil
+				}
+				return response(200, "text/event-stream", body("data: ok\n\n")), nil
+			})
+			s, err := rewindOp.Open(t.Context(), c, streamIn{Body: defgo.StreamBody{Rewind: func() (io.ReadCloser, error) {
+				n++
+				switch mode {
+				case "init err":
+					return body("unused"), errors.New("init rewind err")
+				case "init nil":
+					return nil, nil
+				case "retry err":
+					if n == 2 {
+						return body("unused"), errors.New("retry rewind err")
+					}
+				case "retry nil":
+					if n == 2 {
+						return nil, nil
+					}
+				}
+				return body("ok"), nil
+			}}}, retryOpt)
+			if mode == "ok" {
+				if err != nil || len(collect(t, s)) != 1 {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("expected error for mode", mode)
+			}
+		})
+	}
+
+	// StreamBody io.ReadSeeker variants: retry seek ok, retry seek fails, initial seek fails.
+	sbOk := &seekerBody{Reader: bytes.NewReader([]byte("seekable"))}
+	sCalls := 0
+	sSeekOp := sse.POST[streamIn, string]("/events", sse.WithEvents(mux()))
+	sStream, err := sSeekOp.Open(t.Context(), client(func(r *http.Request) (*http.Response, error) {
+		sCalls++
+		_, _ = io.ReadAll(r.Body)
+		if sCalls == 1 {
+			return response(503, "text/plain", body("retry")), nil
+		}
+		return response(200, "text/event-stream", body("data: seeked\n\n")), nil
+	}), streamIn{Body: defgo.StreamBody{Reader: sbOk}}, retryOpt)
+	if err != nil || len(collect(t, sStream)) != 1 || sbOk.closed != 1 {
+		t.Fatal(err, sbOk.closed)
+	}
+
+	sbFailRetry := &seekerBody{Reader: bytes.NewReader([]byte("x")), failErr: errors.New("seek fail")}
+	if _, err := sse.POST[streamIn, string]("/events", sse.WithEvents(mux())).
+		Open(t.Context(), client(func(*http.Request) (*http.Response, error) {
+			sbFailRetry.failNextSeek = true
+			return response(503, "text/plain", body("retry")), nil
+		}), streamIn{Body: defgo.StreamBody{Reader: sbFailRetry}}, retryOpt); !errors.Is(err, defgo.ErrStreamNotSeekable) {
+		t.Fatalf("expected ErrStreamNotSeekable, got %v", err)
+	}
+
+	sbInitFail := &seekerBody{Reader: bytes.NewReader([]byte("x")), failNextSeek: true, failErr: errors.New("no seek")}
+	if _, err := sse.POST[streamIn, string]("/events", sse.WithEvents(mux())).
+		Open(t.Context(), client(func(*http.Request) (*http.Response, error) {
+			return response(200, "text/event-stream", body("data: nonseek\n\n")), nil
+		}), streamIn{Body: defgo.StreamBody{Reader: sbInitFail}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-prepared StreamBody Reader gets closed if template.Expand fails.
+	type pathStreamIn struct {
+		ID   string           `path:"id"`
+		Body defgo.StreamBody `body:"stream"`
+	}
+	unprepared := body("unused")
+	if _, err := sse.POST[pathStreamIn, string]("/{id}", sse.WithEvents(mux())).
+		Open(t.Context(), client(nil), pathStreamIn{ID: "..", Body: defgo.StreamBody{Reader: unprepared}}); err == nil || unprepared.closed.Load() != 1 {
+		t.Fatalf("err=%v closed=%d", err, unprepared.closed.Load())
 	}
 }
 
-type failingJSONReader struct{ err error }
+type requiredPathIn struct {
+	ID *string `path:"id"`
+}
 
-func (r failingJSONReader) Read([]byte) (int, error) { return 0, r.err }
+func TestOpenEdgeBranches(t *testing.T) {
+	// OnJSON with pointer Payload exercising value-level validator branch, plus WithMeta(nil).
+	ptrMux := sse.NewEventMux[string]().OnJSON("v", func(v *payload) string { return v.Text })
+	var invalidPtr []sse.InvalidEvent
+	ptrOp := sse.GET[struct{}, string]("/", sse.WithMeta(nil), sse.WithBufferSize(4096), sse.WithEvents(ptrMux))
+	ptrStream, err := ptrOp.Open(t.Context(), client(func(*http.Request) (*http.Response, error) {
+		return response(200, "text/event-stream", body("event: v\ndata: {\"text\":\"invalid\"}\n\n")), nil
+	}), struct{}{}, sse.WithOnInvalidEvent(func(e sse.InvalidEvent) { invalidPtr = append(invalidPtr, e) }))
+	if err != nil || len(collect(t, ptrStream)) != 0 || len(invalidPtr) != 1 || invalidPtr[0].Reason != "validation-failed" {
+		t.Fatalf("err=%v invalid=%+v", err, invalidPtr)
+	}
+
+	// Binding fails on a nil required path parameter.
+	if _, err := sse.GET[requiredPathIn, string]("/{id}", sse.WithEvents(mux())).Open(t.Context(), client(nil), requiredPathIn{}); err == nil {
+		t.Fatal("expected Build error")
+	}
+
+	// Bad builder or nil Transport? Uninitialized client has no endpoints configured.
+	if _, err := op().Open(t.Context(), &defgo.Client{}, struct{}{}); err == nil {
+		t.Fatal("expected uninitialized client error")
+	}
+
+	// ResolveEndpointURL error in dialOnce via ws:// endpoint on HTTP SSE call.
+	cWS := defgo.NewClient(defgo.WithEndpoints("wss://example.com"))
+	if _, err := op().Open(t.Context(), cWS, struct{}{}); err == nil {
+		t.Fatal("expected ResolveEndpointURL error")
+	}
+
+	// AttemptTimeout + balancer End called on handshake timeout.
+	endCalls := 0
+	cTimeout := client(func(r *http.Request) (*http.Response, error) {
+		<-r.Context().Done()
+		return nil, context.Cause(r.Context())
+	}, defgo.WithBalancer(balancer.BalancerFunc(func(info balancer.PickInfo) (balancer.PickResult, error) {
+		return balancer.PickResult{Endpoint: info.Members[0].URL, End: func(balancer.DoneInfo) { endCalls++ }}, nil
+	})))
+	if _, err := op().Open(t.Context(), cTimeout, struct{}{}, sse.WithRetry(defgo.RetryOptions{NoRetries: true, AttemptTimeout: 5 * time.Millisecond})); !errors.Is(err, context.DeadlineExceeded) || endCalls != 1 {
+		t.Fatalf("err=%v endCalls=%d", err, endCalls)
+	}
+
+	// ShouldRetry returning an error when conn != nil aborts cleanly and closes conn.
+	bRetry := body("wait")
+	shouldErr := errors.New("should-retry error")
+	cShould := client(func(*http.Request) (*http.Response, error) { return response(503, "text/plain", bRetry), nil })
+	if _, err := op().Open(t.Context(), cShould, struct{}{}, sse.WithRetry(defgo.RetryOptions{
+		MaxRetries: 1,
+		ShouldRetry: func(defgo.RetryContext) (bool, error) {
+			return false, shouldErr
+		},
+	})); !errors.Is(err, shouldErr) || bRetry.closed.Load() != 1 {
+		t.Fatalf("err=%v closed=%d", err, bRetry.closed.Load())
+	}
+
+	// Response with Header == nil in dialOnce and reconnect failing with 400 + truncated/error body.
+	calls := 0
+	var meta defgo.ResponseMeta
+	cNilHdr := client(func(*http.Request) (*http.Response, error) {
+		calls++
+		if calls == 1 {
+			return &http.Response{StatusCode: 200}, nil // nil Header + nil Body
+		}
+		return nil, nil
+	})
+	_, _ = op().Open(t.Context(), cNilHdr, struct{}{}, sse.WithResponseMeta(&meta))
+
+	// Reconnect returning 400 with read error (truncated) and 400 with valid JSON body.
+	for _, trunc := range []bool{true, false} {
+		step := 0
+		s, err := op().Open(t.Context(), client(func(*http.Request) (*http.Response, error) {
+			step++
+			if step == 1 {
+				return response(200, "text/event-stream", &trackedBody{reader: io.MultiReader(strings.NewReader("data: a\n\n"), errReader{err: errors.New("drop")})}), nil
+			}
+			r := response(400, "application/json", body(`{"message":"recon"}`))
+			if trunc {
+				r.ContentLength = 100
+			}
+			return r, nil
+		}, defgo.WithRetry(defgo.RetryOptions{MaxRetries: 1, BaseDelay: time.Millisecond, Jitter: -1})), struct{}{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := collectErrs(t, s)
+		if len(got) == 0 {
+			t.Fatal("expected error from reconnect")
+		}
+	}
+
+	// Outer middleware calling next twice (closes prevConn), returning (resp, err), (nil, nil), and short-circuiting with nil header/body & Request URL.
+	bFirst, bSecond := body("data: first\n\n"), body("data: second\n\n")
+	inner := 0
+	cDup := client(func(*http.Request) (*http.Response, error) {
+		inner++
+		if inner == 1 {
+			return response(200, "text/event-stream", bFirst), nil
+		}
+		return response(200, "text/event-stream", bSecond), nil
+	}, defgo.WithMiddleware(func(next http.RoundTripper) http.RoundTripper {
+		return defgo.RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			resp1, err1 := next.RoundTrip(r)
+			if err1 != nil {
+				return resp1, err1
+			}
+			return next.RoundTrip(r)
+		})
+	}))
+	sDup, err := op().Open(t.Context(), cDup, struct{}{})
+	if err != nil || len(collect(t, sDup)) != 1 || bFirst.closed.Load() != 1 || bSecond.closed.Load() != 1 {
+		t.Fatalf("err=%v closes=%d/%d", err, bFirst.closed.Load(), bSecond.closed.Load())
+	}
+
+	mwErrResp := body("mw err body")
+	innerResp := body("unused inner")
+	var errMeta defgo.ResponseMeta
+	cMWErr := client(func(*http.Request) (*http.Response, error) {
+		return response(200, "text/event-stream", innerResp), nil
+	}, defgo.WithMiddleware(func(next http.RoundTripper) http.RoundTripper {
+		return defgo.RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			_, _ = next.RoundTrip(r)
+			return &http.Response{StatusCode: 500, Body: mwErrResp}, errors.New("mw fail")
+		})
+	}))
+	if _, err := op().Open(t.Context(), cMWErr, struct{}{}, sse.WithResponseMeta(&errMeta)); err == nil || mwErrResp.closed.Load() != 1 || innerResp.closed.Load() != 1 || errMeta.CorrelationID == "" {
+		t.Fatalf("err=%v closes=%d/%d meta=%+v", err, mwErrResp.closed.Load(), innerResp.closed.Load(), errMeta)
+	}
+
+	var nilMeta defgo.ResponseMeta
+	cNilMW := client(nil, defgo.WithMiddleware(func(http.RoundTripper) http.RoundTripper {
+		return defgo.RoundTripperFunc(func(*http.Request) (*http.Response, error) { return nil, nil })
+	}))
+	if _, err := op().Open(t.Context(), cNilMW, struct{}{}, sse.WithResponseMeta(&nilMeta)); err == nil || nilMeta.CorrelationID == "" {
+		t.Fatalf("err=%v meta=%+v", err, nilMeta)
+	}
+
+	var scMeta defgo.ResponseMeta
+	scURL, _ := url.Parse("https://override.test/stream")
+	cShortNil := client(nil, defgo.WithMiddleware(func(http.RoundTripper) http.RoundTripper {
+		return defgo.RoundTripperFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 204, Request: &http.Request{URL: scURL}}, nil
+		})
+	}))
+	if _, err := op().Open(t.Context(), cShortNil, struct{}{}, sse.WithResponseMeta(&scMeta)); !errors.Is(err, defgo.ErrInvalidMediaType) || scMeta.URL != scURL.String() {
+		t.Fatalf("err=%v meta=%+v", err, scMeta)
+	}
+}
+
+func collectErrs(t *testing.T, s *sse.Stream[string]) []error {
+	t.Helper()
+	var errs []error
+	for _, err := range s.Events() {
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errs
+}

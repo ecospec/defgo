@@ -1,3 +1,9 @@
+// Package balancer implements endpoint selection and outlier ejection for
+// defgo clients.
+//
+// Strategies implement [Balancer] and include sticky [NewPickFirst],
+// weight-aware [NewRoundRobin], and latency/load-aware [NewP2C]. Wrap any
+// balancer with [OutlierDetection] to eject failing endpoints.
 package balancer
 
 import (
@@ -16,17 +22,6 @@ const (
 	PickFaultTimeout     PickFaultCode = "NET_TIMEOUT"
 	PickFaultHTTP        PickFaultCode = "HTTP_STATUS"
 )
-
-func ClassifyHTTPStatus(status int) PickFaultCode {
-	switch status {
-	case 429, 502, 503, 504:
-		return PickFaultUnavailable
-	}
-	if status >= 500 {
-		return PickFaultHTTP
-	}
-	return PickFaultOK
-}
 
 type EndpointMember struct {
 	URL    string

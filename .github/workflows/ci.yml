@@ -9,9 +9,6 @@ on:
 permissions:
   contents: read
 
-env:
-  GOWORK: 'off'
-
 jobs:
   guardrails:
     runs-on: ubuntu-latest
@@ -22,9 +19,9 @@ jobs:
           go-version: '1.27'
           cache: false
       - name: Formatting
-        run: test -z "$(gofmt -l .)"
+        run: test -z "$(gofmt -s -l .)"
       - name: Zero external root dependencies
-        run: test "$(GOWORK=off go list -m all)" = "github.com/defjs/defgo"
+        run: test "$(go list -m all)" = "github.com/ecospec/defgo"
       - name: Red lines
         run: |
           if grep -RnE --include='*.go' '"encoding/json"([^/]|$)|json:",format:|,format:|\bOpt\[|DiscriminatedRegistry|defgo/concurrent|\bt\.Skip' .; then
@@ -32,10 +29,48 @@ jobs:
           else
             test "$?" -eq 1
           fi
-      - name: Vet every module
+      - name: Forbid Go-source tests outside codegen
         run: |
-          for module in . ./adapter/ws-coder ./adapter/req ./adapter/resty ./oteldefgo ./cmd/defgo ./bench; do
-            (cd "$module" && GOWORK=off go vet ./...)
+          go_src_tests=$(grep -RnE --include='*_test.go' --exclude-dir=.git '"go/(ast|build|format|parser|token|types)"|exec\.Command(Context)?\([^)]*"go"|os\.(Read|Write)File\([^)]*\.go"|go tool ' . || [ "$?" -eq 1 ])
+          go_src_tests=$(printf '%s\n' "$go_src_tests" | grep -vE '^\./cmd/defgo/(e2e_test\.go|main_test\.go|internal/(emitter|fssync)/)' | grep -v '^$' || true)
+          if [ -n "$go_src_tests" ]; then
+            printf '%s\n' "$go_src_tests" >&2
+            echo 'Forbidden Go-source-code testing found in non-codegen tests' >&2
+            exit 1
+          fi
+      - name: Enforce 1:1 test files
+        run: |
+          missing_tests=""
+          while IFS= read -r src; do
+            [ -z "$src" ] && continue
+            base=$(basename "$src")
+            case "$base" in
+              *_test.go|doc.go|*_gen.go) continue ;;
+            esac
+            test_file="${src%.go}_test.go"
+            if [ ! -f "$test_file" ]; then
+              missing_tests="${missing_tests}${src} (missing ${test_file})"$'\n'
+            fi
+          done < <(find . -name '*.go' -not -path './.git/*' | sort)
+          if [ -n "$missing_tests" ]; then
+            printf 'Missing matching *_test.go files:\n%s' "$missing_tests" >&2
+            exit 1
+          fi
+      - name: Vet and Go 1.27 lint every module
+        run: |
+          for module in . ./ext/otel ./cmd/defgo ./test/bench; do
+            (
+              cd "$module"
+              go vet ./...
+              diff_out=$(go fix -embedlit=false -stditerators=false -diff ./... 2>&1) || {
+                printf '%s\n' "$diff_out" >&2
+                exit 1
+              }
+              if [ -n "$diff_out" ]; then
+                printf '%s\n' "$diff_out" >&2
+                exit 1
+              fi
+            )
           done
 
   test:
@@ -57,9 +92,87 @@ jobs:
         env:
           RACE: ${{ runner.os == 'Windows' && '' || '-race' }}
         run: |
+          set -euo pipefail
           # GitHub expressions fall back to '-race' when the true value is empty.
           if [ "$RUNNER_OS" = Windows ]; then export RACE=""; fi
-          bash scripts/check_coverage.sh
+          tmpdir=$(mktemp -d)
+          trap 'rm -rf "$tmpdir"' EXIT
+          modules=(. ext/otel cmd/defgo test/bench)
+          printf 'package | covered/total | pct%% | threshold\n'
+          for module in "${modules[@]}"; do
+            (
+              cd "$module"
+              echo "Checking module: $module"
+              go vet ./...
+              test_args=(-json -count=1)
+              if [ "$module" != test/bench ]; then
+                go list ./... > "$tmpdir/packages"
+                test -s "$tmpdir/packages"
+                test_args+=("-coverprofile=$tmpdir/coverage.out")
+              fi
+
+              test_status=0
+              # RACE intentionally splits into flags; an explicit empty value disables it.
+              go test "${test_args[@]}" $RACE ./... > "$tmpdir/test.json" 2>&1 || test_status=$?
+              skip_status=0
+              grep -E '^\{"Time":"[^"]*","Action":"skip"' "$tmpdir/test.json" > /dev/null || skip_status=$?
+              if [ "$test_status" -ne 0 ] || [ "$skip_status" -ne 1 ]; then
+                cat "$tmpdir/test.json"
+                echo "FAIL: $module (go test exit=$test_status, skip scan exit=$skip_status; expected 0 and 1)" >&2
+                exit 1
+              fi
+
+              if [ "$module" = test/bench ]; then
+                echo 'test/bench | n/a | n/a | tests pass, zero skips'
+                exit 0
+              fi
+              threshold=100
+              if [ "$module" = cmd/defgo ]; then threshold=90; fi
+              if ! awk -v threshold="$threshold" -v module="$module" '
+                FNR == NR {
+                  packages[++count] = $0
+                  listed[$0] = 1
+                  next
+                }
+                FNR == 1 { next }
+                {
+                  package = $1
+                  sub(/\/[^\/]*$/, "", package)
+                  total[package] += $2
+                  if ($3 > 0) covered[package] += $2
+                }
+                END {
+                  if (module == ".") {
+                    root = "github.com/ecospec/defgo"
+                    required[1] = root
+                    n = split("balancer defgotest internal/wire middleware sse ws", suffixes, " ")
+                    for (i = 1; i <= n; i++) required[i + 1] = root "/" suffixes[i]
+                    for (i = 1; i <= n + 1; i++) {
+                      if (!(required[i] in listed)) {
+                        print "FAIL: missing required package " required[i]
+                        failed = 1
+                      }
+                    }
+                  }
+                  for (i = 1; i <= count; i++) {
+                    package = packages[i]
+                    statements = total[package] + 0
+                    hits = covered[package] + 0
+                    pct = statements > 0 ? hits * 100 / statements : 0
+                    printf "%s | %d/%d | %.1f%% | %d%%\n", package, hits, statements, pct, threshold
+                    if (statements <= 0 || (threshold == 100 ? hits != statements : hits * 10 < statements * 9)) {
+                      print "FAIL: missing statement coverage or below threshold: " package
+                      failed = 1
+                    }
+                  }
+                  exit failed
+                }
+              ' "$tmpdir/packages" "$tmpdir/coverage.out"; then
+                cat "$tmpdir/test.json"
+                exit 1
+              fi
+            )
+          done
 
   fuzz:
     runs-on: ubuntu-latest
@@ -71,8 +184,8 @@ jobs:
           cache: false
       - name: Fuzz smoke checks
         run: |
-          for target in FuzzResolveRequestURL FuzzParseRetryAfter FuzzPatchJSON; do
-            GOWORK=off go test -run='^$' -fuzz="^${target}$" -fuzztime=3s . -test.fuzzcachedir=/tmp/defgo-fuzzcache
+          for target in FuzzResolveRequestURL FuzzParseRetryAfter; do
+            go test -run='^$' -fuzz="^${target}$" -fuzztime=3s ./internal/wire -test.fuzzcachedir=/tmp/defgo-fuzzcache
           done
-          GOWORK=off go test -run='^$' -fuzz='^FuzzSSEParser$' -fuzztime=3s ./sse -test.fuzzcachedir=/tmp/defgo-fuzzcache
-          GOWORK=off go test -run='^$' -fuzz='^FuzzWSFrame$' -fuzztime=3s ./ws -test.fuzzcachedir=/tmp/defgo-fuzzcache
+          go test -run='^$' -fuzz='^FuzzSSEParser$' -fuzztime=3s ./sse -test.fuzzcachedir=/tmp/defgo-fuzzcache
+          go test -run='^$' -fuzz='^FuzzWSFrame$' -fuzztime=3s ./ws -test.fuzzcachedir=/tmp/defgo-fuzzcache

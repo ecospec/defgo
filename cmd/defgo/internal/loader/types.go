@@ -3,7 +3,7 @@
 package loader
 
 import (
-	"github.com/defjs/defgo/cmd/defgo/internal/diag"
+	"github.com/ecospec/defgo/cmd/defgo/internal/diag"
 	"net/http"
 )
 

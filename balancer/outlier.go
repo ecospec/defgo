@@ -18,8 +18,6 @@ type OutlierOptions struct {
 	MaxEjectionPercent  int
 	IsFailure           func(DoneInfo) bool
 	IsHealthy           func(string) bool
-	Now                 func() time.Time
-	RandFloat           func() float64
 }
 
 type outlierState struct {
@@ -34,12 +32,14 @@ type outlierState struct {
 }
 
 type outlierDetection struct {
-	mu      sync.Mutex
-	child   Balancer
-	opts    OutlierOptions
-	states  map[string]*list.Element
-	lru     list.List
-	members map[string]bool
+	mu        sync.Mutex
+	child     Balancer
+	opts      OutlierOptions
+	now       func() time.Time
+	randFloat func() float64
+	states    map[string]*list.Element
+	lru       list.List
+	members   map[string]bool
 }
 
 func OutlierDetection(child Balancer, opts OutlierOptions) Balancer {
@@ -64,13 +64,13 @@ func OutlierDetection(child Balancer, opts OutlierOptions) Balancer {
 	if opts.IsFailure == nil {
 		opts.IsFailure = func(d DoneInfo) bool { return d.Code != PickFaultOK }
 	}
-	if opts.Now == nil {
-		opts.Now = time.Now
+	return &outlierDetection{
+		child:     child,
+		opts:      opts,
+		now:       time.Now,
+		randFloat: rand.Float64,
+		states:    make(map[string]*list.Element),
 	}
-	if opts.RandFloat == nil {
-		opts.RandFloat = rand.Float64
-	}
-	return &outlierDetection{child: child, opts: opts, states: make(map[string]*list.Element)}
 }
 
 func (o *outlierDetection) decay(st *outlierState, now time.Time) {
@@ -106,7 +106,7 @@ func (o *outlierDetection) eject(st *outlierState, now time.Time) {
 		penalty = o.opts.BaseEjectionTime * time.Duration(st.level)
 	}
 	if o.opts.JitterRatio > 0 && penalty < o.opts.MaxPenalty {
-		random := o.opts.RandFloat()
+		random := o.randFloat()
 		if math.IsNaN(random) {
 			random = 0
 		}
@@ -132,7 +132,7 @@ func (o *outlierDetection) Pick(info PickInfo) (PickResult, error) {
 func (o *outlierDetection) pickCandidates(info PickInfo, fullMembers []EndpointMember) (PickResult, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	now := o.opts.Now()
+	now := o.now()
 	o.members = make(map[string]bool, len(fullMembers))
 	for _, member := range fullMembers {
 		if member.URL == "" || o.members[member.URL] {
@@ -240,7 +240,7 @@ func (o *outlierDetection) pickCandidates(info PickInfo, fullMembers []EndpointM
 		if st.ejections != startGen || o.states[st.url] != entry {
 			return
 		}
-		now := o.opts.Now()
+		now := o.now()
 		o.decay(st, now)
 		if !o.opts.IsFailure(report) {
 			st.consecutive = 0

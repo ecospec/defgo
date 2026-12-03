@@ -1,36 +1,26 @@
 package middleware
 
 import (
-	"context"
 	"encoding/base64"
 	"net/http"
 
-	"github.com/defjs/defgo"
+	"github.com/ecospec/defgo"
 )
 
-func BasicAuthHTTP(user, pass string) defgo.HTTPInterceptor {
+// BasicAuth injects HTTP Basic authentication when no Authorization header is
+// already set on the request.
+func BasicAuth(user, pass string) defgo.Middleware {
 	value := "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
-	return func(ctx context.Context, req *defgo.HTTPRequest, next defgo.HTTPNext) (*defgo.HTTPResponse, error) {
-		r := req.Clone()
-		if r.Headers == nil {
-			r.Headers = make(http.Header)
-		}
-		if r.Headers.Get("Authorization") == "" {
-			r.Headers.Set("Authorization", value)
-		}
-		return next(ctx, r)
-	}
-}
-func BasicAuthSSE(user, pass string) defgo.SSEInterceptor {
-	value := "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
-	return func(ctx context.Context, req *defgo.SSERequest, next defgo.SSENext) (*defgo.SSEOpenInfo, error) {
-		r := req.Clone()
-		if r.Headers == nil {
-			r.Headers = make(http.Header)
-		}
-		if r.Headers.Get("Authorization") == "" {
-			r.Headers.Set("Authorization", value)
-		}
-		return next(ctx, r)
+	return func(next http.RoundTripper) http.RoundTripper {
+		return defgo.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			r := req.Clone(req.Context())
+			if r.Header == nil {
+				r.Header = make(http.Header)
+			}
+			if r.Header.Get("Authorization") == "" {
+				r.Header.Set("Authorization", value)
+			}
+			return next.RoundTrip(r)
+		})
 	}
 }

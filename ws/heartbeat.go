@@ -1,10 +1,10 @@
 package ws
 
 import (
+	"errors"
+	"fmt"
 	"sync"
 	"time"
-
-	"github.com/defjs/defgo"
 )
 
 type HeartbeatConfig[InMsg, OutMsg any] struct {
@@ -16,7 +16,7 @@ type HeartbeatConfig[InMsg, OutMsg any] struct {
 
 func (h *HeartbeatConfig[InMsg, OutMsg]) normalize() error {
 	if h.Message == nil || h.IsAck == nil || h.Interval < 0 || h.Timeout < 0 {
-		return buildFault("invalid websocket heartbeat", nil)
+		return errors.New("ws: invalid websocket heartbeat")
 	}
 	if h.Interval == 0 {
 		h.Interval = 30 * time.Second
@@ -27,16 +27,16 @@ func (h *HeartbeatConfig[InMsg, OutMsg]) normalize() error {
 	return nil
 }
 func (s *Session[InMsg, OutMsg]) isAck(msg InMsg) (ack bool, err error) {
-	defer recoverFault(&err, defgo.FaultNetUnreachable)
+	defer recoverError(&err)
 	return s.heartbeat.IsAck(msg), nil
 }
 func (s *Session[InMsg, OutMsg]) ping() (f frame, err error) {
-	defer recoverFault(&err, defgo.FaultNetUnreachable)
+	defer recoverError(&err)
 	f, err = s.encode(s.heartbeat.Message())
 	if err != nil {
-		err = defgo.NewFault(defgo.FaultNetUnreachable, "websocket heartbeat encoding failed", err)
+		err = fmt.Errorf("ws: heartbeat encoding failed: %w", err)
 	}
-	return
+	return f, err
 }
 
 type heartbeatState struct {
@@ -68,7 +68,7 @@ func (h *heartbeatState) arm(p *activeConn, timeout time.Duration) {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		if h.waiting && h.generation == generation {
-			p.cancel(defgo.NewFault(defgo.FaultNetUnreachable, "websocket heartbeat timeout", nil))
+			p.cancel(errors.New("ws: websocket heartbeat timeout"))
 		}
 	})
 }
@@ -102,7 +102,7 @@ func (s *Session[InMsg, OutMsg]) heartbeatLoop(p *activeConn, h *heartbeatState)
 			err = p.write(p.ctx, f)
 			p.writeMu.Unlock()
 			if err != nil {
-				p.cancel(connectionFault(err))
+				p.cancel(connectionErr(err))
 				return
 			}
 		}

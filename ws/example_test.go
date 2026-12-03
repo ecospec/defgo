@@ -13,20 +13,20 @@ import (
 	"testing"
 	"time"
 
-	"github.com/defjs/defgo"
-	"github.com/defjs/defgo/internal/testutil"
-	"github.com/defjs/defgo/ws"
+	"github.com/ecospec/defgo"
+	"github.com/ecospec/defgo/defgotest"
+	"github.com/ecospec/defgo/ws"
 )
 
-func ExampleDefineWebSocket0() {
+func ExampleDefine() {
 	server, cleanup := greetingServer()
 	defer cleanup()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	greetings := ws.DefineWebSocket0[string, string]("greetings", ws.Spec0[string, string]{Path: "/greetings"})
-	client := defgo.NewClient(defgo.WithEndpoint(server.URL))
-	session, err := greetings.Connect(ctx, client)
+	greetings := ws.Define[struct{}, string, string]("/greetings", ws.WithMeta(map[string]any{"name": "greetings"}))
+	client := defgo.NewClient(defgo.WithEndpoints(server.URL))
+	session, err := greetings.Connect(ctx, client, struct{}{})
 	if err != nil {
 		panic(err)
 	}
@@ -41,17 +41,16 @@ func ExampleDefineWebSocket0() {
 	// Output: hello /greetings
 }
 
-func ExampleWithClientDialer() {
+func ExampleWithDialer() {
 	// This contract is identical for the default transport and a custom dialer.
-	echo := ws.DefineWebSocket0[string, string]("echo", ws.Spec0[string, string]{Path: "/echo"})
-	client := defgo.NewClient(defgo.WithEndpoint("http://example.test"))
-	dialer := ws.WSDialerFunc(func(context.Context, string, ws.DialOptions) (ws.DialResponse, error) {
+	echo := ws.Define[struct{}, string, string]("/echo", ws.WithMeta(map[string]any{"name": "echo"}))
+	client := defgo.NewClient(defgo.WithEndpoints("http://example.test"))
+	dialer := ws.DialerFunc(func(context.Context, string, ws.DialOptions) (ws.DialResponse, error) {
 		return ws.DialResponse{Conn: &exampleEchoConn{messages: make(chan []byte, 1), done: make(chan struct{})}, Status: http.StatusSwitchingProtocols}, nil
 	})
-	client = client.With(ws.WithClientDialer(dialer))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	session, err := echo.Connect(ctx, client)
+	session, err := echo.Connect(ctx, client, struct{}{}, ws.WithDialer(dialer))
 	if err != nil {
 		panic(err)
 	}
@@ -69,20 +68,19 @@ func ExampleWithClientDialer() {
 	// Output: hello
 }
 
-func ExampleBind() {
+func ExampleDefine_pathParams() {
 	server, cleanup := greetingServer()
 	defer cleanup()
-	client := defgo.NewClient(defgo.WithEndpoint(server.URL))
-	rooms := ws.DefineWebSocket[int, string, string]("room", ws.Spec[int, string, string]{
-		Path: "/rooms/:id",
-		Builder: func(id int) (defgo.WSPlacement, error) {
-			return defgo.WSPlacement{Path: map[string]string{"id": fmt.Sprint(id)}}, nil
-		},
-	})
-	connectRoom := ws.Bind(client, rooms, ws.WithHeaders(http.Header{"X-Greeting": {"welcome"}}))
+	client := defgo.NewClient(defgo.WithEndpoints(server.URL))
+	type RoomIn struct {
+		ID       int    `path:"id"`
+		Topic    string `query:"topic"`
+		Greeting string `header:"X-Greeting"`
+	}
+	rooms := ws.Define[RoomIn, string, string]("/rooms/{id}", ws.WithMeta(map[string]any{"name": "room"}))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	session, err := connectRoom(ctx, 42)
+	session, err := rooms.Connect(ctx, client, RoomIn{ID: 42, Topic: "chat", Greeting: "welcome"})
 	if err != nil {
 		panic(err)
 	}
@@ -186,8 +184,8 @@ func (c *exampleEchoConn) CloseNow() error {
 }
 
 func TestExamplesReleaseGoroutines(t *testing.T) {
-	t.Cleanup(func() { testutil.AssertNoGoroutineLeaks(t) })
-	ExampleDefineWebSocket0()
-	ExampleWithClientDialer()
-	ExampleBind()
+	t.Cleanup(func() { defgotest.AssertNoGoroutineLeaks(t) })
+	ExampleDefine()
+	ExampleWithDialer()
+	ExampleDefine_pathParams()
 }

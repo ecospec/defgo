@@ -16,7 +16,6 @@ type P2COptions struct {
 	DefaultRTT  time.Duration
 	Decay       time.Duration
 	Outlier     *OutlierOptions
-	Now         func() time.Time
 }
 
 type p2cState struct {
@@ -29,12 +28,13 @@ type p2cState struct {
 type p2c struct {
 	mu     sync.Mutex
 	opts   P2COptions
+	now    func() time.Time
 	states map[string]*list.Element
 	lru    list.List
 }
 
 func NewP2C(opts *P2COptions) Balancer {
-	p := &p2c{states: make(map[string]*list.Element)}
+	p := &p2c{now: time.Now, states: make(map[string]*list.Element)}
 	if opts != nil {
 		p.opts = *opts
 	}
@@ -44,9 +44,6 @@ func NewP2C(opts *P2COptions) Balancer {
 	}
 	if p.opts.Decay <= 0 {
 		p.opts.Decay = 10 * time.Second
-	}
-	if p.opts.Now == nil {
-		p.opts.Now = time.Now
 	}
 	if p.opts.Outlier != nil {
 		return OutlierDetection(p, *p.opts.Outlier)
@@ -101,7 +98,7 @@ func (p *p2c) pickCandidates(info PickInfo, fullMembers []EndpointMember) (PickR
 	members := validMembers(info.Members)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	now := p.opts.Now()
+	now := p.now()
 	for _, member := range fullMembers {
 		if member.URL == "" {
 			continue
@@ -142,7 +139,7 @@ func (p *p2c) pickCandidates(info PickInfo, fullMembers []EndpointMember) (PickR
 			p.mu.Lock()
 			defer p.mu.Unlock()
 			if !released.Load() && !hasStarted {
-				started, hasStarted = p.opts.Now(), true
+				started, hasStarted = p.now(), true
 			}
 		},
 		End: func(report DoneInfo) {
@@ -155,7 +152,7 @@ func (p *p2c) pickCandidates(info PickInfo, fullMembers []EndpointMember) (PickR
 			}
 			p.mu.Lock()
 			defer p.mu.Unlock()
-			now := p.opts.Now()
+			now := p.now()
 			sample := float64(report.Duration)
 			if report.Duration <= 0 && hasStarted {
 				sample = float64(max(0, now.Sub(started)))

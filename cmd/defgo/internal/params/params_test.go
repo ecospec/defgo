@@ -1,10 +1,11 @@
 package params
 
 import (
-	"github.com/defjs/defgo/cmd/defgo/internal/diag"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/ecospec/defgo/cmd/defgo/internal/diag"
 )
 
 func TestPathsAndNames(t *testing.T) {
@@ -23,133 +24,118 @@ func TestPathsAndNames(t *testing.T) {
 			t.Errorf("%s: %s", input, got)
 		}
 	}
-}
-func TestMinimalHelpers(t *testing.T) {
-	_, p, ds := Plan("/{id}", []Parameter{{Name: "id", In: "path", Shape: Scalar}, {Name: "q", In: "query", Shape: Scalar}, {Name: "tags", In: "query", Shape: Array}, {Name: "Accept", In: "header", Shape: Scalar}}, false, false, diag.SourcePos{})
-	if len(ds) > 0 || p.NeedsCustomQuery || len(CollectBundleHelpers([]*BuilderPlan{p})) != 0 || len(ResolveHelperClosure(nil)) != 0 {
-		t.Fatalf("%+v %v", p, ds)
-	}
-	if !p.QueryFields[0].Explode {
-		t.Fatal("query form must default to explode")
-	}
-}
-func TestImplicitPathParameters(t *testing.T) {
-	for _, tc := range []struct {
-		name, path, wrapper string
-		parameters          []Parameter
-		want                []PathParamPlan
-	}{
-		{name: "undeclared", path: "/orders/{order_id}", want: []PathParamPlan{{TemplateName: "orderId", RawName: "order_id", PropName: "OrderID", Style: "simple"}}},
-		{name: "repeated", path: "/{id}/{id}", want: []PathParamPlan{{TemplateName: "id", RawName: "id", PropName: "ID", Style: "simple"}}},
-		{name: "query is not path", path: "/{id}", parameters: []Parameter{{Name: "id", In: "query"}}, want: []PathParamPlan{{TemplateName: "id", RawName: "id", PropName: "ID", Style: "simple"}}},
-		{name: "explicit preserved", path: "/{id}/{id}", parameters: []Parameter{{Name: "id", In: "path", Style: "label"}}, want: []PathParamPlan{{TemplateName: "id", RawName: "id", PropName: "ID", Style: "label", NeedsSerializer: true}}},
-		{name: "wrapper", path: "/{query}/{headers}/{body}/{path}", wrapper: "Path", want: []PathParamPlan{
-			{TemplateName: "query", RawName: "query", PropName: "Query", Style: "simple"},
-			{TemplateName: "headers", RawName: "headers", PropName: "Headers", Style: "simple"},
-			{TemplateName: "body", RawName: "body", PropName: "Body", Style: "simple"},
-			{TemplateName: "path", RawName: "path", PropName: "Path", Style: "simple"},
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			_, plan, ds := Plan(tc.path, tc.parameters, false, false, diag.SourcePos{})
-			if len(ds) != 0 || plan.PathWrapperProp != tc.wrapper || !reflect.DeepEqual(plan.PathParams, tc.want) {
-				t.Fatalf("plan: %+v, diagnostics: %v", plan, ds)
-			}
-		})
-	}
-	_, plan, ds := Plan("/{id}/{+invalid}", nil, false, false, diag.SourcePos{})
-	if len(ds) != 1 || len(plan.PathParams) != 0 {
-		t.Fatalf("invalid template synthesized parameters: %+v, %v", plan, ds)
-	}
-}
-func TestStylesAndClosure(t *testing.T) {
-	in := []Parameter{{Name: "path", In: "path", Style: "simple", Shape: Object}, {Name: "label", In: "path", Style: "label"}, {Name: "matrix", In: "path", Style: "matrix"}, {Name: "head", In: "header", Shape: Array, Required: true, Nullable: true}}
-	for _, style := range []string{"form", "spaceDelimited", "pipeDelimited", "deepObject", "json"} {
-		p := Parameter{Name: style, In: "query", Style: style, Shape: Object, Required: true}
-		if style == "json" {
-			p.Style = ""
-			p.MediaType = "application/json"
-		}
-		in = append(in, p)
-	}
-	_, p, ds := Plan("/{path}/{label}/{matrix}", in, true, true, diag.SourcePos{})
-	if len(ds) > 0 || p.PathWrapperProp != "Path" || !p.HeadersRequired || !p.QueryRequired || !p.BodyRequired || !p.NeedsCustomQuery {
-		t.Fatalf("%+v %v", p, ds)
-	}
-	closure := ResolveHelperClosure(CollectBundleHelpers([]*BuilderPlan{p}))
-	if len(closure) != 11 {
-		t.Fatalf("closure %+v", closure)
-	}
-	seen := map[HelperID]bool{}
-	for _, h := range closure {
-		for _, dep := range h.Dependencies {
-			if !seen[dep] {
-				t.Fatalf("%s before %s", h.ID, dep)
-			}
-		}
-		seen[h.ID] = true
-	}
-	ids := CollectBundleHelpers([]*BuilderPlan{p, p})
-	if !reflect.DeepEqual(closure, ResolveHelperClosure(ids)) {
-		t.Fatal("duplicate or nondeterministic helpers")
-	}
-	for _, where := range []string{"path", "header", "query"} {
-		_, p, ds := Plan("/{x}", []Parameter{{Name: "x", In: where, MediaType: "application/json"}}, false, false, diag.SourcePos{})
-		if len(ds) > 0 {
-			t.Fatal(ds)
-		}
-		switch where {
-		case "path":
-			if !p.PathParams[0].IsJSONContent {
-				t.Fatal(p)
-			}
-		case "header":
-			if !p.Headers[0].IsJSONContent {
-				t.Fatal(p)
-			}
-		case "query":
-			if !p.QueryFields[0].IsJSONContent {
-				t.Fatal(p)
-			}
+	for input, want := range map[string]string{"order_id": "orderId", "123": "n123", "": "value"} {
+		if got := TemplateName(input); got != want {
+			t.Errorf("TemplateName(%q): %s", input, got)
 		}
 	}
-}
-func TestUnsupportedAndQueryString(t *testing.T) {
-	for _, tc := range []struct {
-		media    string
-		query    bool
-		accepted bool
-	}{{"application/x-www-form-urlencoded", false, true}, {"application/json", false, false}, {"application/x-www-form-urlencoded", true, false}} {
-		in := []Parameter{{Name: "filter", In: "querystring", MediaType: tc.media, Required: true, Description: "filter"}, {Name: "session", In: "cookie"}}
-		if tc.query {
-			in = append(in, Parameter{Name: "q", In: "query"})
-		}
-		_, p, ds := Plan("/", in, false, false, diag.SourcePos{})
-		if (p.QueryString != nil) != tc.accepted {
-			t.Fatalf("%+v %+v", tc, p)
-		}
-		found := false
-		for _, d := range ds {
-			if d.Code == diag.CLI_UNSUPPORTED_QUERYSTRING_PARAM {
-				found = true
-			}
-		}
-		if found == tc.accepted {
-			t.Fatal(ds)
-		}
-		if !strings.Contains(ds[len(ds)-1].String(), "COOKIE") {
-			t.Fatal(ds)
+	for input, want := range map[string]string{"order_id": "order-id", "HTTP_api": "http-api", "": "shared"} {
+		if got := KebabName(input, "shared"); got != want {
+			t.Errorf("KebabName(%q): %s", input, got)
 		}
 	}
 }
 
-func TestLegacyTabDelimiter(t *testing.T) {
-	_, p, ds := Plan("/", []Parameter{{Name: "q", In: "query", Style: "tabDelimited", Shape: Array}}, false, false, diag.SourcePos{})
-	if len(ds) > 0 || p.QueryFields[0].Delimiter != "\t" {
-		t.Fatal(p, ds)
+func TestModernPlanAndGlobalDeduplication(t *testing.T) {
+	_, p, ds := Plan("/{id}", []Parameter{
+		{Name: "id", In: "path", Shape: Scalar},
+		{Name: "q", In: "query", Shape: Scalar},
+		{Name: "tags", In: "query", Shape: Array, Required: true},
+		{Name: "Accept", In: "header", Shape: Scalar, Required: true},
+		{Name: "body", In: "query", Shape: Scalar},
+		{Name: "q", In: "header", Shape: Scalar},
+	}, true, diag.SourcePos{})
+	if len(ds) > 0 {
+		t.Fatalf("%+v %v", p, ds)
 	}
-	closure := ResolveHelperClosure(CollectBundleHelpers([]*BuilderPlan{p}))
-	if len(closure) != 2 || closure[1].ID != HelperAppendDelimited {
-		t.Fatal(closure)
+	wantPath := []PathParamPlan{{TemplateName: "id", RawName: "id", PropName: "ID"}}
+	wantQuery := []QueryFieldPlan{
+		{PropName: "Q", WireName: "q"},
+		{PropName: "Tags", WireName: "tags", Required: true},
+		{PropName: "Body2", WireName: "body"},
+	}
+	wantHeaders := []HeaderParamPlan{
+		{PropName: "Accept", WireName: "Accept", Required: true},
+		{PropName: "Q2", WireName: "q"},
+	}
+	if !reflect.DeepEqual(p.PathParams, wantPath) || !reflect.DeepEqual(p.QueryFields, wantQuery) || !reflect.DeepEqual(p.Headers, wantHeaders) {
+		t.Fatalf("plan = %+v", p)
+	}
+}
+
+func TestImplicitPathParameters(t *testing.T) {
+	for _, tc := range []struct {
+		name, path string
+		parameters []Parameter
+		want       []PathParamPlan
+		wantWarn   diag.Code
+	}{
+		{name: "undeclared", path: "/orders/{order_id}", want: []PathParamPlan{{TemplateName: "orderId", RawName: "order_id", PropName: "OrderID"}}},
+		{name: "repeated", path: "/{id}/{id}", want: []PathParamPlan{{TemplateName: "id", RawName: "id", PropName: "ID"}}},
+		{name: "query is not path", path: "/{id}", parameters: []Parameter{{Name: "id", In: "query", Shape: Scalar}}, want: []PathParamPlan{{TemplateName: "id", RawName: "id", PropName: "ID2"}}},
+		{name: "label fallback", path: "/{id}/{id}", parameters: []Parameter{{Name: "id", In: "path", Style: "label", Shape: Scalar}}, want: []PathParamPlan{{TemplateName: "id", RawName: "id", PropName: "ID", FallbackString: true}}, wantWarn: diag.CLI_UNSUPPORTED_PARAM_STYLE},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, plan, ds := Plan(tc.path, tc.parameters, false, diag.SourcePos{})
+			if tc.wantWarn == "" && len(ds) != 0 {
+				t.Fatalf("unexpected diagnostics: %v", ds)
+			}
+			if tc.wantWarn != "" && (len(ds) != 1 || ds[0].Code != tc.wantWarn) {
+				t.Fatalf("diagnostics = %v, want %s", ds, tc.wantWarn)
+			}
+			if !reflect.DeepEqual(plan.PathParams, tc.want) {
+				t.Fatalf("plan: %+v", plan)
+			}
+		})
+	}
+	_, plan, ds := Plan("/{id}/{+invalid}", nil, false, diag.SourcePos{})
+	if len(ds) != 1 || len(plan.PathParams) != 0 {
+		t.Fatalf("invalid template synthesized parameters: %+v, %v", plan, ds)
+	}
+}
+
+func TestLegacyStylesAndLocationsEmitWarnings(t *testing.T) {
+	explodeFalse := false
+	for _, tc := range []struct {
+		name     string
+		param    Parameter
+		wantCode diag.Code
+		wantPath bool
+	}{
+		{name: "cookie", param: Parameter{Name: "session", In: "cookie"}, wantCode: diag.CLI_UNSUPPORTED_COOKIE_PARAM},
+		{name: "querystring", param: Parameter{Name: "filter", In: "querystring", MediaType: "application/x-www-form-urlencoded"}, wantCode: diag.CLI_UNSUPPORTED_QUERYSTRING_PARAM},
+		{name: "pathLabel", param: Parameter{Name: "id", In: "path", Style: "label", Shape: Array}, wantCode: diag.CLI_UNSUPPORTED_PARAM_STYLE, wantPath: true},
+		{name: "pathMatrix", param: Parameter{Name: "id", In: "path", Style: "matrix", Shape: Object}, wantCode: diag.CLI_UNSUPPORTED_PARAM_STYLE, wantPath: true},
+		{name: "pathJSON", param: Parameter{Name: "id", In: "path", MediaType: "application/json", Shape: Object}, wantCode: diag.CLI_UNSUPPORTED_PARAM_STYLE, wantPath: true},
+		{name: "queryPipe", param: Parameter{Name: "q", In: "query", Style: "pipeDelimited", Shape: Array}, wantCode: diag.CLI_UNSUPPORTED_PARAM_STYLE},
+		{name: "querySpace", param: Parameter{Name: "q", In: "query", Style: "spaceDelimited", Shape: Array}, wantCode: diag.CLI_UNSUPPORTED_PARAM_STYLE},
+		{name: "queryDeep", param: Parameter{Name: "q", In: "query", Style: "deepObject", Shape: Object}, wantCode: diag.CLI_UNSUPPORTED_PARAM_STYLE},
+		{name: "queryExplodeFalse", param: Parameter{Name: "q", In: "query", Shape: Array, Explode: &explodeFalse}, wantCode: diag.CLI_UNSUPPORTED_PARAM_STYLE},
+		{name: "queryObject", param: Parameter{Name: "q", In: "query", Shape: Object}, wantCode: diag.CLI_UNSUPPORTED_PARAM_STYLE},
+		{name: "queryJSON", param: Parameter{Name: "q", In: "query", MediaType: "application/json", Shape: Object}, wantCode: diag.CLI_UNSUPPORTED_PARAM_STYLE},
+		{name: "headerStyle", param: Parameter{Name: "X", In: "header", Style: "form", Shape: Scalar}, wantCode: diag.CLI_UNSUPPORTED_PARAM_STYLE},
+		{name: "headerObject", param: Parameter{Name: "X", In: "header", Shape: Object}, wantCode: diag.CLI_UNSUPPORTED_PARAM_STYLE},
+		{name: "headerContent", param: Parameter{Name: "X", In: "header", MediaType: "application/json", Shape: Object}, wantCode: diag.CLI_UNSUPPORTED_PARAM_STYLE},
+		{name: "headerInvalidName", param: Parameter{Name: "Bad Header", In: "header", Shape: Scalar}, wantCode: diag.CLI_OPENAPI_INVALID},
+		{name: "headerEmptyName", param: Parameter{Name: "", In: "header", Shape: Scalar}, wantCode: diag.CLI_OPENAPI_INVALID},
+		{name: "location", param: Parameter{Name: "f", In: "fragment"}, wantCode: diag.CLI_OPENAPI_INVALID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := "/"
+			if tc.param.In == "path" {
+				path = "/{id}"
+			}
+			_, p, ds := Plan(path, []Parameter{tc.param}, false, diag.SourcePos{})
+			if len(ds) != 1 || ds[0].Code != tc.wantCode || !strings.Contains(ds[0].Message, " ") {
+				t.Fatalf("diagnostics = %v, want %s", ds, tc.wantCode)
+			}
+			if tc.wantPath {
+				if len(p.PathParams) != 1 || !p.PathParams[0].FallbackString {
+					t.Fatalf("expected fallback string path param: %+v", p.PathParams)
+				}
+			} else if len(p.PathParams) != 0 || len(p.Headers) != 0 || len(p.QueryFields) != 0 {
+				t.Fatalf("unsupported parameter leaked into plan: %+v", p)
+			}
+		})
 	}
 }

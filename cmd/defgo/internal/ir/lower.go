@@ -3,11 +3,12 @@ package ir
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
-	"github.com/defjs/defgo/cmd/defgo/internal/diag"
-	"github.com/defjs/defgo/cmd/defgo/internal/loader"
-	"github.com/defjs/defgo/cmd/defgo/internal/params"
+	"github.com/ecospec/defgo/cmd/defgo/internal/diag"
+	"github.com/ecospec/defgo/cmd/defgo/internal/loader"
+	"github.com/ecospec/defgo/cmd/defgo/internal/params"
 )
 
 // Lower runs operations first, then otherwise unreferenced components. Input
@@ -44,17 +45,6 @@ func Lower(spec *loader.Spec, options LoweringOptions) (*Bundle, []diag.Diagnost
 		}
 	}
 	l.analyze()
-	plans := []*params.BuilderPlan{}
-	for _, op := range l.bundle.Operations {
-		plans = append(plans, op.BuilderPlan)
-	}
-	helpers := params.CollectBundleHelpers(plans)
-	for _, op := range l.bundle.Operations {
-		if op.BuilderPlan.QueryString != nil || op.BodyMediaType == "application/x-www-form-urlencoded" {
-			helpers = append(helpers, params.HelperAppendFormQuery)
-		}
-	}
-	l.bundle.UtilClosure = params.ResolveHelperClosure(helpers)
 	return l.bundle, l.diagnostics
 }
 func (l *lowering) warn(code diag.Code, message, location string, pos diag.SourcePos) {
@@ -104,86 +94,100 @@ func (l *lowering) operation(path loader.Path, source loader.Operation) {
 		}
 		inputs = append(inputs, params.Parameter{Name: p.Name, In: p.In, Style: p.Style, MediaType: media, Description: p.Description, Required: p.Required, Nullable: nullable, Explode: p.Explode, Shape: shape, Pos: p.Pos})
 	}
-	converted, plan, ds := params.Plan(path.Path, inputs, body != nil, body != nil && body.Required, source.Pos)
+	converted, plan, ds := params.Plan(path.Path, inputs, body != nil, source.Pos)
 	l.diagnostics = append(l.diagnostics, ds...)
 	if converted == "" && path.Path != "" {
 		return
 	}
 	op.PathTemplate, op.BuilderPlan = converted, plan
+	usedMerged := make([]bool, len(merged))
+	takeParam := func(in, wireName string) (loader.Parameter, bool) {
+		for i, lp := range merged {
+			if !usedMerged[i] && lp.In == in && lp.Name == wireName {
+				usedMerged[i] = true
+				return lp, true
+			}
+		}
+		return loader.Parameter{}, false
+	}
+	inputFields := []ObjectField{}
 	for _, p := range plan.PathParams {
-		if !slices.ContainsFunc(merged, func(v loader.Parameter) bool { return v.In == "path" && v.Name == p.RawName }) {
-			merged = append(merged, loader.Parameter{Name: p.RawName, In: "path", Style: "simple", Required: true, Schema: &loader.Schema{Types: []string{"string"}}, Pos: source.Pos})
+		lp, has := takeParam("path", p.RawName)
+		var s *loader.Schema
+		if !p.FallbackString && has {
+			s, _ = parameterSchema(lp)
 		}
+		if s == nil {
+			s = &loader.Schema{Types: []string{"string"}}
+		}
+		r := l.schema(s, name+p.PropName, group)
+		if gt := r.GoType(); gt == "jsontext.Value" || gt == "[]byte" {
+			l.warn(diag.CLI_UNSUPPORTED_PARAM_STYLE, "unsupported path parameter schema type "+gt+" mapped to string", lp.In+" "+lp.Name, lp.Pos)
+			r = l.schema(&loader.Schema{Types: []string{"string"}}, name+p.PropName, group)
+		}
+		op.Parameters = append(op.Parameters, Parameter{Name: p.RawName, In: "path", PropName: p.PropName, Schema: r, Required: true})
+		inputFields = append(inputFields, ObjectField{
+			GoName:      p.PropName,
+			WireName:    p.RawName,
+			BindingTag:  wireBindingTag("path", p.TemplateName, true),
+			Schema:      r,
+			Required:    true,
+			Nullability: FieldRequiredValue,
+			Description: lp.Description,
+		})
 	}
-	input := &loader.Schema{Types: []string{"object"}}
-	pathInput, queryInput, headerInput := &loader.Schema{Types: []string{"object"}}, &loader.Schema{Types: []string{"object"}}, &loader.Schema{Types: []string{"object"}}
-	for _, p := range merged {
-		prop := ""
-		switch p.In {
-		case "path":
-			for _, v := range plan.PathParams {
-				if v.RawName == p.Name {
-					prop = v.PropName
-				}
-			}
-		case "query":
-			for _, v := range plan.QueryFields {
-				if v.WireName == p.Name {
-					prop = v.PropName
-				}
-			}
-		case "header":
-			for _, v := range plan.Headers {
-				if v.WireName == p.Name {
-					prop = v.PropName
-				}
-			}
-		case "querystring":
-			if plan.QueryString != nil && plan.QueryString.PropName == params.GoName(p.Name) {
-				prop = plan.QueryString.PropName
-			}
-		}
-		if prop == "" {
-			continue
-		}
-		s, _ := parameterSchema(p)
+	addWireParam := func(loc, prop, wireName string, required bool) {
+		lp, _ := takeParam(loc, wireName)
+		s, _ := parameterSchema(lp)
 		r := l.schema(s, name+prop, group)
-		op.Parameters = append(op.Parameters, Parameter{Name: p.Name, In: p.In, PropName: prop, Schema: r, Required: p.Required})
-		switch p.In {
-		case "path":
-			addProperty(pathInput, prop, s, true)
-		case "query":
-			addProperty(queryInput, prop, s, p.Required)
-		case "header":
-			addProperty(headerInput, prop, s, p.Required)
-		case "querystring":
-			addProperty(input, "Query", s, p.Required)
+		if gt := r.GoType(); gt == "jsontext.Value" || gt == "[]byte" {
+			l.warn(diag.CLI_UNSUPPORTED_PARAM_STYLE, "unsupported "+loc+" parameter type "+gt+" omitted", lp.In+" "+lp.Name, lp.Pos)
+			return
 		}
+		op.Parameters = append(op.Parameters, Parameter{Name: wireName, In: loc, PropName: prop, Schema: r, Required: required})
+		inputFields = append(inputFields, ObjectField{
+			GoName:      prop,
+			WireName:    wireName,
+			BindingTag:  wireBindingTag(loc, wireName, required),
+			Schema:      r,
+			Required:    required,
+			Nullable:    r.Nullable,
+			Nullability: FieldNullability(required, r.Nullable),
+			Description: lp.Description,
+		})
 	}
-	if len(pathInput.Properties) > 0 {
-		if plan.PathWrapperProp != "" {
-			addProperty(input, "Path", pathInput, true)
-		} else {
-			input.Properties = append(input.Properties, pathInput.Properties...)
-			input.Required = append(input.Required, pathInput.Required...)
-		}
+	for _, p := range plan.QueryFields {
+		addWireParam("query", p.PropName, p.WireName, p.Required)
 	}
-	if len(queryInput.Properties) > 0 {
-		addProperty(input, "Query", queryInput, plan.QueryRequired)
-	}
-	if len(headerInput.Properties) > 0 {
-		addProperty(input, "Headers", headerInput, plan.HeadersRequired)
+	for _, p := range plan.Headers {
+		addWireParam("header", p.PropName, p.WireName, p.Required)
 	}
 	if body != nil {
 		s, media := preferredSchema(body.Content)
 		op.BodyMediaType = media
 		r := l.schema(s, name+"Body", group)
 		op.BodySchema = &r
-		addProperty(input, "Body", s, body.Required)
+		inputFields = append(inputFields, ObjectField{
+			GoName:      "Body",
+			WireName:    "Body",
+			BindingTag:  wireBindingTag("body", bodyBindingMode(media), body.Required),
+			Schema:      r,
+			Required:    body.Required,
+			Nullable:    r.Nullable,
+			Nullability: FieldNullability(body.Required, r.Nullable),
+			Description: body.Description,
+		})
 	}
-	if len(input.Properties) > 0 {
-		r := l.schema(input, name+"Input", group)
-		op.InputSchema = &r
+	if len(inputFields) > 0 {
+		decl := &SchemaDecl{
+			Name:    l.unique(name + "Input"),
+			FileKey: group,
+			Kind:    KindObject,
+			Object:  &ObjectSchema{Fields: inputFields},
+		}
+		l.bundle.Schemas = append(l.bundle.Schemas, decl)
+		ref := SchemaRef{Decl: decl}
+		op.InputSchema = &ref
 	}
 	success, errorsSchemas := []*loader.Schema{}, []*loader.Schema{}
 	bodyStatuses, emptyStatuses := []string{}, []string{}
@@ -261,12 +265,6 @@ func preferredSchema(content []loader.MediaType) (*loader.Schema, string) {
 	}
 	return nil, ""
 }
-func addProperty(object *loader.Schema, name string, s *loader.Schema, required bool) {
-	object.Properties = append(object.Properties, loader.Property{Name: name, Schema: s})
-	if required {
-		object.Required = append(object.Required, name)
-	}
-}
 func appendUniqueSchema(list []*loader.Schema, s *loader.Schema) []*loader.Schema {
 	for _, v := range list {
 		if v == s || (v.Ref != "" && v.Ref == s.Ref) {
@@ -323,34 +321,75 @@ func (l *lowering) sse(s *loader.Schema, name, file string) *SSEOperation {
 	}
 	return out
 }
+func wireBindingTag(kind, name string, required bool) string {
+	options := ""
+	if kind != "path" && !required {
+		options = ",omitzero"
+	}
+	return kind + ":" + strconv.Quote(name+options)
+}
 
-// A nullable or polymorphic parameter still needs its aggregate serializer.
+func bodyBindingMode(mediaType string) string {
+	media, _, _ := strings.Cut(mediaType, ";")
+	switch strings.TrimSpace(strings.ToLower(media)) {
+	case "application/x-www-form-urlencoded":
+		return "form"
+	case "multipart/form-data":
+		return "multipart"
+	case "text/plain", "application/octet-stream":
+		return "raw"
+	default:
+		return "json"
+	}
+}
+
+// Non-scalar, complex, or ambiguous parameter schemas are flagged so Plan can
+// fall back path params to string or omit unsupported query/header params.
 func parameterShape(s *loader.Schema, seen map[*loader.Schema]bool) params.Shape {
 	if s == nil {
-		return params.Scalar
+		return params.Object
 	}
 	s = s.Resolved()
 	if seen[s] {
 		return params.Object
 	}
 	seen[s] = true
-	if slices.Contains(s.Types, "object") || len(s.Properties) > 0 || s.AdditionalProperties != nil || len(s.AllOf) > 0 {
+	if slices.Contains(s.Types, "object") || len(s.Properties) > 0 || s.AdditionalProperties != nil || len(s.AllOf) > 0 || s.Format == "binary" || s.Format == "byte" {
 		return params.Object
 	}
-	shape := params.Scalar
-	if slices.Contains(s.Types, "array") {
-		shape = params.Array
+	types := []string{}
+	for _, t := range s.Types {
+		if t != "null" {
+			types = append(types, t)
+		}
+	}
+	if len(types) > 1 {
+		return params.Object
 	}
 	for _, members := range [][]*loader.Schema{s.OneOf, s.AnyOf} {
-		for _, member := range members {
-			child := parameterShape(member, seen)
-			if child == params.Object {
-				return child
+		if len(members) > 0 {
+			var nonnull []*loader.Schema
+			for _, m := range members {
+				if !nullOnly(m) {
+					nonnull = append(nonnull, m)
+				}
 			}
-			if child == params.Array {
-				shape = child
+			if len(nonnull) > 1 {
+				return params.Object
+			}
+			if len(nonnull) == 1 {
+				return parameterShape(nonnull[0], seen)
 			}
 		}
 	}
-	return shape
+	if slices.Contains(types, "array") {
+		if s.Items == nil || parameterShape(s.Items, seen) != params.Scalar {
+			return params.Object
+		}
+		return params.Array
+	}
+	if len(types) == 0 && len(s.Enum) == 0 && !s.HasConst {
+		return params.Object
+	}
+	return params.Scalar
 }

@@ -2,8 +2,7 @@ package sdk
 
 import (
 	"bytes"
-	"github.com/defjs/defgo"
-	"github.com/defjs/defgo/defgotest"
+	"github.com/ecospec/defgo/defgotest"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -15,13 +14,13 @@ import (
 func TestPetstore(t *testing.T) {
 	transport := defgotest.NewMockTransport(defgotest.JSONResponse(200, map[string]any{"id": int64(9)}))
 	client := transport.NewClient()
-	in := CreatePetInput{PetID: 9, Body: Pet{ID: 9}, Query: &CreatePetInputQuery{Tags: new([]string{"a", "b"}), Ids: new([]int64{1, 2})}}
+	in := CreatePetInput{PetID: 9, Body: Pet{ID: 9}, Ids: new([]int64{1, 2})}
 	pet, err := CreatePet.Do(t.Context(), client, in)
 	if err != nil || pet.ID != 9 {
 		t.Fatal(pet, err)
 	}
 	req, _ := transport.Last()
-	if req.Path != "/pets/9" || req.Query.Get("tags") != "a|b" || strings.Join(req.Query["ids"], ",") != "1,2" {
+	if req.Path != "/pets/9" || req.Query.Has("tags") || strings.Join(req.Query["ids"], ",") != "1,2" {
 		t.Fatal(req)
 	}
 	var body Pet
@@ -68,5 +67,4 @@ func TestPetstore(t *testing.T) {
 		t.Fatal("custom")
 	}
 	_ = http.MethodPost
-	_ = defgo.NoBody{}
 }

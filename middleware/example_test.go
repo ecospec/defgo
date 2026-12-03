@@ -6,24 +6,22 @@ import (
 	jsonv2 "encoding/json/v2"
 	"fmt"
 	"log/slog"
-	"net/http"
-	"net/url"
 	"strings"
 
-	"github.com/defjs/defgo"
-	"github.com/defjs/defgo/defgotest"
-	"github.com/defjs/defgo/middleware"
+	"github.com/ecospec/defgo"
+	"github.com/ecospec/defgo/defgotest"
+	"github.com/ecospec/defgo/middleware"
 )
 
-func ExampleSlogOperation() {
+func ExampleSlog() {
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
 	client := defgotest.NewClient(defgotest.TextResponse(200, "ok"),
-		defgo.WithInterceptors(middleware.SlogOperation(logger)))
-	op := defgo.GET0[string, string]("feed", defgo.QuerySpec0[string, string]{
-		Path: "/feed", Meta: map[string]any{"token": "private-token", "team": "orders"},
-	})
-	out, err := op.Do(context.Background(), client)
+		defgo.WithMiddleware(middleware.Slog(logger)))
+	op := defgo.GET[struct{}, string]("/feed",
+		defgo.WithMeta(map[string]any{"name": "feed", "token": "private-token", "team": "orders"}),
+	)
+	out, err := op.Do(context.Background(), client, struct{}{})
 	if err != nil {
 		panic(err)
 	}
@@ -44,20 +42,22 @@ func ExampleSlogOperation() {
 	// secret absent: true
 }
 
-func ExampleHTTPTraceInterceptor() {
+func ExampleHTTPTrace() {
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
 	transport := defgotest.NewMockTransport(defgotest.TextResponse(200, "ok"))
-	client := transport.NewClient(defgo.WithInterceptors(middleware.HTTPTraceInterceptor(logger)))
-	op := defgo.GET0[string, string]("feed", defgo.QuerySpec0[string, string]{
-		Path: "/feed", Builder: func() (defgo.QueryPlacement, error) {
-			return defgo.QueryPlacement{
-				Query:   url.Values{"token": {"private-token"}, "page": {"2"}},
-				Headers: http.Header{"Authorization": {"Bearer private-header"}},
-			}, nil
-		},
-	})
-	if _, err := op.Do(context.Background(), client); err != nil {
+	client := transport.NewClient(defgo.WithAttemptMiddleware(middleware.HTTPTrace(logger)))
+	type feedIn struct {
+		Token string `query:"token"`
+		Page  int    `query:"page"`
+		Auth  string `header:"Authorization"`
+	}
+	op := defgo.GET[feedIn, string]("/feed", defgo.WithMeta(map[string]any{"name": "feed"}))
+	if _, err := op.Do(context.Background(), client, feedIn{
+		Token: "private-token",
+		Page:  2,
+		Auth:  "Bearer private-header",
+	}); err != nil {
 		panic(err)
 	}
 	var record struct {

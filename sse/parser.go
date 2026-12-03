@@ -3,16 +3,18 @@ package sse
 import (
 	"bufio"
 	"bytes"
+	"fmt"
 	"io"
 	"math"
 	"strings"
 	"time"
 
-	"github.com/defjs/defgo"
+	"github.com/ecospec/defgo"
 )
 
-const DefaultMaxBufferSize = 64 * 1024
+const defaultMaxBufferSize = 64 * 1024
 
+// RawEvent is a parsed SSE event before decoding by an EventMux.
 type RawEvent struct {
 	ID       string
 	Event    string
@@ -21,8 +23,8 @@ type RawEvent struct {
 	HasRetry bool
 }
 
-// Reader parses one SSE connection. It is consumed by a single goroutine.
-type Reader struct {
+// reader parses one SSE connection. It is consumed by a single goroutine.
+type reader struct {
 	onID                     func(string)
 	input                    *bufio.Reader
 	max                      int
@@ -36,20 +38,20 @@ type Reader struct {
 	terminal                 error
 }
 
-func NewReader(r io.Reader, maxBufferSize int) *Reader {
+func newReader(r io.Reader, maxBufferSize int) *reader {
 	if maxBufferSize <= 0 {
-		maxBufferSize = DefaultMaxBufferSize
+		maxBufferSize = defaultMaxBufferSize
 	}
-	return &Reader{input: bufio.NewReader(r), max: maxBufferSize, first: true}
+	return &reader{input: bufio.NewReader(r), max: maxBufferSize, first: true}
 }
 
-func (r *Reader) LastEventID() string { return r.lastID }
+func (r *reader) lastEventID() string { return r.lastID }
 
 func bufferFault() error {
-	return defgo.NewFault(defgo.FaultCapBufferExceeded, "SSE buffer limit exceeded", nil)
+	return fmt.Errorf("%w: SSE buffer limit exceeded", defgo.ErrBodyTooLarge)
 }
 
-func (r *Reader) line() (string, error) {
+func (r *reader) line() (string, error) {
 	var line []byte
 	for {
 		b, err := r.input.ReadByte()
@@ -77,7 +79,7 @@ func (r *Reader) line() (string, error) {
 	}
 }
 
-func (r *Reader) Next() (RawEvent, error) {
+func (r *reader) next() (RawEvent, error) {
 	for {
 		if r.terminal != nil {
 			return RawEvent{}, r.terminal

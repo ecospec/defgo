@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+
+RACE="${RACE--race}"
+run_all=false
+if [ "${DEFGO_HOOK_ALL:-0}" = "1" ]; then
+  run_all=true
+fi
+for arg in "$@"; do
+  case "$arg" in
+    --all) run_all=true ;;
+    *)
+      echo "Usage: $0 [--all]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+
+all_modules=(. ext/otel cmd/defgo test/bench)
+
+echo "==> pre-commit: checking gofmt -s"
+unformatted=$(gofmt -s -l .)
+if [ -n "$unformatted" ]; then
+  printf 'Files requiring gofmt -s:\n%s\nRun: gofmt -s -w .\n' "$unformatted" >&2
+  exit 1
+fi
+
+echo "==> pre-commit: checking zero external root dependencies"
+root_mods=$(go list -m all)
+if [ "$root_mods" != "github.com/ecospec/defgo" ]; then
+  printf 'Unexpected root module dependencies:\n%s\n' "$root_mods" >&2
+  exit 1
+fi
+
+echo "==> pre-commit: scanning design red lines"
+if grep -RnE --include='*.go' '"encoding/json"([^/]|$)|json:",format:|,format:|\bOpt\[|DiscriminatedRegistry|defgo/concurrent|\bt\.Skip' .; then
+  echo 'Red-line matches found' >&2
+  exit 1
+else
+  test "$?" -eq 1
+fi
+
+echo "==> pre-commit: scanning forbidden Go-source tests"
+go_src_tests=$(grep -RnE --include='*_test.go' --exclude-dir=.git '"go/(ast|build|format|parser|token|types)"|exec\.Command(Context)?\([^)]*"go"|os\.(Read|Write)File\([^)]*\.go"|go tool ' . || [ "$?" -eq 1 ])
+go_src_tests=$(printf '%s\n' "$go_src_tests" | grep -vE '^\./cmd/defgo/(e2e_test\.go|main_test\.go|internal/(emitter|fssync)/)' | grep -v '^$' || true)
+if [ -n "$go_src_tests" ]; then
+  printf '%s\n' "$go_src_tests" >&2
+  echo 'Forbidden Go-source-code testing found in non-codegen tests' >&2
+  exit 1
+fi
+
+echo "==> pre-commit: enforcing 1:1 test files"
+missing_tests=""
+while IFS= read -r src; do
+  [ -z "$src" ] && continue
+  base=$(basename "$src")
+  case "$base" in
+    *_test.go|doc.go|*_gen.go) continue ;;
+  esac
+  test_file="${src%.go}_test.go"
+  if [ ! -f "$test_file" ]; then
+    missing_tests="${missing_tests}${src} (missing ${test_file})"$'\n'
+  fi
+done < <(find . -name '*.go' -not -path './.git/*' | sort)
+if [ -n "$missing_tests" ]; then
+  printf 'Missing matching *_test.go files:\n%s' "$missing_tests" >&2
+  exit 1
+fi
+
+impacted=()
+add_module() {
+  local target=$1
+  if [ "${#impacted[@]}" -gt 0 ]; then
+    local existing
+    for existing in "${impacted[@]}"; do
+      if [ "$existing" = "$target" ]; then
+        return 0
+      fi
+    done
+  fi
+  impacted+=("$target")
+}
+
+add_all_modules() {
+  local m
+  for m in "${all_modules[@]}"; do
+    add_module "$m"
+  done
+}
+
+if "$run_all"; then
+  add_all_modules
+else
+  relevant=false
+  while IFS= read -r path; do
+    [ -z "$path" ] && continue
+    case "$path" in
+      *.go|go.mod|go.sum|.github/workflows/ci.yml|.githooks/*)
+        relevant=true
+        ;;
+      *)
+        continue
+        ;;
+    esac
+    case "$path" in
+      ext/otel/*)
+        add_module ext/otel
+        ;;
+      cmd/defgo/*)
+        add_module cmd/defgo
+        ;;
+      test/bench/*)
+        add_module test/bench
+        ;;
+      .github/workflows/ci.yml|.githooks/*|go.mod)
+        add_all_modules
+        ;;
+      balancer/*|defgotest/*|middleware/*)
+        for m in . ext/otel test/bench; do
+          add_module "$m"
+        done
+        ;;
+      internal/wire/*|sse/*|ws/*|*.go)
+        add_all_modules
+        ;;
+      *)
+        add_all_modules
+        ;;
+    esac
+  done < <(git diff --cached --name-only)
+
+  if ! "$relevant"; then
+    echo "==> pre-commit: fast fmt and guardrails passed (no Go/module/CI files staged)"
+    exit 0
+  fi
+fi
+
+echo "==> pre-commit: vetting and linting all 4 modules"
+for module in "${all_modules[@]}"; do
+  (
+    cd "$module"
+    go vet ./...
+    fix_status=0
+    diff_out=$(go fix -embedlit=false -stditerators=false -diff ./... 2>&1) || fix_status=$?
+    if [ "$fix_status" -ne 0 ] || [ -n "$diff_out" ]; then
+      printf '%s\n' "$diff_out" >&2
+      echo "FAIL: go fix lint check failed in $module (hint: run go fix -embedlit=false -stditerators=false ./...)" >&2
+      exit 1
+    fi
+  )
+done
+
+echo "==> pre-commit: testing impacted modules (${impacted[*]})"
+for module in "${impacted[@]}"; do
+  (
+    cd "$module"
+    echo "Testing module: $module"
+    test_status=0
+    # RACE intentionally splits into flags; an explicit empty value disables it.
+    go test -json -count=1 $RACE ./... > "$tmpdir/test.json" 2>&1 || test_status=$?
+    skip_status=0
+    grep -E '^\{"Time":"[^"]*","Action":"skip"' "$tmpdir/test.json" > /dev/null || skip_status=$?
+    if [ "$test_status" -ne 0 ] || [ "$skip_status" -ne 1 ]; then
+      cat "$tmpdir/test.json"
+      echo "FAIL: $module (go test exit=$test_status, skip scan exit=$skip_status; expected 0 and 1)" >&2
+      exit 1
+    fi
+  )
+done
+
+echo "==> pre-commit: all checks passed"

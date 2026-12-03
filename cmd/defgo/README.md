@@ -1,85 +1,77 @@
-# M3.1 OpenAPI front end
+# `defgo` CLI (`github.com/ecospec/defgo/cmd/defgo`)
 
-This isolated Go 1.27 module implements loading and lowering; it does not yet
-contain the M3.2 Go source emitter or a command-line executable. Always run Go
-commands here with `GOWORK=off`; the parent workspace intentionally excludes it.
+Generate typed Go 1.27 SDKs from Swagger 2.0 and OpenAPI 3.0–3.2. The standalone
+CLI keeps its OpenAPI and YAML parsing dependencies in a separate module and
+builds without `github.com/ecospec/defgo`. Generated SDKs use the `defgo` runtime.
 
-```go
-spec, diagnostics := loader.Load(ctx, loader.LoadOptions{Input: "openapi.yaml"})
-// A nil spec means loading failed. Diagnostics include source positions.
-bundle, diagnostics := ir.Lower(spec, ir.LoweringOptions{StrictRequired: true})
+## Installation
+
+```sh
+go install github.com/ecospec/defgo/cmd/defgo@latest
 ```
 
-The package dependency direction is `ir -> loader, params, scc`, with `diag`
-shared by loader, params and ir. Parameter planning takes a small independent
-input contract. No package depends on the parent defgo runtime; runtime type
-names such as `defgo.Patch[T]` are metadata for the future emitter.
+To record the tool in your project's `go.mod`, run the following from your project.
 
-## libopenapi v0.45.1 decisions
+```sh
+go get -tool github.com/ecospec/defgo/cmd/defgo@latest
+go tool defgo help
+```
 
-- Use `GetSpecInfo()`, `BuildV2Model()` and `BuildV3Model()`. Model builders return
-  one possibly joined error, not an error slice. Only typed circular-reference
-  leaves are tolerated alongside a non-nil model; unrelated joined errors fail.
-- Traverse `orderedmap.FromOldest()` to preserve authored order. `GetOperations()`
-  includes standard methods, 3.2 `Query`, and `AdditionalOperations` in source order.
-- Register component identities before expanding lazy `SchemaProxy` instances.
-  References retain both the authored `Ref` and their target; resolved fields are
-  available directly. Swagger definitions use canonical component-schema IDs.
-  External reference identities are qualified by their source document.
-- A bounded `RolodexFS` supplies local references on demand. Plain `fs.FS` gets
-  wrapped and recursively indexed by this library version; the wrapper also
-  assigns its root index to adapted files. Per-file `NewSchemaIndex` instances
-  preserve external provenance and nested relative-reference context without
-  implementing a separate reference resolver. The library's synthetic Swagger
-  root index is recognized by identity rather than its `root.yaml` filename.
-- HTTP document and reference requests share the injected client and context.
-  Local/remote documents, references and inline input have a per-document byte
-  limit (32 MiB by default). Remote references remain disabled unless requested.
-- `go-yaml.LoadError.Mark` is already one-based. JSON input is checked with
-  `encoding/json/v2` and `jsontext` for precise JSON offsets. YAML positions come
-  from low-level nodes. Constraints are prose metadata, never tag options.
-- Swagger body/form parameters become request content; `consumes` and `produces`
-  inherit per operation. Legacy TSV has no OpenAPI 3 style: its internal
-  `tabDelimited` plan retains a tab delimiter and uses `appendDelimited`.
-- 3.2 SSE prefers `ItemSchema`; earlier versions use `Schema`. Discriminator
-  mappings, component names and inline tag constants provide event names.
+## Commands
 
-## Lowering contract
+```sh
+defgo generate -i openapi.yaml -o ./sdk --pkg sdk
+defgo generate -i openapi.yaml -o ./sdk --pkg sdk --check
+defgo version
+defgo help
+defgo help generate
+```
 
-Operations are visited first, followed by otherwise unused components in `shared`.
-Schema and operation identifiers are collision-safe. Include/exclude filters accept
-operation IDs and exact uppercase `METHOD /path` selectors; exclusion wins.
+`generate` requires an input specification and an output directory. `version`,
+`--version`, and `-version` print the CLI version. `help [command]` shows usage.
+Use `-h` or `--help` for top-level help.
 
-Required/nullable fields carry four explicit states: values, required pointers,
-optional pointers with `omitzero`, and optional `defgo.Patch[T]` with `omitzero`.
-Schema refs and object fields retain nullability separately from declaration kind.
-`StrictRequired` records required wire keys for M3.2; this milestone does not emit
-unmarshal methods. Freeform values retain `jsontext.Value` rather than an empty
-struct. Prefix items, literals, enum raw JSON, intersections, discriminated and
-untagged unions are represented explicitly.
+## Generate options
 
-Tarjan analysis finds recursion in the full graph, then separately checks the
-non-object/direct subgraph for illegal alias cycles. Direct struct fields and
-intersection embeds inside recursive SCCs are promoted; slice/map elements and
-existing pointer boundaries remain indirect. Unsupported alias cycles become
-`jsontext.Value` with diagnostics. Eager order lists dependencies before callers
-once promoted/indirect edges and replaced aliases are removed.
+| Flag | YAML or JSON key | Behavior |
+| --- | --- | --- |
+| `-c`, `--config` | — | Load settings from a YAML or JSON file. |
+| `-i`, `--input` | `input` | Read a YAML or JSON specification from a local file or an `http://` or `https://` URL. |
+| `-o`, `--output` | `output` | Write generated files to this directory. |
+| `--pkg` | `pkg` | Set the generated Go package name (default `sdk`). |
+| `-m`, `--mode` | `mode` | `sync` (default) updates owned files and removes stale owned files. `scaffold` creates missing files and skips existing ones. |
+| `--error-strategy` | `error-strategy` | `union` generates types for documented JSON error payloads. The default is `none`. |
+| `--mixed-2xx` | `mixed-2xx` | When success responses mix bodies and empty responses, `split` emits separate operations and `omit` (default) omits the typed response body. |
+| `--strict-required` | `strict-required` | Reject missing required fields when decoding generated models. |
+| `--check` | `check` | Check for generated-file drift without writing. Drift exits with status 1. |
+| `-h`, `--help` | — | Show generation options. |
+| — | `max-bytes` | Limit the input specification and each referenced document, in bytes (default 32 MiB). |
+| — | `allow-remote-refs` | Allow HTTP(S) `$ref` resolution (default `false`). |
+| — | `include` | Limit generation to the listed operation IDs or `METHOD /path` selectors. |
+| — | `exclude` | Omit listed operation IDs or `METHOD /path` selectors, including those matched by `include`. |
 
-Mixed success responses default to an omitted output. Split mode produces a
-companion `NoContent` operation with disjoint `SuccessStatuses`. Error schemas
-are absent by default and collected from documented JSON errors in union mode.
-Unsupported path templates omit their operation; unsupported cookie/querystring
-parameters are omitted from both plans and input declarations. The parent runtime
-only expands whole path segments, so embedded tokens are diagnosed as unsupported.
+Explicit flags override config values. Relative `input` and `output` paths from
+the config resolve from that file's directory. Paths passed as flags resolve from
+the working directory. The CLI uses a 30-second timeout per HTTP request.
+
+## Package layout
+
+- `main.go` handles command dispatch, flags, and output.
+- `generate.go` loads configuration and coordinates SDK generation.
+- `internal/loader` loads specifications and references with bounded reads and `libopenapi`.
+- `internal/params` plans path, query, and header bindings and reports unsupported parameters.
+- `internal/scc`: Tarjan strongly connected component analysis for recursive schema graphs.
+- `internal/ir`: Lowered intermediate representation and cycle handling.
+- `internal/emitter`: Go 1.27 AST code emitter (`*T` + `omitzero`, `struct{}`, `*defgo.HTTPError`, `jsontext.Value`).
+- `internal/fssync`: Ownership-header sync, stale-file cleanup, and `--check` drift detection.
+- `internal/diag`: Source-located diagnostics.
 
 ## Verification
 
-Tests cover all four specification families, local/remote references, size limits,
-source positions, cancellation, recursive declarations, plans and helper closure.
-Run from this directory:
+Run Go commands inside this module directory to verify it within its isolated module boundary:
 
 ```sh
-GOWORK=off go vet ./...
-GOWORK=off go test -v -race ./...
+go vet ./...
+go fix -embedlit=false -stditerators=false -diff ./...
+go test -count=1 -race -cover ./...
 ```
-

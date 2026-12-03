@@ -34,7 +34,6 @@ type PickFirstOptions struct {
 	Failback time.Duration
 	Shuffle  bool
 	Outlier  *OutlierOptions
-	Now      func() time.Time
 }
 
 type firstMember struct {
@@ -45,6 +44,7 @@ type firstMember struct {
 type pickFirst struct {
 	mu            sync.Mutex
 	opts          PickFirstOptions
+	now           func() time.Time
 	keys          map[string]*list.Element
 	lru           list.List
 	order         []string
@@ -55,12 +55,9 @@ type pickFirst struct {
 }
 
 func NewPickFirst(opts *PickFirstOptions) Balancer {
-	p := &pickFirst{keys: make(map[string]*list.Element)}
+	p := &pickFirst{now: time.Now, keys: make(map[string]*list.Element)}
 	if opts != nil {
 		p.opts = *opts
-	}
-	if p.opts.Now == nil {
-		p.opts.Now = time.Now
 	}
 	if p.opts.Outlier != nil {
 		return OutlierDetection(p, *p.opts.Outlier)
@@ -108,7 +105,7 @@ func (p *pickFirst) pickCandidates(info PickInfo, fullMembers []EndpointMember) 
 		p.generation++
 		return PickResult{}, ErrNoCandidate
 	}
-	now := p.opts.Now()
+	now := p.now()
 	if !seen[p.sticky] {
 		p.move(order[0], now)
 	}
@@ -143,7 +140,7 @@ func (p *pickFirst) pickCandidates(info PickInfo, fullMembers []EndpointMember) 
 				return
 			}
 			i := slices.Index(p.order, chosen)
-			p.move(p.order[(i+1)%len(p.order)], p.opts.Now())
+			p.move(p.order[(i+1)%len(p.order)], p.now())
 		}}, nil
 	}
 	return PickResult{}, ErrNoCandidate

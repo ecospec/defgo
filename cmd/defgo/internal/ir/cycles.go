@@ -3,8 +3,8 @@ package ir
 import (
 	"fmt"
 
-	"github.com/defjs/defgo/cmd/defgo/internal/diag"
-	"github.com/defjs/defgo/cmd/defgo/internal/scc"
+	"github.com/ecospec/defgo/cmd/defgo/internal/diag"
+	"github.com/ecospec/defgo/cmd/defgo/internal/scc"
 )
 
 func (l *lowering) analyze() {

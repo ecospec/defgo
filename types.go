@@ -1,98 +1,88 @@
 package defgo
 
 import (
-	"encoding/json/jsontext"
-	jsonv2 "encoding/json/v2"
-	"errors"
+	"context"
 	"io"
+	"maps"
 	"mime/multipart"
 	"net/http"
-	"net/url"
 )
 
-type NoBody struct{}
-type Text string
-type Bytes []byte
+// Middleware wraps an http.RoundTripper to implement cross-cutting behaviors such
+// as authentication, logging, tracing, rate limiting, or idempotency keys.
+type Middleware func(http.RoundTripper) http.RoundTripper
 
-var ErrStreamNotSeekable = errors.New("defgo: stream body is not seekable")
+// RoundTripperFunc adapts an ordinary function into an http.RoundTripper.
+type RoundTripperFunc func(*http.Request) (*http.Response, error)
 
+// RoundTrip invokes f(req).
+func (f RoundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+// StreamBody represents a streaming request or response body.
+// If Rewind is set (or Reader implements io.Seeker), retries and auth refresh
+// middleware can replay the body across attempts.
 type StreamBody struct {
-	GetBody       func() (io.ReadCloser, error)
 	Reader        io.ReadCloser
 	ContentType   string
 	ContentLength int64
+	Rewind        func() (io.ReadCloser, error)
 }
+
+// MultipartBody streams a multipart/form-data payload built freshly per attempt.
 type MultipartBody struct {
-	Build func(w *multipart.Writer) error
+	Build func(*multipart.Writer) error
 }
 
-// Patch represents an omitted field, an explicit null, or a merge-patch value.
-type Patch[T any] struct {
-	set  bool
-	null bool
-	val  T
+// Validator validates non-zero operation inputs before dispatch or decoded JSON
+// outputs before returning to callers.
+type Validator interface {
+	Validate() error
 }
 
-func PatchOmit[T any]() Patch[T]     { return Patch[T]{} }
-func PatchNull[T any]() Patch[T]     { return Patch[T]{set: true, null: true} }
-func PatchValue[T any](v T) Patch[T] { return Patch[T]{set: true, val: v} }
-func (p Patch[T]) IsSet() bool       { return p.set }
-func (p Patch[T]) IsNull() bool      { return p.set && p.null }
-func (p Patch[T]) IsZero() bool      { return !p.set }
-func (p Patch[T]) Value() (T, bool)  { return p.val, p.set && !p.null }
+// ResponseMeta captures execution details from the final transport attempt.
+type ResponseMeta struct {
+	Status        int
+	Headers       http.Header
+	URL           string
+	Endpoint      string
+	Attempt       int
+	CorrelationID string
+}
 
-func (p Patch[T]) MarshalJSONTo(enc *jsontext.Encoder) error {
-	if !p.set || p.null {
-		return enc.WriteToken(jsontext.Null)
+// CallInfo describes the current logical operation or transport attempt stored
+// in the outgoing request's context.
+type CallInfo struct {
+	Kind          string
+	Method        string
+	Path          string
+	Endpoint      string
+	Attempt       int
+	CorrelationID string
+	Meta          map[string]any
+}
+
+type callInfoKey struct{}
+
+// WithCallInfo attaches a copy of info to ctx. Request.Do and operations in sse
+// and ws attach CallInfo automatically before dispatching transport requests.
+// Callers typically read it with [CallInfoFromContext] and use WithCallInfo
+// directly in custom transport adapters or middleware tests.
+func WithCallInfo(ctx context.Context, info CallInfo) context.Context {
+	info.Meta = maps.Clone(info.Meta)
+	return context.WithValue(ctx, callInfoKey{}, info)
+}
+
+// CallInfoFromContext extracts CallInfo attached to ctx, if present.
+func CallInfoFromContext(ctx context.Context) (CallInfo, bool) {
+	if ctx == nil {
+		return CallInfo{}, false
 	}
-	return jsonv2.MarshalEncode(enc, p.val)
-}
-
-func (p *Patch[T]) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	switch dec.PeekKind() {
-	case jsontext.KindInvalid:
-		_, err := dec.ReadToken()
-		return err
-	case jsontext.KindNull:
-		_, err := dec.ReadToken()
-		if err == nil {
-			*p = PatchNull[T]()
-		}
-		return err
-	default:
-		var val T
-		if err := jsonv2.UnmarshalDecode(dec, &val); err != nil {
-			return err
-		}
-		*p = PatchValue(val)
-		return nil
+	info, ok := ctx.Value(callInfoKey{}).(CallInfo)
+	if !ok {
+		return CallInfo{}, false
 	}
+	info.Meta = maps.Clone(info.Meta)
+	return info, true
 }
-
-var _ jsonv2.MarshalerTo = Patch[int]{}
-var _ jsonv2.UnmarshalerFrom = (*Patch[int])(nil)
-
-type Validator interface{ Validate() error }
-
-type QueryPlacement struct {
-	Path    map[string]string
-	Query   url.Values
-	Headers http.Header
-}
-type BodyPlacement struct {
-	Path    map[string]string
-	Query   url.Values
-	Headers http.Header
-	Body    any
-}
-type WSPlacement struct {
-	Path    map[string]string
-	Query   url.Values
-	Headers http.Header
-}
-
-type RoundTripperFunc func(*http.Request) (*http.Response, error)
-
-func (f RoundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
-
-var _ http.RoundTripper = RoundTripperFunc(nil)

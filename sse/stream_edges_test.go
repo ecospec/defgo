@@ -9,8 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/defjs/defgo"
-	"github.com/defjs/defgo/balancer"
+	"github.com/ecospec/defgo"
+	"github.com/ecospec/defgo/balancer"
+	"github.com/ecospec/defgo/internal/wire"
 )
 
 type closingBody struct {
@@ -29,12 +30,17 @@ func testConnection(t *testing.T, reader io.Reader) (*connection, *closingBody) 
 	ctx, cancel := context.WithCancelCause(t.Context())
 	t.Cleanup(func() { cancel(nil) })
 	b := &closingBody{Reader: reader}
-	c := &connection{body: b, reader: NewReader(b, 0), cancel: cancel, finish: func(info balancer.DoneInfo) {
-		if ctx.Err() == nil {
-			t.Error("connection context not canceled")
-		}
-	}}
-	t.Cleanup(func() { c.close(balancer.PickFaultOK, nil) })
+	c := &connection{
+		body:   b,
+		reader: newReader(b, 0),
+		cancel: cancel,
+		finish: func(info balancer.DoneInfo) {
+			if ctx.Err() == nil {
+				t.Error("connection context not canceled")
+			}
+		},
+	}
+	t.Cleanup(func() { _ = c.close(balancer.PickFaultOK, nil) })
 	return c, b
 }
 
@@ -83,7 +89,7 @@ func TestEventsRetryAndInstallFailures(t *testing.T) {
 			for _, err := range s.Events() {
 				count++
 				if mode == "cancel at install" {
-					if defgo.CodeOf(err) != defgo.FaultNetAborted {
+					if !errors.Is(err, context.Canceled) {
 						t.Fatal(err)
 					}
 				} else if !errors.Is(err, cause) {
@@ -109,13 +115,15 @@ func TestDialCanceledAndEndpointFailure(t *testing.T) {
 		if canceled {
 			cancel()
 		}
-		d := &dialer[string]{client: defgo.NewClient(), request: &defgo.SSERequest{Method: "GET", Headers: make(http.Header)}}
-		conn, meta, err := d.dialOnce(ctx, "")
+		cr := wire.ExtractClient(defgo.NewClient())
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://example.test/events", nil)
+		d := &dialer{cr: cr, baseReq: req}
+		_, conn, meta, err := d.dialOnce(ctx, req, "")
 		cancel()
 		if conn != nil || meta.Attempt != 1 || err == nil {
 			t.Fatal(conn, meta, err)
 		}
-		if canceled && defgo.CodeOf(err) != defgo.FaultNetAborted {
+		if canceled && !errors.Is(err, context.Canceled) {
 			t.Fatal(err)
 		}
 	}

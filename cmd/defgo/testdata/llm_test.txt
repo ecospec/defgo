@@ -1,32 +1,24 @@
 package sdk
 
 import (
-	"fmt"
-	"github.com/defjs/defgo"
-	"github.com/defjs/defgo/defgotest"
-	"github.com/defjs/defgo/sse"
-	"net/http"
-	"net/http/httptest"
 	"testing"
+
+	"github.com/ecospec/defgo/defgotest"
 )
 
 func TestLLM(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "POST" || r.URL.Path != "/chat" {
-			t.Errorf("request %s %s", r.Method, r.URL)
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprint(w, "event: chunk\ndata: {\"text\":\"hello\"}\n\n")
-		w.(http.Flusher).Flush()
-		fmt.Fprint(w, "event: done\ndata: {\"tokens\":2}\n\n")
-	}))
-	defer server.Close()
-	client := defgotest.NewClient(nil, defgo.WithEndpoint(server.URL))
-	stream, err := sse.Open(t.Context(), client, Chat, ChatInput{Body: ChatBody{Prompt: "hi"}})
+	mock := defgotest.NewMockTransport(defgotest.SSEResponse(
+		defgotest.SSEFrame{Event: "chunk", Data: `{"text":"hello"}`},
+		defgotest.SSEFrame{Event: "done", Data: `{"tokens":2}`},
+	))
+	stream, err := Chat.Open(t.Context(), mock.NewClient(), ChatInput{Body: ChatBody{Prompt: "hi"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer stream.Close()
+	if req, ok := mock.Last(); !ok || req.Method != "POST" || req.Path != "/chat" {
+		t.Fatalf("request: %+v", req)
+	}
 	count := 0
 	for event, err := range stream.Events() {
 		if err != nil {
@@ -52,7 +44,7 @@ func TestLLM(t *testing.T) {
 }
 func TestSingleEventsAndQuery(t *testing.T) {
 	client := defgotest.NewClient(defgotest.SSEResponse(defgotest.SSEFrame{Data: `{"text":"one"}`}))
-	stream, err := sse.Open0(t.Context(), client, Chunks)
+	stream, err := Chunks.Open(t.Context(), client, struct{}{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +54,12 @@ func TestSingleEventsAndQuery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if event.(ChunksEvent1).Value.Text != "one" {
+		switch v := event.(type) {
+		case ChunksEvent1:
+			if v.Value.Text != "one" {
+				t.Fatal(v)
+			}
+		default:
 			t.Fatal(event)
 		}
 		count++
@@ -71,7 +68,7 @@ func TestSingleEventsAndQuery(t *testing.T) {
 		t.Fatal(count)
 	}
 	client = defgotest.NewClient(defgotest.SSEResponse(defgotest.SSEFrame{Data: "plain"}))
-	text, err := sse.Open0(t.Context(), client, TextEvents)
+	text, err := TextEvents.Open(t.Context(), client, struct{}{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,14 +88,14 @@ func TestSingleEventsAndQuery(t *testing.T) {
 	}
 	mock := defgotest.NewMockTransport(defgotest.BytesResponse(204, "", nil))
 	client = mock.NewClient()
-	if _, err := Search.Do(t.Context(), client, SearchInput{Query: SearchFilter{Q: "hi there", Tags: new([]string{"a", "b"})}}); err != nil {
+	if _, err := Search.Do(t.Context(), client, struct{}{}); err != nil {
 		t.Fatal(err)
 	}
 	req, _ := mock.Last()
-	if req.Method != "QUERY" || req.Query.Get("q") != "hi there" || len(req.Query["tags"]) != 2 {
+	if req.Method != "QUERY" || req.Path != "/search" {
 		t.Fatal(req)
 	}
-	if _, err := Probe.Do(t.Context(), client, defgo.NoBody{}); err != nil {
+	if _, err := Probe.Do(t.Context(), client, struct{}{}); err != nil {
 		t.Fatal(err)
 	}
 }

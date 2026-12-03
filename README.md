@@ -1,39 +1,42 @@
 # defgo
 
-A resilient client and stateless operation SDK kit for **Go 1.27+**.
-Define typed operations once, then run them with clients that own endpoints,
-transports, resilience policies, and interceptors.
+[![Go Reference](https://pkg.go.dev/badge/github.com/ecospec/defgo.svg)](https://pkg.go.dev/github.com/ecospec/defgo)
+[![CI](https://github.com/ecospec/defgo/actions/workflows/ci.yml/badge.svg)](https://github.com/ecospec/defgo/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Use Go's existing building blocks: `encoding/json/v2` and `encoding/json/jsontext`,
-`new(expr)` for pointer optionals, `(T, error)`, `context.Context`, `iter.Seq2`,
-and `http.RoundTripper`. There is no replacement task runtime or transport stack.
-Application concurrency can use `sync.WaitGroup` or `golang.org/x/sync/errgroup`;
-`errgroup` is an optional external application dependency, not part of the standard
-library or a dependency of the root module.
+A resilient client and typed operation SDK kit for **Go 1.27+**.
+Define typed HTTP, SSE, and WebSocket operations once as immutable struct-tag
+contracts, then execute them with copy-on-write clients that own endpoints,
+transports, resilience policies, and middleware.
 
-## Modules (v0.2.0)
+## Highlights
 
-| Module | Packages / purpose | External dependencies |
-| --- | --- | --- |
-| `github.com/defjs/defgo` | `defgo`, `balancer`, `bind`, `middleware` (including `SlogOperation` and `HTTPTraceInterceptor`), `sse`, `ws`, `defgotest`, `openapiexport` | **0** (`go 1.27`) |
-| `github.com/defjs/defgo/adapter/ws-coder` | `wscoder`: optional WebSocket dialer, including compression | `github.com/coder/websocket` |
-| `github.com/defjs/defgo/adapter/req` | `reqadapter`: optional HTTP/SSE transport | `github.com/imroc/req/v3` |
-| `github.com/defjs/defgo/adapter/resty` | `restyadapter`: optional HTTP/SSE transport | `resty.dev/v3` |
-| `github.com/defjs/defgo/oteldefgo` | Optional OpenTelemetry instrumentation | OpenTelemetry |
-| `github.com/defjs/defgo/cmd/defgo` | Development-time OpenAPI export/generate CLI | `libopenapi` and supporting parser packages |
-| `github.com/defjs/defgo/bench` | Internal chaos and throughput benchmarks; not published | No external dependencies beyond the local root module |
+- **Zero-dependency standard-library core**: Built directly on `encoding/json/v2`,
+  `encoding/json/jsontext`, `new(expr)` pointer optionals, `errors.AsType`,
+  `iter.Seq2`, `net/http`, and `log/slog`—no replacement task runtime or third-party
+  dependencies in the root module. Application concurrency stays with `sync.WaitGroup`
+  or `golang.org/x/sync/errgroup`.
+- **Unified struct-tag contracts**: Define `Request[In, Out]`,
+  `sse.EventStreamOp[In, Event]`, and `ws.WebSocketOp[In, InMsg, OutMsg]` with
+  init-time compiled struct tags (`path`, `query`, `header`, `cookie`, `body`,
+  `json`) and `WithMeta` for operation metadata. Use Go `struct{}` for empty
+  inputs/outputs, `*T` + `omitzero` for optionals, and `*defgo.HTTPError` for
+  non-2xx responses.
+- **Built-in resilience**: Sticky pick-first, smooth weighted round-robin, latency/load-aware
+  P2C, outlier detection, shared retry budgets, `Retry-After`, and
+  opt-in auth/bulkhead/idempotency/observability middleware.
+- **Standard-library middleware & transports**: Compose HTTP/SSE cross-cutting logic
+  with standard `defgo.Middleware` (`func(http.RoundTripper) http.RoundTripper`) at
+  the outer logical layer (`WithMiddleware`) or per-attempt transport layer
+  (`WithAttemptMiddleware`), and customize transports with `http.RoundTripper`,
+  `sse.WithTransport`, `ws.Dialer`, and `ws.DialerMiddleware`.
+- **OpenAPI code generation**: Generate and sync typed Go 1.27 SDKs from Swagger
+  or OpenAPI with the standalone `defgo generate` command.
 
-The root module uses Go 1.27's standard library by default, including HTTP, SSE,
-and the WebSocket engine. `ws` is a package in the root module, **not a separate
-module**. Each optional module has its own `go.mod`; use `GOWORK=off` per module
-so workspace resolution cannot hide its dependency boundary.
-
-## Typed HTTP
-
-In your application's Go module:
+## Installation & Quick Start
 
 ```sh
-GOWORK=off go get github.com/defjs/defgo
+go get github.com/ecospec/defgo
 ```
 
 This complete program runs offline. Its operation and output match
@@ -43,31 +46,25 @@ This complete program runs offline. Its operation and output match
 package main
 
 import (
-    "context"
-    "fmt"
-    "net/http"
+	"context"
+	"fmt"
+	"net/http"
 
-    "github.com/defjs/defgo"
-    "github.com/defjs/defgo/defgotest"
+	"github.com/ecospec/defgo"
+	"github.com/ecospec/defgo/defgotest"
 )
 
 type Order struct {
-    ID string `json:"id"`
-}
-
-type OrderError struct {
-    Message string `json:"message"`
+	ID string `json:"id"`
 }
 
 func main() {
-	op := defgo.GET("getOrder", defgo.QuerySpec[string, Order, OrderError]{
-		Path: "/orders/:id",
-		Builder: func(id string) (defgo.QueryPlacement, error) {
-			return defgo.QueryPlacement{Path: map[string]string{"id": id}}, nil
-		},
-	})
+	type GetOrderIn struct {
+		ID string `path:"id"`
+	}
+	op := defgo.GET[GetOrderIn, Order]("/orders/{id}", defgo.WithMeta(map[string]any{"name": "getOrder"}))
 	client := defgotest.NewClient(defgotest.JSONResponse(http.StatusOK, Order{ID: "42"}))
-	order, err := op.Do(context.Background(), client, "42")
+	order, err := op.Do(context.Background(), client, GetOrderIn{ID: "42"})
 	if err != nil {
 		panic(err)
 	}
@@ -76,43 +73,83 @@ func main() {
 }
 ```
 
-For a real service, use
-`defgo.NewClient(defgo.WithEndpoints("https://api.example.com"))` with the same
-operation. Builders place path parameters, query values, headers, and bodies
-explicitly. `op.Do(ctx, client, in)` returns the typed result and an ordinary error.
-Both `/orders/{id}` and `/orders/:id` are supported path templates; substituted
-values are escaped as path segments.
+For a real service, create a client with
+`defgo.NewClient(defgo.WithEndpoints("https://api.example.com"))` using the same
+operation. When an operation has no input or returns no body (e.g. `204 No Content`),
+pass `struct{}` as `In` or `Out`. Both `/orders/{id}` and `/orders/:id` path templates
+are supported; substituted values are escaped as path segments.
+
+## Packages & Modules (v0.2.0)
+
+### Zero-dependency root module (`github.com/ecospec/defgo`)
+
+The root module contains seven packages and uses Go 1.27's standard library for
+HTTP, SSE, and WebSockets.
+
+| Package | Purpose | Reference |
+| --- | --- | --- |
+| `github.com/ecospec/defgo` | Core typed HTTP operations (`Request[In, Out]`), `Client`, `*HTTPError`, `Middleware` | [pkg.go.dev](https://pkg.go.dev/github.com/ecospec/defgo) |
+| `github.com/ecospec/defgo/balancer` | `NewPickFirst`, `NewRoundRobin`, `NewP2C`, `OutlierDetection` | [pkg.go.dev](https://pkg.go.dev/github.com/ecospec/defgo/balancer) |
+| `github.com/ecospec/defgo/defgotest` | Offline `http.RoundTripper` / SSE test fixtures, recorder, `Sequence`, `AssertNoGoroutineLeaks` | [pkg.go.dev](https://pkg.go.dev/github.com/ecospec/defgo/defgotest) |
+| `github.com/ecospec/defgo/internal/wire` | Internal URL template expansion, retry/backoff engine, and struct-tag compiler | — |
+| `github.com/ecospec/defgo/middleware` | Basic auth, concurrency bulkhead, idempotency keys, singleflight 401 refresh, `slog`/`httptrace` | [pkg.go.dev](https://pkg.go.dev/github.com/ecospec/defgo/middleware) |
+| `github.com/ecospec/defgo/sse` | WHATWG SSE parser, `EventMux`, `iter.Seq2`, `Last-Event-ID` reconnects | [pkg.go.dev](https://pkg.go.dev/github.com/ecospec/defgo/sse) |
+| `github.com/ecospec/defgo/ws` | Pure-stdlib `net/http` `101` upgrade + RFC 6455 WebSocket engine, heartbeats, reconnects | [pkg.go.dev](https://pkg.go.dev/github.com/ecospec/defgo/ws) |
+
+### Isolated modules
+
+Each additional module has its own `go.mod` and builds and tests independently.
+
+| Module | Package / purpose | External dependencies | Reference |
+| --- | --- | --- | --- |
+| `github.com/ecospec/defgo/ext/otel` | `oteldefgo`: optional OpenTelemetry tracing, metrics, and logging | OpenTelemetry | [pkg.go.dev](https://pkg.go.dev/github.com/ecospec/defgo/ext/otel) |
+| `github.com/ecospec/defgo/cmd/defgo` | Standalone OpenAPI-to-Go SDK generator | `libopenapi` & YAML parser | [pkg.go.dev](https://pkg.go.dev/github.com/ecospec/defgo/cmd/defgo) |
+| `github.com/ecospec/defgo/test/bench` | Internal chaos and throughput benchmarks (not published) | Local root module only | — |
+
+### Repository layout
+
+```text
+defgo/
+├── doc.go, client.go, http.go, ... # Root package defgo (0 external dependencies)
+├── LICENSE                         # MIT License (propagated into submodule zips)
+├── internal/wire/                  # Private URL, retry, and struct-tag compiler plumbing
+├── balancer/                       # Endpoint selection and outlier detection
+├── defgotest/                      # Offline test fixtures & AssertNoGoroutineLeaks
+├── middleware/                     # Auth, bulkhead, idempotency, slog/httptrace middleware
+├── sse/                            # Stdlib SSE parser, EventMux, reconnect support
+├── ws/                             # Stdlib net/http 101 + RFC 6455 WebSocket engine
+├── ext/otel/                       # Optional OpenTelemetry module (package oteldefgo)
+├── cmd/defgo/                      # Development-time CLI (separate go.mod)
+├── test/bench/                     # Internal chaos & throughput benchmarks (not published)
+└── .githooks/                      # Local Git pre-commit & pre-push quality gates
+```
+
+## Typed HTTP & Struct-Tag Bindings
 
 ### Optional fields and wire JSON
 
-`*string` with `omitzero` has two request states: nil omits the field; `new("...")`
-sends a value. `defgo.Patch[T]` adds explicit null: `PatchOmit` omits, `PatchNull`
-sends null, and `PatchValue` sends a value. Use `omitzero` on patch fields so their
-unset state is omitted. These are field semantics, independent of the HTTP verb.
+Use `*T` with `omitzero` and Go 1.27's `new(expr)` for optional fields: `nil`
+omits the field on the wire, `new("")` sends an empty string, and `new("value")`
+sends the populated value. These semantics apply to JSON fields and to wire tags
+that accept `omitzero`.
 
-Using the imports and types above, this is the runnable `ExamplePOST` from
-[`example_test.go`](example_test.go). It asserts the actual encoded request body:
+Using `Order` from above, this is `ExamplePOST` from
+[`example_test.go`](example_test.go), asserting the encoded JSON request body:
 
 ```go
 func ExamplePOST() {
 	type UpdateOrder struct {
-		Name    defgo.Patch[string] `json:"name,omitzero"`
-		Note    defgo.Patch[string] `json:"note,omitzero"`
-		Label   defgo.Patch[string] `json:"label,omitzero"`
-		Contact *string             `json:"contact,omitzero"`
+		Name    *string `json:"name,omitzero"`
+		Note    *string `json:"note,omitzero"`
+		Label   *string `json:"label,omitzero"`
+		Contact *string `json:"contact,omitzero"`
 	}
-	op := defgo.POST("updateOrder", defgo.BodySpec[UpdateOrder, Order, OrderError]{
-		Path: "/orders/42",
-		Builder: func(in UpdateOrder) (defgo.BodyPlacement, error) {
-			return defgo.BodyPlacement{Body: in}, nil
-		},
-	})
+	op := defgo.POST[UpdateOrder, Order]("/orders/42")
 	transport := defgotest.NewMockTransport(defgotest.JSONResponse(http.StatusOK, Order{ID: "42"}))
 	client := defgotest.NewClient(transport)
 	_, err := op.Do(context.Background(), client, UpdateOrder{
-		Name:    defgo.PatchValue("updated"),
-		Note:    defgo.PatchNull[string](),
-		Label:   defgo.PatchOmit[string](),
+		Name:    new("updated"),
+		Label:   new(""),
 		Contact: new("ops@example.com"),
 	})
 	if err != nil {
@@ -126,162 +163,155 @@ func ExamplePOST() {
 	fmt.Println(string(req.Body))
 	// Output:
 	// POST /orders/42
-	// {"name":"updated","note":null,"contact":"ops@example.com"}
+	// {"name":"updated","label":"","contact":"ops@example.com"}
 }
 ```
 
-### Typed status errors
+### Handling HTTP status errors & sentinels
 
-Using the GET operation above, the following excerpt from
-`ExampleRequest_AsStatusError` extracts `*defgo.StatusFault[OrderError]`:
+Non-2xx HTTP responses return `*defgo.HTTPError`, carrying `StatusCode`,
+`Header`, `Body`, `Method`, `URL`, `Endpoint`, `CorrelationID`, and `Attempt`.
+Extract it with Go 1.27's `errors.AsType` and unmarshal structured payloads with
+`(*defgo.HTTPError).DecodeJSON`, as shown in
+[`ExampleHTTPError_DecodeJSON`](example_test.go):
 
 ```go
-client := defgotest.NewClient(defgotest.JSONResponse(http.StatusNotFound, OrderError{Message: "order not found"}))
-_, err := op.Do(context.Background(), client, "missing")
-fault, ok := op.AsStatusError(err) // *defgo.StatusFault[OrderError]
-if !ok {
-    panic(fmt.Sprintf("expected a status fault, got %v", err))
+type OrderError struct {
+	Message string `json:"message"`
 }
-fmt.Println(fault.Status, fault.Data.Message)
-fmt.Println(defgo.CodeOf(err))
+
+client := defgotest.NewClient(defgotest.JSONResponse(http.StatusNotFound, OrderError{Message: "order not found"}))
+_, err := op.Do(context.Background(), client, GetOrderIn{ID: "missing"})
+httpErr, ok := errors.AsType[*defgo.HTTPError](err)
+if !ok {
+	panic(fmt.Sprintf("expected *defgo.HTTPError, got %v", err))
+}
+var apiErr OrderError
+if err := httpErr.DecodeJSON(&apiErr); err != nil {
+	panic(err)
+}
+fmt.Println(httpErr.StatusCode, apiErr.Message)
 // Output:
 // 404 order not found
-// HTTP_STATUS
 ```
 
-`defgo.CodeOf(err)` returns a `defgo.FaultCode`, such as `defgo.FaultHTTPStatus`,
-`defgo.FaultNetTimeout`, or `defgo.FaultResDecodeFailed`. Status faults retain the
-response status and typed `Data`; use `op.AsStatusError(err)` instead of parsing
-error strings. `defgo.AsFault(err)`, `defgo.AsStatus[OrderError](err)`, and
-`defgo.CodeOf(err)` use Go 1.27's `errors.AsType` to inspect wrapped errors.
-For direct extraction, use `errors.AsType[*defgo.StatusFault[OrderError]](err)`.
+Transport/runtime sentinel errors can be checked with `errors.Is`:
 
-### Replayable stream bodies
+- `defgo.ErrBodyTooLarge`: response body, SSE event/stream, or WebSocket message/queue exceeded the configured limit.
+- `defgo.ErrStreamNotSeekable`: a `defgo.StreamBody` could not be replayed for an eligible retry.
+- `defgo.ErrInvalidMediaType`: unexpected `Content-Type` when decoding JSON or SSE responses.
 
-For HTTP uploads, `defgo.StreamBody.GetBody` has type
-`func() (io.ReadCloser, error)` and supplies a fresh body for replay. Without a
-factory, a `StreamBody.Reader` that also implements `io.Seeker` is rewound to its
-initial offset. A non-seekable reader can be sent once; if an otherwise eligible
-retry needs to replay it, the returned error includes `defgo.ErrStreamNotSeekable`
-(check with `errors.Is`). Replayability does not enable retries by itself.
-This HTTP replay support does not enable SSE reconnects for streaming request bodies.
+### Struct tags & operation metadata
 
-## Pre-compiled struct-tag contracts (`bind`)
+HTTP (`defgo.GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `Define`, `NewRequest`),
+SSE (`sse.GET`, `POST`, `Define`, `New`), and WebSocket (`ws.Define`, `New`)
+constructors automatically compile struct-tag wire bindings at construction time:
 
-Import `github.com/defjs/defgo/bind` to replace handwritten placement builders
-with contracts compiled when operations are constructed. For example, using the
-`Order` and `OrderError` types above:
-
-```go
-type OrderKey struct {
-    ID     string `path:"id"`
-    Expand string `query:"expand,omitzero"`
-}
-
-type OrderUpdate struct {
-    ID   string              `path:"id"`
-    Name defgo.Patch[string] `json:"name,omitzero"`
-}
-
-var GetOrder = bind.GET[OrderKey, Order, OrderError]("getOrder", "/orders/{id}")
-var UpdateOrder = bind.PATCH[OrderUpdate, Order, OrderError]("updateOrder", "/orders/:id")
-```
-
-These return ordinary `*defgo.Request[In, Out, Err]` operations: call
-`GetOrder.Do(ctx, client, OrderKey{ID: "42"})`. Constructor families are:
-
-| Protocol | Constructors | Result / invocation |
+| Protocol | Constructors | Invocation |
 | --- | --- | --- |
-| HTTP | `bind.GET`, `bind.POST`, `bind.PATCH` (also `HEAD`, `PUT`, `DELETE`) | `*defgo.Request[In, Out, Err]`; `Do` |
-| SSE | `bind.SSEGet`, `bind.SSEPost` | `*sse.EventStreamOp[In, Event, Err]`; `Open` |
-| WebSocket | `bind.WS` | `*ws.WebSocketOp[In, InMsg, OutMsg]`; `Connect` |
+| HTTP | `defgo.GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `Define`, `NewRequest` | `*defgo.Request[In, Out]`; `Do` |
+| SSE | `sse.GET`, `POST`, `Define`, `New` | `*sse.EventStreamOp[In, Event]`; `Open` |
+| WebSocket | `ws.Define`, `New` | `*ws.WebSocketOp[In, InMsg, OutMsg]`; `Connect` |
 
-HTTP and WS constructors take `(name, path, opts...)`; SSE constructors take
-`(name, path, events, opts...)`, where `events` is a non-nil `*sse.EventMux[Event]`.
-Every constructor has `Try*` and `Must*` forms, such as `TryGET` / `MustGET`,
-`TrySSEGet` / `MustSSEGet`, and `TryWS` / `MustWS`. `Try*` returns an operation
-and error; `Must*` and the unprefixed forms panic on invalid contracts. Declare
-operations at package scope to catch errors during initialization.
+`NewRequest`, `sse.New`, and `ws.New` return an operation and error; package-level
+convenience constructors (`GET`, `POST`, `Define`, etc.) validate contracts at
+construction time and panic on invalid bindings. Attach operation names or IDs
+and custom metadata via `WithMeta(map[string]any{"name": "..."})` (or
+`"operationId"`). `middleware.Slog` and `ext/otel` read those keys from
+`CallInfo.Meta`.
 
-| Struct tag | Placement |
+| Struct tag | Wire binding |
 | --- | --- |
 | `path:"id"` | Required path parameter; no `omitzero` |
 | `query:"k"`, `query:"k,omitzero"` | Query value; omit zero values when requested |
 | `header:"X-Request-ID"`, `cookie:"session"` | Header or cookie; optional `,omitzero` |
 | `body:"json"` | One JSON body field |
-| `body:"raw"` | `string`, `defgo.Text`, `[]byte`, `defgo.Bytes`, or `url.Values` body |
-| `body:"stream"`, `body:"multipart"` | `defgo.StreamBody` or `defgo.MultipartBody` |
+| `body:"form"` | Struct (with `form`/`json` tags) or `url.Values` (`application/x-www-form-urlencoded`) |
+| `body:"raw"` | `string`, `[]byte`, or `url.Values` body |
+| `body:"stream"` | `defgo.StreamBody` with an optional `ContentType` |
+| `body:"multipart"` | `defgo.MultipartBody`, struct (with `[]byte`/scalars/`json:",embed"`), or `map[string]T` |
 | `json:"name,omitzero"` | Project a field into the JSON body |
 | `json:"-"`, `defgo:"-"` | Exclude JSON projection, or skip the field entirely |
 
-Use one placement tag per exported field. `json:"-"` can accompany a non-JSON
-placement; a `-` in another placement tag is not a general skip marker. Explicit
-`body` fields and projected `json` fields cannot coexist. GET, HEAD, and WS reject
-body tags and JSON body projection.
-
+Use one binding tag per exported field. `json:"-"` can accompany a non-JSON
+binding; explicit `body` fields and projected `json` fields cannot coexist.
+`GET`, `HEAD`, and `WS` reject body tags and JSON body projection.
 Construction validates both directions of the path contract: every `{id}` or
-`:id` needs a `path:"id"` field, and every path field must occur in the template.
-Missing, orphaned, conflicting, or unexported bindings fail before the first call.
-There is zero tag parsing on the hot path; execution uses compiled field access
-and encoding steps, including reflection.
+`:id` placeholder needs a `path:"id"` field, and every path field must appear in
+the template.
+
+### Replayable stream bodies
+
+`defgo.StreamBody.Rewind` has type `func() (io.ReadCloser, error)` and supplies a
+fresh request body for HTTP retries and SSE reconnects. If `Reader` is nil,
+`Rewind` also supplies the initial body. Without `Rewind`, a `Reader` that
+implements `io.Seeker` can be reset to its initial offset. A non-seekable reader
+without `Rewind` can be sent once. An eligible HTTP retry that needs to replay
+it returns an error wrapping `defgo.ErrStreamNotSeekable`. Automatic retries and
+reconnects require a retry policy that allows the method.
 
 ## Resilience and middleware
 
 [`ExampleNewClient_failover`](example_test.go) starts two local HTTP servers,
-receives a 503, ejects that endpoint, and succeeds on attempt 2. Its client setup is:
+receives a 503, ejects that endpoint, and succeeds on attempt 2:
 
 ```go
 client := defgo.NewClient(
-    defgo.WithEndpoints(unhealthy.URL, healthy.URL),
-    defgo.WithBalancer(balancer.NewP2C(&balancer.P2COptions{
-        Outlier: &balancer.OutlierOptions{
-            ConsecutiveFailures: 1,
-            BaseEjectionTime:    time.Minute,
-            // Force the first failure in this demo; normal P2C needs no health override.
-            IsHealthy: func(endpoint string) bool { return endpoint == unhealthy.URL || failures.Load() > 0 },
-        },
-    })),
-    defgo.WithRetry(defgo.RetryOptions{MaxRetries: 1, BaseDelay: time.Millisecond, Jitter: -1}),
+	defgo.WithEndpoints(unhealthy.URL, healthy.URL),
+	defgo.WithBalancer(balancer.NewP2C(&balancer.P2COptions{
+		Outlier: &balancer.OutlierOptions{
+			ConsecutiveFailures: 1,
+			BaseEjectionTime:    time.Minute,
+			// Force the first failure in this demo; normal P2C needs no health override.
+			IsHealthy: func(endpoint string) bool { return endpoint == unhealthy.URL || failures.Load() > 0 },
+		},
+	})),
+	defgo.WithRetry(defgo.RetryOptions{MaxRetries: 1, BaseDelay: time.Millisecond, Jitter: -1}),
 )
 ```
 
-Here `unhealthy`, `healthy`, and the atomic `failures` counter come from the runnable
-example. The health override makes the demonstration deterministic; omit it for
-ordinary P2C selection. Configure request deadlines with `context.Context`.
+Here `unhealthy`, `healthy`, and `failures` come from the runnable example; omit
+`IsHealthy` for ordinary P2C selection. Configure request deadlines with `context.Context`.
 
-- `balancer.NewP2C` chooses among sampled endpoints using latency and pending load.
+- `balancer.NewP2C` selects among sampled endpoints using latency and pending load.
   `OutlierOptions` enables failure ejection; `balancer.OutlierDetection` can also
   wrap another balancer.
-- `balancer.NewPickFirst(nil)` is the default sticky strategy;
-  `balancer.NewRoundRobin(nil)` rotates endpoints.
+- `balancer.NewPickFirst(nil)` is the default sticky strategy.
+  `balancer.NewRoundRobin()` rotates endpoints and uses smooth weighted round-robin
+  when any `balancer.EndpointMember.Weight` exceeds one. Set weights with
+  `defgo.WithEndpointMembers`.
 - `defgo.WithRetry(defgo.RetryOptions{...})` enables bounded retries, backoff,
-  `Retry-After`, and a shared client `balancer.RetryBudget`. Configure that budget
-  through `RetryOptions.Budget` (`*balancer.RetryBudgetConfig`). There are no retries
-  unless configured; `MaxRetries: 0` selects the default of 3, while `NoRetries: true`
-  disables them. `Jitter: -1` disables jitter, as in the deterministic example.
+  `Retry-After`, and a shared client retry budget. Set `RetryOptions.Budget` to
+  a `*defgo.RetryBudgetOptions` to customize it. Retries are off unless configured.
+  `MaxRetries: 0` selects the default of 3, `NoRetries: true` disables retries,
+  and `Jitter: -1` disables jitter.
 - Default retry methods exclude POST and PATCH. Enable them via `RetryOptions.Methods`
-  only when the service supports safe replay; bodies must also be replayable.
+  only when the service supports safe replay and bodies are replayable.
 
-Install middleware through `defgo.WithInterceptors(...)`:
+HTTP and SSE clients compose standard `defgo.Middleware`
+(`func(http.RoundTripper) http.RoundTripper`) at two clear layers, with operation
+and attempt metadata available from `defgo.CallInfoFromContext(ctx)`:
+
+- **`defgo.WithMiddleware(...)`**: wraps the logical operation (runs once per `Do` or `Open`, around retries).
+- **`defgo.WithAttemptMiddleware(...)`**: wraps each transport attempt (runs on every retry or SSE reconnect).
 
 | Middleware | Behavior |
 | --- | --- |
-| `middleware.BasicAuthHTTP(user, pass)` | Supplies Basic authorization when absent |
-| `middleware.ConcurrencyLimitHTTP(maxConcurrent, maxQueued)` | Bounds concurrent attempts and queued waiters |
-| `middleware.IdempotencyKeyHTTP("Idempotency-Key")` | Supplies a stable key across POST/PATCH retries; the server must enforce it |
-| `middleware.RefreshingBearerHTTP(...)` | Coordinates token refresh after a 401 using `WithTokenReader` and `WithTokenRefresher` |
+| `middleware.BasicAuth(user, pass)` | Supplies Basic authorization when absent |
+| `middleware.ConcurrencyLimit(maxConcurrent, maxQueued, opts...)` | Bounds concurrent executions/attempts and queued waiters |
+| `middleware.IdempotencyKey("Idempotency-Key", keyFn...)` | Supplies a stable key across POST/PATCH retries; the server must enforce it |
+| `middleware.RefreshingBearer(...)` | Coordinates token refresh after a 401 using `WithTokenReader` and `WithTokenRefresher` |
+| `middleware.Slog` / `middleware.HTTPTrace` | Zero-dependency structured logging and HTTP attempt tracing via `log/slog` and `httptrace` |
 
 The bearer callbacks have signatures `func() string` and
-`func(context.Context, string) (string, error)`. Middleware is opt-in; select the
-authentication scheme appropriate to the service.
+`func(context.Context, string) (string, error)`.
 
 ## Typed POST and GET SSE
 
 A POST stream can carry an LLM prompt or deployment request as JSON. Go 1.27's
 generic `OnJSON` method decodes each named payload into a common event type;
-`OnText` handles text events. This is the complete function from
-[`sse/example_test.go`](sse/example_test.go), using `context`, `fmt`, `defgo`,
-`defgotest`, and `github.com/defjs/defgo/sse`:
+`OnText` handles text events. This is `ExamplePOST` from
+[`sse/example_test.go`](sse/example_test.go):
 
 ```go
 func ExamplePOST() {
@@ -301,20 +331,12 @@ func ExamplePOST() {
 		OnText("done", func(text string) DeployEvent {
 			return DeployEvent{Message: text}
 		})
-	op := sse.POST("deploy", sse.BodySpec[DeployInput, DeployEvent, defgo.NoBody]{
-		Path:   "/deploys",
-		Events: events,
-		Builder: func(in DeployInput) (defgo.BodyPlacement, error) {
-			return defgo.BodyPlacement{Body: in}, nil
-		},
-	})
+	op := sse.POST[DeployInput, DeployEvent]("/deploys", sse.WithMeta(map[string]any{"name": "deploy"}), sse.WithEvents(events))
 	client := defgotest.NewClient(defgotest.SSEResponse(
 		defgotest.SSEFrame{Event: "progress", Data: `{"percent":50}`},
 		defgotest.SSEFrame{Event: "done", Data: "deployed"},
 	))
-	ctx := context.Background()
-	in := DeployInput{Service: "orders"}
-	stream, err := op.Open(ctx, client, in)
+	stream, err := op.Open(context.Background(), client, DeployInput{Service: "orders"})
 	if err != nil {
 		panic(err)
 	}
@@ -331,285 +353,229 @@ func ExamplePOST() {
 }
 ```
 
-For GET streams, define `sse.GET` with `sse.QuerySpec` and a builder returning
-`defgo.QueryPlacement`; opening and consumption use the same API.
-`stream.Events()` returns `iter.Seq2[Event, error]` and allows one consumer.
-Close the stream when finished. Clean EOF ends iteration without reconnecting.
+For GET streams, use `sse.GET[In, Event](path, sse.WithEvents(mux), ...)`.
+`stream.Events()` returns `iter.Seq2[Event, error]` and allows one consumer. Close
+the stream when finished; clean EOF ends iteration without reconnecting.
 
 Configured retries can reconnect interrupted, replayable streams, forwarding
-`Last-Event-ID` and rerunning SSE interceptors on every connection attempt.
-For replay-safe POST streams, explicitly include `"POST"` in `RetryOptions.Methods`;
-`WithRetry` defaults do not enable POST reconnects. Use SSE-specific interceptors
-(such as `middleware.BasicAuthSSE`) for stream handshakes.
+`Last-Event-ID` and rerunning `WithAttemptMiddleware` hooks on every connection
+attempt. For replay-safe POST streams, explicitly include `"POST"` in
+`RetryOptions.Methods`; `WithRetry` defaults do not enable POST reconnects.
 
 ## WebSockets
 
-Import `github.com/defjs/defgo/ws` from the zero-dependency root module. Its default
+Import `github.com/ecospec/defgo/ws` from the zero-dependency root module. Its default
 engine uses Go 1.27's standard-library `net/http` HTTP/1.1 `101` upgrade and a
-pure-stdlib RFC 6455 implementation. Compression is available through the optional
-`adapter/ws-coder` module.
+pure-stdlib RFC 6455 implementation.
 
-Define an operation with `ws.DefineWebSocket(name, ws.Spec[In, InMsg, OutMsg]{...})`;
-its builder returns `defgo.WSPlacement`. Alternatively, use
-`bind.WS[In, InMsg, OutMsg](name, path, opts...)` for a struct-tag handshake.
-Call `op.Connect(ctx, client, in)` to obtain a typed `*ws.Session[InMsg, OutMsg]`,
-or capture the client with `ws.Bind` / `ws.Bind0`.
-`ws.WithClientDialer` supplies a client default; `ws.WithDialer` overrides it for
-one connection and its reconnects.
+Define an operation with `ws.Define[In, InMsg, OutMsg](path, opts...)` (or
+`ws.New[In, InMsg, OutMsg]` to receive validation errors explicitly), using
+struct tags on `In`. Call `op.Connect(ctx, client, in, opts...)`
+to obtain a typed `*ws.Session[InMsg, OutMsg]`.
 
-- Set `Spec.Reconnect` to `*defgo.RetryOptions` to configure reconnects, or inherit
-  the client's retry policy. Normal closure ends the session.
-- Set `Spec.Heartbeat` to `*ws.HeartbeatConfig[InMsg, OutMsg]` with `Interval`,
-  `Timeout`, `Message func() OutMsg`, and `IsAck func(InMsg) bool` for application
-  heartbeat messages. Acknowledgments are consumed internally.
-- Bound buffering with `MaxIncomingQueueSize` and `MaxOutgoingQueueSize`.
-  Incoming defaults to 1024; outgoing defaults to 0 (no disconnected buffering).
-  Queue overflow reports `defgo.FaultCapBufferExceeded`.
-- Send with `session.Send(ctx, msg)` and consume
-  `for msg, err := range session.Messages()` (`iter.Seq2[InMsg, error]`). Handle
-  each error and `defer session.Close()` after connecting.
+- Pass `ws.WithRetry(opts)` to configure reconnects, or inherit the client's retry policy. Normal closure ends the session.
+- Pass `ws.WithHeartbeat(ws.HeartbeatConfig[InMsg, OutMsg]{...})` with `Interval`, `Timeout`, `Message func() OutMsg`, and `IsAck func(InMsg) bool` for application heartbeats. Acknowledgments are consumed internally.
+- Bound buffering with `ws.WithMaxIncomingQueueSize` (defaults to `1024`) and `ws.WithMaxOutgoingQueueSize` (defaults to `0`, no disconnected buffering). Queue overflow reports `defgo.ErrBodyTooLarge`.
+- Send with `session.Send(ctx, msg)` and consume `for msg, err := range session.Messages()` (`iter.Seq2[InMsg, error]`). Handle each error and `defer session.Close()` after connecting.
+- Supply a custom `ws.Dialer` or `ws.DialerFunc` with `ws.WithDialer(...)`.
+  A successful dial returns a `ws.DialResponse` containing a `ws.Conn`.
+  Use `ws.WithDialerMiddleware(...)` to wrap dial attempts. HTTP/1.1 `101`
+  upgrades made by the default dialer also run the client's `WithAttemptMiddleware` stack.
 
-See [`ws/example_test.go`](ws/example_test.go) for executable examples:
-`ExampleDefineWebSocket0`, `ExampleWithClientDialer`, and `ExampleBind`.
+See [`ws/example_test.go`](ws/example_test.go) for runnable examples:
+`ExampleDefine`, `ExampleWithDialer`, and `ExampleDefine_pathParams`.
 
-## Client derivation, functional DI, and pluggable protocol adapters
+## Client derivation and transports
 
 `(*defgo.Client).With(opts...)` derives an independent configuration by copying
 configuration slices, maps, and retry settings before applying options. The parent
-configuration is unchanged. Transports, adapter values, and the balancer remain
-shared; the retry budget is shared unless the retry policy is replaced.
+configuration is unchanged. Transports and the balancer remain shared; the retry
+budget is shared unless the retry policy is replaced.
 
-Using the `op` and `client` from the first GET example:
+Using [`ExampleClient_With`](example_test.go):
 
 ```go
-derived := client.With(defgo.WithHeaders(http.Header{"X-Tenant": {"orders"}}))
-getOrder := defgo.Bind(derived, op)
-order, err := getOrder(context.Background(), "42")
-if err != nil {
-    panic(err)
-}
-fmt.Println(order.ID)
+derived := base.With(defgo.WithHeaders(http.Header{"X-Tenant": {"team"}}))
+out, err := op.Do(context.Background(), derived, struct{}{})
 ```
 
-Pass the bound function into application code as a dependency. `defgo.Bind` and
-`defgo.Bind0` return functions yielding `(Out, error)`; `defgo.BindMeta` and
-`defgo.BindMeta0` also return `defgo.ResponseMeta`. `sse.Bind` / `sse.Bind0` return
-stream-opening functions, and `ws.Bind` / `ws.Bind0` return connection functions.
-The `0` forms accept operations without input. All capture the client and default
-options; invocation options are applied last.
+Customize transports cleanly using standard interfaces:
 
-Switch protocol implementations without changing operation contracts:
-
-| Protocol | Client default | Per-call override | Implementation |
-| --- | --- | --- | --- |
-| HTTP | `defgo.WithTransport`, `defgo.WithTransportFunc` | `defgo.WithCallTransport` | `http.RoundTripper`, or a `defgo.RoundTripperFunc` |
-| SSE | `sse.WithClientTransport` | `sse.WithTransport` | `http.RoundTripper`; falls back to `c.HTTPTransport()` |
-| WebSocket | `ws.WithClientDialer` | `ws.WithDialer` | `ws.WSDialer`, returning a `ws.WSConn` |
-
-For HTTP or SSE, pass `reqadapter.NewRoundTripper(...)`,
-`restyadapter.NewRoundTripper(...)`, or a custom `http.RoundTripper` to the
-corresponding option. Their import paths and package names are in the Modules
-table. The req adapter uses the underlying transport and default headers; it does
-not run req's client-level retries, redirects, cookies, or request middleware.
-
-For WebSockets, pass `wscoder.NewDialer(...)` or a custom `ws.WSDialer`.
-`wscoder.WithCompressionMode` and `wscoder.WithCompressionThreshold` configure
-`permessage-deflate` through `github.com/coder/websocket`. Per-stream and
-per-connect overrides also apply to reconnects.
-
-`defgo.WithAdapter[T](adapter)` and `defgo.AdapterOf[T](client)` provide typed
-adapter registration and lookup (`(T, bool)`). The key is exactly `T`; register
-interfaces explicitly, for example `defgo.WithAdapter[ws.WSDialer](dialer)`.
-Protocol-specific options above handle this registration for callers.
+| Protocol | Client default | Per-call override | Middleware | Implementation |
+| --- | --- | --- | --- | --- |
+| HTTP | `defgo.WithTransport` | `defgo.WithCallTransport` | `defgo.WithMiddleware`, `defgo.WithAttemptMiddleware` | `http.RoundTripper` or `defgo.RoundTripperFunc` |
+| SSE | `defgo.WithTransport` | `sse.WithTransport` | Shared with HTTP (`defgo.Middleware`) | `http.RoundTripper` or `defgo.RoundTripperFunc` |
+| WebSocket | Default RFC 6455 dialer (+ `WithAttemptMiddleware` during `101` upgrade) | `ws.WithDialer` | `ws.WithDialerMiddleware` | `ws.Dialer` or `ws.DialerFunc` |
 
 ## Observability
 
 ### Zero-dependency logging and HTTP tracing
 
-Use `log/slog` with `github.com/defjs/defgo/middleware`:
+Use `log/slog` with `github.com/ecospec/defgo/middleware`:
 
 ```go
 client := defgo.NewClient(
-    defgo.WithEndpoints("https://api.example.com"),
-    defgo.WithInterceptors(
-        middleware.SlogOperation(slog.Default()),
-        middleware.HTTPTraceInterceptor(slog.Default()),
-    ),
+	defgo.WithEndpoints("https://api.example.com"),
+	defgo.WithMiddleware(middleware.Slog(slog.Default())),
+	defgo.WithAttemptMiddleware(middleware.HTTPTrace(slog.Default())),
 )
 ```
 
-`SlogOperation` records logical operation completion. `HTTPTraceInterceptor`
-records HTTP attempts with `net/http/httptrace` DNS, connection, TLS, first-byte,
-and connection-reuse details when the transport supplies those hooks. Both redact
-sensitive headers, query keys, and URL credentials; operation metadata is also
-redacted. Extend the sensitive-key lists with `WithSlogSensitiveHeaders` and
-`WithSlogSensitiveQueryKeys`, or disable headers/metadata with
-`WithSlogIncludeHeaders(false)` / `WithSlogIncludeMeta(false)`.
+`middleware.Slog` records logical operation completion with redacted operation
+metadata. `middleware.HTTPTrace` records HTTP attempts with redacted request
+headers and `net/http/httptrace` timing details when the transport supplies those
+hooks. Both redact URL credentials and sensitive query values. Extend the
+sensitive-key lists with `WithSlogSensitiveHeaders` and `WithSlogSensitiveQueryKeys`.
+Use `WithSlogIncludeHeaders(false)` to omit headers from `HTTPTrace` logs and
+`WithSlogIncludeMeta(false)` to omit metadata from `Slog` logs.
 
 ### OpenTelemetry
 
-Import `github.com/defjs/defgo/oteldefgo` and attach both instrumentation layers:
+Import `github.com/ecospec/defgo/ext/otel` (`package oteldefgo`) and attach it
+to any client with a single `ClientOption`:
 
 ```go
 client := defgo.NewClient(
-    defgo.WithEndpoints("https://api.example.com"),
-    defgo.WithInterceptors(oteldefgo.WithOpenTelemetry()...),
+	defgo.WithEndpoints("https://api.example.com"),
+	oteldefgo.WithOpenTelemetry(),
 )
 ```
 
-`WithOpenTelemetry` returns operation and per-attempt interceptors for HTTP, SSE,
-and WebSockets. This separates logical calls from transport attempts and supports
-tracing, metrics, and optional logging. Configure providers with options such as
-`oteldefgo.WithTracerProvider`; provider setup and shutdown remain caller-owned.
+`oteldefgo.WithOpenTelemetry` wires logical and per-attempt HTTP/SSE middleware
+(`oteldefgo.Middleware`, `oteldefgo.AttemptMiddleware`) and can also be paired
+with `ws.WithDialerMiddleware(oteldefgo.WSDialerMiddleware(...))` for WebSocket
+sessions. Configure tracing, metrics, and logging with `oteldefgo.WithTracerProvider`,
+`oteldefgo.WithMeterProvider`, and `oteldefgo.WithLoggerProvider`. Callers own
+provider setup and shutdown.
 
 ## Offline tests without a mock framework
 
-`defgotest.NewClient` uses an offline `http.RoundTripper` and supplies a default
-endpoint. `JSONResponse` and `SSEResponse` create repeatable fixtures;
-`NewMockTransport` records the method, URL, headers, and encoded body.
-`defgotest.Sequence` serves one supplied transport per request, then returns an
-error when exhausted. Compose it with response fixtures to test retries and failures.
-The HTTP and SSE examples above are executable documentation with `// Output:`
-assertions; they need no external service.
+`defgotest.NewClient` accepts an offline `http.RoundTripper` and supplies a default
+endpoint (`defgotest.DefaultBaseURL`). `JSONResponse`, `TextResponse`,
+`BytesResponse`, `ErrorResponse`, and `SSEResponse` create repeatable fixtures;
+`NewMockTransport` records the method, URL, headers, query parameters, and
+encoded body. `defgotest.Sequence` serves one supplied transport per request, then
+returns an error when exhausted. `defgotest.AssertNoGoroutineLeaks(t)` verifies
+tests leave no leaked goroutines.
 
-## OpenAPI: Go contracts ↔ export ↔ generate
+## Generate Go SDKs from OpenAPI
 
-### Zero-dependency export from Go
-
-`github.com/defjs/defgo/openapiexport` exports OpenAPI **3.1.0** without adding
-external dependencies. Using `GetOrder` from the `bind` example above:
-
-```go
-doc := openapiexport.NewDocument("Orders", "1.0.0")
-if err := openapiexport.AddRequest(doc, GetOrder); err != nil {
-    panic(err)
-}
-data, err := doc.JSON()
-if err != nil {
-    panic(err)
-}
-fmt.Println(string(data))
-```
-
-Register HTTP operations with `AddRequest` / `AddRequest0`, SSE operations with
-`AddSSE` / `AddSSE0`, and WebSockets with `AddWS` / `AddWS0`. `doc.JSON()` returns
-`([]byte, error)`; `doc.WriteTo(writer)` returns `(int64, error)`. Registration
-inspects types and tags without invoking builders or opening connections. See
-[`openapiexport/example_test.go`](openapiexport/example_test.go) for a combined
-HTTP, SSE, and WebSocket example.
-
-| Go contract | OpenAPI representation |
-| --- | --- |
-| `defgo.Patch[T]` | Optional, nullable field |
-| `*T` with `json:"field,omitzero"` | Optional field without adding null solely for the pointer |
-| `time.Time`, standard-library `uuid.UUID` | Strings with `date-time` and `uuid` formats |
-| Numeric field with `json:",string"` | String schema matching its wire encoding |
-| Typed error / `defgo.StatusFault[T]` | Error payload schema (`Data` for `StatusFault`); default response or statuses from `WithErrorStatuses` |
-| SSE | `text/event-stream`; `SSEEvent[Payload](name)` can describe named payload variants |
-| WebSocket | `101` handshake and `x-defgo-ws` incoming/outgoing message schemas |
-
-Use tagged inputs for exact parameter/body placement. Arbitrary handwritten
-builder logic is not introspected: untagged inputs use type-based conventions.
-`NewDocument` accepts `WithDescription` and `WithServer`; registration options
-include `WithSummary`, `WithSuccessStatus`, and `WithErrorStatuses`.
-
-### CLI round-trip
-
-Install the isolated development-time CLI, export an importable Go contracts
-package, then generate an SDK:
+Install the development-time CLI to generate typed SDKs from Swagger 2.0 and
+OpenAPI 3.0–3.2 specs. See the [CLI README](cmd/defgo/README.md) for configuration
+and project-local installation.
 
 ```sh
-GOWORK=off go install github.com/defjs/defgo/cmd/defgo@latest
-defgo openapi export --pkg ./contracts --out openapi.json --title Orders --version 1.0.0
-defgo openapi generate -i openapi.json -o ./sdk --pkg sdk --mode sync --strict-required --error-strategy union
-defgo openapi generate -i openapi.json -o ./sdk --pkg sdk --mode sync --strict-required --error-strategy union --check
+go install github.com/ecospec/defgo/cmd/defgo@latest
+defgo generate -i openapi.json -o ./sdk --pkg sdk --mode sync --strict-required --error-strategy union
+defgo generate -i openapi.json -o ./sdk --pkg sdk --mode sync --strict-required --error-strategy union --check
+defgo version
+defgo help
+defgo help generate
 ```
 
-Export discovers exported package-level operation variables, including the `0`
-forms. It runs package initialization in an isolated Go subprocess, then validates
-the OpenAPI document/model with `libopenapi` before writing the output. Package
-initialization therefore runs as it would under `go run`; the target cannot be a
-`main` package.
-
-Export flags:
-
 | Flag | Meaning |
 | --- | --- |
-| `--pkg`, `-p` | Required Go package pattern or directory |
-| `--dir` | Working directory for package loading |
-| `-o`, `--out` | OpenAPI JSON file; stdout when omitted |
-| `--title` | API title; defaults to the first target package name |
-| `--version` | API version; defaults to `0.1.0` (not the OpenAPI specification version) |
-| `--description` | API description |
-| `--server` | Server URL; repeatable |
-
-Generate flags:
-
-| Flag | Meaning |
-| --- | --- |
-| `-c`, `--config` | JSON or YAML configuration file; explicit flags override it |
-| `-i`, `--input` | OpenAPI input |
+| `-c`, `--config` | JSON or YAML configuration file. Explicit flags override its settings. |
+| `-i`, `--input` | Local spec file or HTTP(S) URL |
 | `-o`, `--output` | Output directory |
-| `--pkg` | Generated package name |
+| `--pkg` | Generated package name (default `sdk`) |
 | `-m`, `--mode` | `sync` (default) or `scaffold` |
 | `--error-strategy` | `none` (default) or `union` for typed documented JSON errors |
 | `--mixed-2xx` | `omit` (default) or `split` for mixed success responses |
-| `--strict-required` | Reject missing required response fields |
-| `--check` | Report generated-file drift without writing; drift exits nonzero |
+| `--strict-required` | Reject missing required fields when decoding generated models |
+| `--check` | Report generated-file drift without writing. Drift exits with status 1. |
+| `-h`, `--help` | Show generation options |
 
-`sync` updates owned `*_gen.go` files and removes stale files carrying the generator
-ownership header. It refuses to overwrite unmanaged files. `scaffold` creates missing
-files and skips existing destinations, allowing manual ownership afterward.
-`--check` compares desired generated content without writing (including in scaffold
-mode). Keep handwritten WebSocket operations and custom code in separate files
-alongside generated operations, for example `socket.go` beside `orders_gen.go`.
+`sync` updates owned `*_gen.go` files, removes stale files carrying the generator
+ownership header, and refuses to overwrite unmanaged files. `scaffold` creates
+missing files and skips existing destinations. `--check` compares desired generated
+content without writing. Unsupported parameter styles such as `label`, `matrix`,
+`deepObject`, `pipeDelimited`, and `spaceDelimited` produce warnings, as do
+non-exploded query arrays, `querystring` parameters, and `cookie` parameters
+(`CLI_UNSUPPORTED_PARAM_STYLE`, `CLI_UNSUPPORTED_QUERYSTRING_PARAM`,
+`CLI_UNSUPPORTED_COOKIE_PARAM`). Keep handwritten WebSocket operations and custom
+code in separate files alongside generated operations (e.g., `socket.go` beside
+`request_orders_gen.go`).
 
-## Development and quality gates
+## Development, Documentation Preview & Quality Gates
 
-Use Go 1.27+. From the repository root, verify all seven modules independently:
+### Local `pkg.go.dev` preview
+
+Preview rendered package documentation, examples, and README locally with `pkgsite`:
 
 ```sh
-for module in . ./adapter/ws-coder ./adapter/req ./adapter/resty ./oteldefgo ./cmd/defgo ./bench; do
-    (cd "$module" &&
-        GOWORK=off go vet ./... &&
-        GOWORK=off go test -count=1 -race ./...
-    ) || exit 1
+go run golang.org/x/pkgsite/cmd/pkgsite@latest
+```
+
+### Git hooks & verification
+
+Use Go 1.27+. Enable the repository Git hooks once per clone:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+- **Pre-commit** checks formatting, root dependencies, the design red lines, and
+  the 1:1 `<name>_test.go` rule. Staging Go files, root module files, the CI
+  workflow, or Git hooks triggers vet and lint in all four modules and NoSkip
+  tests in affected modules. Pass `--all` to test every module.
+  [`.githooks/pre-commit`](.githooks/pre-commit)
+- **Pre-push** runs the static checks, tests every module with NoSkip, and
+  enforces the CI coverage thresholds. [`.githooks/pre-push`](.githooks/pre-push)
+
+Verify all four modules independently from the repository root:
+
+```sh
+for module in . ./ext/otel ./cmd/defgo ./test/bench; do
+	(cd "$module" &&
+		go vet ./... &&
+		go fix -embedlit=false -stditerators=false -diff ./... &&
+		go test -count=1 -race ./...
+	) || exit 1
 done
 ```
 
 Use the same module list without `-race` on Windows. Run all documentation
-examples across the root module with:
+examples across the root module and `ext/otel` with:
 
 ```sh
-GOWORK=off go test -count=1 -v -race -run=Example ./...
+go test -count=1 -v -race -run='^Example' ./...
+(cd ext/otel && go test -count=1 -v -race -run='^Example' ./...)
 ```
 
-Run the v0.2.0 release gate with:
+Run the full release gate locally with:
 
 ```sh
-bash scripts/check_coverage.sh
+.githooks/pre-push
 ```
 
-Set `RACE=""` on Windows. The script checks `gofmt -l .`, verifies that
-`GOWORK=off go list -m all` outputs only `github.com/defjs/defgo`, and runs
-`GOWORK=off go test -json -count=1` with **NoSkip** enforcement (rejecting every
-`"Action":"skip"` event). It enforces **100.0% statement coverage** across all
-11 core packages and all 3 `./adapter/*` modules, **>=90.0% statement coverage**
-across every package in `./cmd/defgo/...`, and these seven design red lines:
+Use `RACE="" .githooks/pre-push` on Windows. The gate verifies `gofmt -s -l .`, ensures
+`go list -m all` outputs strictly `github.com/ecospec/defgo`, enforces a 1:1
+test-file rule requiring every non-`doc.go` `.go` source file (excluding
+generated `*_gen.go`) to have a matching `<name>_test.go` file (enforced by CI
+and both Git hooks: `.githooks/pre-commit` and `.githooks/pre-push`), runs
+`go vet ./...` and `go fix -embedlit=false -stditerators=false -diff ./...`, and
+executes `go test -json -count=1` with **NoSkip** enforcement (rejecting
+every `"Action":"skip"` event). The required statement coverage is **100.0%** for
+root-module packages and `ext/otel`, and **>=90.0%** per package in the CLI module.
+The project has eight design red lines.
 
 1. No runtime schema DSL.
 2. No replacement concurrency package.
-3. No two-state optional wrapper or discriminator registry; use Go pointers,
-   `defgo.Patch[T]`, and JSON v2 hooks.
+3. No custom three-state wrapper or discriminator registry; use Go pointers (`*T` with `omitzero` / `new(expr)`) and JSON v2 hooks.
 4. No JSON v1 or default unbounded read-all buffering.
 5. No JSON `format:` struct-tag options.
-6. Standard protocol adapter interfaces with third-party dependencies isolated in
-   their own modules.
+6. Standard protocol middleware/dialer interfaces with third-party dependencies isolated in their own modules.
 7. Zero external dependencies in the root module.
+8. Go-source testing and `go` toolchain invocations in tests are limited to
+   `cmd/defgo/e2e_test.go`, `cmd/defgo/main_test.go`, and tests in
+   `cmd/defgo/internal/emitter/` and `cmd/defgo/internal/fssync/`. CI and both Git
+   hooks enforce this rule.
 
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs formatting,
-zero-dependency and red-line checks, `go vet`, and `scripts/check_coverage.sh`
-across Linux, macOS, and Windows (`RACE=""` on Windows), plus smoke fuzzing on Linux.
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) enforces formatting (`gofmt -s`),
+zero-dependency, red-line, and 1:1 `<name>_test.go` checks, `go vet`, `go fix -embedlit=false -stditerators=false -diff`,
+and the full coverage + NoSkip gate across Linux, macOS, and Windows (`RACE=""` on
+Windows), plus smoke fuzzing on Linux.
 
 ## v0.2.0 release tags
 
@@ -617,12 +583,13 @@ Publish coordinated tags for the root and each distributed optional module:
 
 ```text
 v0.2.0
-oteldefgo/v0.2.0
+ext/otel/v0.2.0
 cmd/defgo/v0.2.0
-adapter/ws-coder/v0.2.0
-adapter/req/v0.2.0
-adapter/resty/v0.2.0
 ```
 
-There is no separate `ws/v0.2.0` tag: `ws` ships with the root. `bench/` remains
+There is no separate `ws/v0.2.0` tag: `ws` ships with the root. `test/bench/` remains
 an internal development module and is not published.
+
+## License
+
+MIT License — see [LICENSE](LICENSE).

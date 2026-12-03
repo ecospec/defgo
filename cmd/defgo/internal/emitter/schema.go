@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/defjs/defgo/cmd/defgo/internal/ir"
+	"github.com/ecospec/defgo/cmd/defgo/internal/ir"
 )
 
 func (e *emission) schema(s *source, d *ir.SchemaDecl) error {
@@ -15,7 +15,7 @@ func (e *emission) schema(s *source, d *ir.SchemaDecl) error {
 	case ir.KindObject:
 		fields := []*ast.Field{}
 		for _, f := range d.Object.Fields {
-			fields = append(fields, &ast.Field{Names: []*ast.Ident{ast.NewIdent(f.GoName)}, Type: expr(f.GoType()), Tag: &ast.BasicLit{Kind: token.STRING, Value: tagLiteral(f.JSONTag())}, Doc: doc(f.Description, f.Constraints)})
+			fields = append(fields, &ast.Field{Names: []*ast.Ident{ast.NewIdent(f.GoName)}, Type: expr(f.GoType()), Tag: &ast.BasicLit{Kind: token.STRING, Value: tagLiteral(f.StructTag())}, Doc: doc(f.Description, f.Constraints)})
 		}
 		if r := d.Object.AdditionalProperties; r != nil {
 			fields = append(fields, &ast.Field{Names: []*ast.Ident{ast.NewIdent("AdditionalProperties")}, Type: expr("map[string]" + r.GoType()), Tag: &ast.BasicLit{Kind: token.STRING, Value: tagLiteral(`json:",embed"`)}})

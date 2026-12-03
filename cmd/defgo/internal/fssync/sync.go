@@ -11,7 +11,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/defjs/defgo/cmd/defgo/internal/emitter"
+	"github.com/ecospec/defgo/cmd/defgo/internal/emitter"
 )
 
 type GeneratedFile = emitter.GeneratedFile
