@@ -826,11 +826,12 @@ func (op *EventStreamOp[In, Event]) Open(ctx context.Context, client *defgo.Clie
 
 	cid := wire.NewCorrelationID()
 	info := defgo.CallInfo{Kind: "sse", Method: op.core.method, Path: path, CorrelationID: cid, Meta: op.core.meta}
+	callCtx := defgo.WithCallInfo(ctx, info)
 	logicalURL := wire.LogicalBaseURL(cr.Endpoints, cr.ResolveEndpointURL, path, p.Query, false)
 	logicalReq := (&http.Request{
 		Method: op.core.method, URL: logicalURL, Header: headers,
 		Body: prepared.First, ContentLength: prepared.ContentLength, GetBody: prepared.GetBody,
-	}).WithContext(defgo.WithCallInfo(ctx, info))
+	}).WithContext(callCtx)
 
 	policy, budget, baseRT := cmp.Or(o.retry, cr.Retry), cmp.Or(o.budget, cr.RetryBudget), cmp.Or(o.transport, cr.Transport)
 	d := &dialer{
@@ -842,7 +843,7 @@ func (op *EventStreamOp[In, Event]) Open(ctx context.Context, client *defgo.Clie
 		budget.RecordRequest()
 	}
 
-	streamCtx, cancel := context.WithCancel(defgo.WithCallInfo(ctx, info))
+	streamCtx, cancel := context.WithCancel(callCtx)
 	var mu sync.Mutex
 	var conn *connection
 	var meta defgo.ResponseMeta
@@ -851,7 +852,7 @@ func (op *EventStreamOp[In, Event]) Open(ctx context.Context, client *defgo.Clie
 		mu.Lock()
 		prev := conn
 		conn, meta = c, m
-		if dialErr == nil && !wire.IsCrossOriginRedirect(req.Context()) {
+		if dialErr == nil && len(cr.Middleware) > 0 && !wire.IsCrossOriginRedirect(req.Context()) {
 			d.baseReq.Header = req.Header.Clone()
 		}
 		mu.Unlock()

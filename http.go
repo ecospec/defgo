@@ -320,7 +320,7 @@ func (r *Request[In, Out]) Do(ctx context.Context, c *Client, in In, opts ...Cal
 	return r.doSlow(ctx, c, in, opts)
 }
 
-func (r *Request[In, Out]) doStreamFast(ctx context.Context, c *Client, targetURL *url.URL, extraHdr http.Header, body any) (Out, error) {
+func (r *Request[In, Out]) doStreamFast(ctx context.Context, c *Client, targetURL *url.URL, fromCache bool, extraHdr http.Header, body any) (Out, error) {
 	var zero Out
 	var cleanup wire.CleanupClosers
 	defer cleanup.CloseAll()
@@ -328,9 +328,14 @@ func (r *Request[In, Out]) doStreamFast(ctx context.Context, c *Client, targetUR
 	if err != nil {
 		return zero, err
 	}
-	uCopy := *targetURL
-	targetURL = &uCopy
-	hdr := buildHeaders(c.headers, extraHdr, nil, prepared.ContentType)
+	if fromCache && (!c.stdTransport || len(c.attemptMiddleware) > 0) {
+		uCopy := *targetURL
+		targetURL = &uCopy
+	}
+	hdr := c.headers
+	if !c.stdTransport || c.hasHeaders || extraHdr != nil || prepared.ContentType != "" || len(c.attemptMiddleware) > 0 {
+		hdr = buildHeaders(c.headers, extraHdr, nil, prepared.ContentType)
+	}
 	if prepared.First != nil && prepared.First != http.NoBody && len(hdr) > 0 {
 		hdr.Del("Content-Length")
 	}
@@ -368,8 +373,10 @@ func (r *Request[In, Out]) doFast(ctx context.Context, c *Client, in In) (Out, e
 		}
 	}
 	var targetURL *url.URL
+	fromCache := false
 	if r.core.hasStatic && dp.Query == "" {
 		targetURL = r.core.cachedStaticTarget(c.singleBase)
+		fromCache = true
 	} else if dp.RawPath {
 		targetURL = wire.ResolveFast(c.singleBase, dp.Path, dp.Query)
 	} else {
@@ -390,15 +397,20 @@ func (r *Request[In, Out]) doFast(ctx context.Context, c *Client, in In) (Out, e
 			return zero, err
 		}
 		if _, isStream := dp.Body.(StreamBody); isStream {
-			return r.doStreamFast(ctx, c, targetURL, dp.Headers, dp.Body)
+			return r.doStreamFast(ctx, c, targetURL, fromCache, dp.Headers, dp.Body)
 		}
 		if prepared, err = wire.PrepareBodyMode(dp.Body, c.jsonOpts, nil, ErrStreamNotSeekable, len(c.attemptMiddleware) > 0); err != nil {
 			return zero, err
 		}
 	}
-	uCopy := *targetURL
-	targetURL = &uCopy
-	hdr := buildHeaders(c.headers, dp.Headers, nil, prepared.ContentType)
+	if fromCache && (!c.stdTransport || len(c.attemptMiddleware) > 0) {
+		uCopy := *targetURL
+		targetURL = &uCopy
+	}
+	hdr := c.headers
+	if !c.stdTransport || c.hasHeaders || dp.Headers != nil || prepared.ContentType != "" || len(c.attemptMiddleware) > 0 {
+		hdr = buildHeaders(c.headers, dp.Headers, nil, prepared.ContentType)
+	}
 	if prepared.First != nil && prepared.First != http.NoBody && len(hdr) > 0 {
 		hdr.Del("Content-Length")
 	}
@@ -615,6 +627,7 @@ func (r *Request[In, Out]) runAttempts(
 	if method != r.core.static.method || effPath != r.core.static.path {
 		static = &callStatic{kind: "http", method: method, path: effPath, meta: r.core.static.meta}
 	}
+	stdRT := c.stdTransport && o.transport == nil
 	for retries := 0; ; retries++ {
 		if parentCtx.Err() != nil {
 			return nil, nil, "", nil, 0, context.Cause(parentCtx)
@@ -665,8 +678,11 @@ func (r *Request[In, Out]) runAttempts(
 				uCopy.RawQuery = rawQ
 				targetURL = &uCopy
 			} else if r.core.hasStatic && rawQ == "" {
-				uCopy := *r.core.cachedStaticTarget(baseURL)
-				targetURL = &uCopy
+				targetURL = r.core.cachedStaticTarget(baseURL)
+				if !stdRT || len(c.attemptMiddleware) > 0 {
+					uCopy := *targetURL
+					targetURL = &uCopy
+				}
 			} else if (dp.RawPath || r.core.hasStatic) && rawQ == dp.Query {
 				targetURL = wire.ResolveFast(baseURL, relPath, rawQ)
 			} else if targetURL, err = wire.ResolveRequestURL(baseURL, relPath, nil); err != nil {
@@ -710,7 +726,7 @@ func (r *Request[In, Out]) runAttempts(
 			attemptReq.URL, attemptReq.Body = targetURL, reqBody
 		} else {
 			reqHdr := hdr
-			if len(c.attemptMiddleware) > 0 || wire.EligibleForRetry(policy, method) {
+			if len(c.attemptMiddleware) > 0 || (wire.EligibleForRetry(policy, method) && !stdRT) {
 				reqHdr = hdr.Clone()
 			}
 			req := http.Request{
@@ -899,7 +915,10 @@ func (r *Request[In, Out]) doSlow(ctx context.Context, c *Client, in In, opts []
 		relPath = r.core.static.path
 	}
 	var corr lazyID
-	hdr := buildHeaders(c.headers, dp.Headers, o.headers, prepared.ContentType)
+	hdr := c.headers
+	if c.hasMiddleware || !c.stdTransport || o.transport != nil || len(c.attemptMiddleware) > 0 || c.hasHeaders || dp.Headers != nil || len(o.headers) > 0 || prepared.ContentType != "" {
+		hdr = buildHeaders(c.headers, dp.Headers, o.headers, prepared.ContentType)
+	}
 	policy, budget := cmp.Or(o.retry, c.retry), cmp.Or(o.budget, c.budget)
 	if budget == nil {
 		budget = wire.NewRetryBudget(nil)

@@ -308,6 +308,7 @@ func TestAdversarialRT09SlogSecretRedaction(t *testing.T) {
 }
 
 func TestAdversarialR2MW01_SlogBracketColonFragmentRedaction(t *testing.T) {
+	longKey := strings.Repeat("a", 65) + "_token"
 	for _, tc := range []struct {
 		name string
 		mk   func(*slog.Logger) defgo.Middleware
@@ -334,7 +335,7 @@ func TestAdversarialR2MW01_SlogBracketColonFragmentRedaction(t *testing.T) {
 
 			req := httptest.NewRequest(
 				http.MethodGet,
-				"https://api.example.com/v1?auth[token]=BRACKET_TOK_R2&client%5Bsecret%5D=PCT_BRACKET_SEC_R2&filter[mycustom]=BRACKET_CUST_R2&filter_mycustom=UNDERSCORE_CUST_R2#section",
+				"https://api.example.com/v1?auth[token]=BRACKET_TOK_R2&client%5Bsecret%5D=PCT_BRACKET_SEC_R2&filter[mycustom]=BRACKET_CUST_R2&filter_mycustom=UNDERSCORE_CUST_R2&"+longKey+"=LONG_KEY_SEC_R2#section",
 				nil,
 			)
 			req = req.WithContext(defgo.WithCallInfo(req.Context(), defgo.CallInfo{
@@ -354,6 +355,7 @@ func TestAdversarialR2MW01_SlogBracketColonFragmentRedaction(t *testing.T) {
 				"FRAG_ACC_TOK_R2", "FRAG_ID_TOK_R2", "REL_FRAG_TOK_R2", "pwFrag",
 				"META_FRAG_TOK_R2", "SPA_HASH_TOK_R2", "META_BRACKET_SEC_R2",
 				"SPA_CUST_R2", "HYPHEN_CUST_R2", "SPA_TOK_R2", "BRACKET_CUST_R2", "UNDERSCORE_CUST_R2",
+				"LONG_KEY_SEC_R2",
 			} {
 				if strings.Contains(out, sec) {
 					t.Fatalf("R2-MW-01 (%s): slog leaked %q:\n%s", tc.name, sec, out)

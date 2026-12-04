@@ -174,7 +174,35 @@ func WithSensitiveQueryKeys(keys ...string) Option {
 }
 
 func matchSensitiveToken(tok string, extra []string) bool {
-	return sensitiveExact[tok] || slices.ContainsFunc(extra, func(k string) bool { return strings.EqualFold(tok, k) })
+	if sensitiveExact[tok] {
+		return true
+	}
+	for _, k := range extra {
+		if strings.EqualFold(tok, k) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchFoldSensitive(s string, extra []string) bool {
+	if len(s) <= 64 {
+		var buf [64]byte
+		hasUpper := false
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+				hasUpper = true
+			}
+			buf[i] = c
+		}
+		if hasUpper {
+			return matchSensitiveToken(string(buf[:len(s)]), extra)
+		}
+		return matchSensitiveToken(s, extra)
+	}
+	return matchSensitiveToken(strings.ToLower(s), extra)
 }
 
 func sensitiveKey(key string, extra []string) bool {
@@ -183,7 +211,7 @@ func sensitiveKey(key string, extra []string) bool {
 			key = d
 		}
 	}
-	if matchSensitiveToken(strings.ToLower(key), extra) {
+	if matchFoldSensitive(key, extra) {
 		return true
 	}
 	start, segStart := -1, -1
@@ -195,7 +223,7 @@ func sensitiveKey(key string, extra []string) bool {
 				split = true
 				segSplit = c != '-' && c != '_' && c != '.'
 			} else if start >= 0 && i > start && (key[i-1] >= 'a' && key[i-1] <= 'z' || key[i-1] >= '0' && key[i-1] <= '9') && c >= 'A' && c <= 'Z' {
-				if matchSensitiveToken(strings.ToLower(key[start:i]), extra) {
+				if matchFoldSensitive(key[start:i], extra) {
 					return true
 				}
 				start = i
@@ -211,13 +239,13 @@ func sensitiveKey(key string, extra []string) bool {
 			}
 		}
 		if segSplit && segStart >= 0 {
-			if matchSensitiveToken(strings.ToLower(key[segStart:i]), extra) {
+			if matchFoldSensitive(key[segStart:i], extra) {
 				return true
 			}
 			segStart = -1
 		}
 		if split && start >= 0 {
-			if matchSensitiveToken(strings.ToLower(key[start:i]), extra) {
+			if matchFoldSensitive(key[start:i], extra) {
 				return true
 			}
 			start = -1

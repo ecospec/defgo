@@ -165,13 +165,33 @@ func slogTokenMatches(tok string, a, b map[string]struct{}) bool {
 	return inA || inB
 }
 
+func matchFoldToken(s string, a, b map[string]struct{}) bool {
+	if len(s) <= 64 {
+		var buf [64]byte
+		hasUpper := false
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+				hasUpper = true
+			}
+			buf[i] = c
+		}
+		if hasUpper {
+			return slogTokenMatches(string(buf[:len(s)]), a, b)
+		}
+		return slogTokenMatches(s, a, b)
+	}
+	return slogTokenMatches(strings.ToLower(s), a, b)
+}
+
 func slogSensitiveKey(key string, a, b map[string]struct{}) bool {
 	if strings.ContainsAny(key, "%+") {
 		if decoded, err := url.QueryUnescape(key); err == nil {
 			key = decoded
 		}
 	}
-	if slogTokenMatches(strings.ToLower(key), a, b) {
+	if matchFoldToken(key, a, b) {
 		return true
 	}
 	start, segStart := -1, -1
@@ -183,7 +203,7 @@ func slogSensitiveKey(key string, a, b map[string]struct{}) bool {
 				split = true
 				segSplit = c != '-' && c != '_' && c != '.'
 			} else if start >= 0 && i > start && (key[i-1] >= 'a' && key[i-1] <= 'z' || key[i-1] >= '0' && key[i-1] <= '9') && c >= 'A' && c <= 'Z' {
-				if slogTokenMatches(strings.ToLower(key[start:i]), a, b) {
+				if matchFoldToken(key[start:i], a, b) {
 					return true
 				}
 				start = i
@@ -199,13 +219,13 @@ func slogSensitiveKey(key string, a, b map[string]struct{}) bool {
 			}
 		}
 		if segSplit && segStart >= 0 {
-			if slogTokenMatches(strings.ToLower(key[segStart:i]), a, b) {
+			if matchFoldToken(key[segStart:i], a, b) {
 				return true
 			}
 			segStart = -1
 		}
 		if split && start >= 0 {
-			if slogTokenMatches(strings.ToLower(key[start:i]), a, b) {
+			if matchFoldToken(key[start:i], a, b) {
 				return true
 			}
 			start = -1
@@ -218,24 +238,6 @@ func appendSpan(b []byte, s string, flushed, start, end int, repA, repB string) 
 	b = append(b, repA...)
 	b = append(b, repB...)
 	return b, end
-}
-func (o slogOptions) redactKV(b []byte, raw string, flushed, start, end int) ([]byte, int) {
-	for i := start; i < end; {
-		segEnd := end
-		if sep := strings.IndexAny(raw[i:end], "&;"); sep >= 0 {
-			segEnd = i + sep
-		}
-		part := raw[i:segEnd]
-		if key, val, hasEq := strings.Cut(part, "="); slogSensitiveKey(key, o.queryKeys, nil) {
-			b, flushed = appendSpan(b, raw, flushed, i, segEnd, key, "=REDACTED")
-		} else if hasEq && val != "" {
-			if rep := o.redactParamValue(val); rep != val {
-				b, flushed = appendSpan(b, raw, flushed, i+len(key)+1, segEnd, rep, "")
-			}
-		}
-		i = segEnd + 1
-	}
-	return b, flushed
 }
 func (o slogOptions) redactURL(raw string) string {
 	if !strings.ContainsAny(raw, "?#") && (strings.IndexByte(raw, '@') < 0 || !strings.Contains(raw, "//")) {
@@ -271,18 +273,42 @@ func (o slogOptions) redactURL(raw string) string {
 			off = end
 		}
 	}
+	var spans [2][2]int
+	nSpans := 0
 	if qIdx >= 0 {
 		qEnd := len(raw)
 		if fIdx >= 0 {
 			qEnd = fIdx
 		}
-		b, flushed = o.redactKV(b, raw, flushed, qIdx+1, qEnd)
+		spans[nSpans] = [2]int{qIdx + 1, qEnd}
+		nSpans++
 	}
-	if fIdx >= 0 {
+	hasFragKV := false
+	if fIdx >= 0 && strings.Contains(raw[fIdx+1:], "=") {
+		spans[nSpans] = [2]int{fIdx + 1, len(raw)}
+		nSpans++
+		hasFragKV = true
+	}
+	for _, sp := range spans[:nSpans] {
+		for i := sp[0]; i < sp[1]; {
+			segEnd := sp[1]
+			if sep := strings.IndexAny(raw[i:sp[1]], "&;"); sep >= 0 {
+				segEnd = i + sep
+			}
+			part := raw[i:segEnd]
+			if key, val, hasEq := strings.Cut(part, "="); slogSensitiveKey(key, o.queryKeys, nil) {
+				b, flushed = appendSpan(b, raw, flushed, i, segEnd, key, "=REDACTED")
+			} else if hasEq && val != "" {
+				if rep := o.redactParamValue(val); rep != val {
+					b, flushed = appendSpan(b, raw, flushed, i+len(key)+1, segEnd, rep, "")
+				}
+			}
+			i = segEnd + 1
+		}
+	}
+	if fIdx >= 0 && !hasFragKV {
 		frag := raw[fIdx+1:]
-		if strings.Contains(frag, "=") {
-			b, flushed = o.redactKV(b, raw, flushed, fIdx+1, len(raw))
-		} else if rep := o.redactText(frag); rep != frag {
+		if rep := o.redactText(frag); rep != frag {
 			b, flushed = appendSpan(b, raw, flushed, fIdx+1, len(raw), rep, "")
 		}
 	}

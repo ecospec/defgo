@@ -113,6 +113,7 @@ func TestAdversarialRT09bOTelRedactionAndCancelCause(t *testing.T) {
 }
 
 func TestAdversarialR2OTel01_BracketColonAndFragmentRedaction(t *testing.T) {
+	longKey := strings.Repeat("a", 65) + "_token"
 	sr := tracetest.NewSpanRecorder()
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr))
 
@@ -126,7 +127,7 @@ func TestAdversarialR2OTel01_BracketColonAndFragmentRedaction(t *testing.T) {
 		defgo.WithTransport(defgo.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
 			return nil, &url.Error{
 				Op:  "Get",
-				URL: "https://backend.example.com/cb?auth[token]=OTEL_BRACKET_TOK_R2&client%5Bsecret%5D=OTEL_PCT_SECRET_R2&oauth:key=OTEL_COLON_KEY_R2#/cb?mycustom=OTEL_SPA_CUST_R2&my-custom=OTEL_HYPHEN_CUST_R2&token=OTEL_SPA_TOK_R2#access_token=OTEL_FRAG_ACC_R2&sig=OTEL_FRAG_SIG_R2",
+				URL: "https://backend.example.com/cb?auth[token]=OTEL_BRACKET_TOK_R2&client%5Bsecret%5D=OTEL_PCT_SECRET_R2&oauth:key=OTEL_COLON_KEY_R2&" + longKey + "=OTEL_LONG_KEY_R2#/cb?mycustom=OTEL_SPA_CUST_R2&my-custom=OTEL_HYPHEN_CUST_R2&token=OTEL_SPA_TOK_R2#access_token=OTEL_FRAG_ACC_R2&sig=OTEL_FRAG_SIG_R2",
 				Err: errors.New("dial /rel#token=OTEL_REL_FRAG_R2 and https://h.example/p#https://u:pwOtelFrag@sub.local failed"),
 			}
 		})),
@@ -166,7 +167,7 @@ func TestAdversarialR2OTel01_BracketColonAndFragmentRedaction(t *testing.T) {
 		"OTEL_FRAG_ACC_R2", "OTEL_FRAG_SIG_R2", "OTEL_REL_FRAG_R2",
 		"pwOtelFrag", "OTEL_META_FRAG_R2", "OTEL_META_BRACKET_R2",
 		"OTEL_SPA_CUST_R2", "OTEL_HYPHEN_CUST_R2", "OTEL_SPA_TOK_R2",
-		"OTEL_BRACKET_CUST_R2", "OTEL_UNDERSCORE_CUST_R2",
+		"OTEL_BRACKET_CUST_R2", "OTEL_UNDERSCORE_CUST_R2", "OTEL_LONG_KEY_R2",
 	} {
 		if strings.Contains(out, sec) {
 			t.Fatalf("R2-OTEL-01: OTel telemetry leaked %q:\n%s", sec, out)

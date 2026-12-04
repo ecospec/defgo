@@ -64,24 +64,24 @@ func toWireRetry(opts RetryOptions) *wire.RetryPolicy {
 }
 
 type Client struct {
-	httpTransport, attemptRT      http.RoundTripper
-	headers                       http.Header
-	jsonOpts                      jsonv2.Options
-	retry                         *wire.RetryPolicy
-	budget                        *wire.RetryBudget
-	maxRespBytes, maxDrainBytes   int64
-	middleware, attemptMiddleware []Middleware
-	members                       []balancer.EndpointMember
-	balancer                      balancer.Balancer
-	customBalancer, fastSingle    bool
-	hasMiddleware, hasHeaders     bool
-	hasAttemptTimeout             bool
-	endpoints                     []string
-	parsedBases                   map[string]*url.URL
-	parseErr                      error
-	singleBase                    *url.URL
-	singleEndpoint                string
-	rt                            *wire.ClientRuntime
+	httpTransport, attemptRT                 http.RoundTripper
+	headers                                  http.Header
+	jsonOpts                                 jsonv2.Options
+	retry                                    *wire.RetryPolicy
+	budget                                   *wire.RetryBudget
+	maxRespBytes, maxDrainBytes              int64
+	middleware, attemptMiddleware            []Middleware
+	members                                  []balancer.EndpointMember
+	balancer                                 balancer.Balancer
+	customBalancer, fastSingle, stdTransport bool
+	hasMiddleware, hasHeaders                bool
+	hasAttemptTimeout                        bool
+	endpoints                                []string
+	parsedBases                              map[string]*url.URL
+	parseErr                                 error
+	singleBase                               *url.URL
+	singleEndpoint                           string
+	rt                                       *wire.ClientRuntime
 }
 
 type callOptions struct {
@@ -132,6 +132,7 @@ func (c *Client) With(opts ...ClientOption) *Client {
 		n.budget = wire.NewRetryBudget(cfg)
 	}
 	n.attemptRT = wire.ApplyMiddlewares(n.httpTransport, n.attemptMiddleware)
+	_, n.stdTransport = n.httpTransport.(*http.Transport)
 	n.hasMiddleware, n.hasHeaders, n.hasAttemptTimeout = len(n.middleware) > 0, len(n.headers) > 0, n.retry != nil && n.retry.AttemptTimeout > 0
 	n.fastSingle = !n.customBalancer && len(n.members) == 1 && n.parseErr == nil
 	n.singleEndpoint, n.singleBase = "", nil
