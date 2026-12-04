@@ -629,13 +629,30 @@ func (d *dialer) dialWithRetry(ctx context.Context, inReq *http.Request, id stri
 	}
 }
 
+func isMiddlewareReplayStatus(status int) bool {
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden,
+		http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		return true
+	}
+	return false
+}
+
+func sseHTTPErrorResponse(he *defgo.HTTPError, req *http.Request) *http.Response {
+	return &http.Response{
+		StatusCode: he.StatusCode, Header: he.Header.Clone(),
+		Body: io.NopCloser(bytes.NewReader(he.Body)), ContentLength: int64(len(he.Body)), Request: req,
+	}
+}
+
 func (d *dialer) reconnect(ctx context.Context, id string, retries int) (*connection, defgo.ResponseMeta, error) {
 	resp, conn, meta, err := d.dialWithRetry(ctx, d.baseReq, id, retries)
 	if err == nil {
 		err = checkSSEResponse(resp, conn, meta, d.baseReq.Method, d.correlationID, d.cr)
 	}
 	if len(d.cr.Middleware) > 0 {
-		if httpErr, ok := errors.AsType[*defgo.HTTPError](err); ok && (httpErr.StatusCode == http.StatusUnauthorized || httpErr.StatusCode == http.StatusForbidden) {
+		if httpErr, ok := errors.AsType[*defgo.HTTPError](err); ok && isMiddlewareReplayStatus(httpErr.StatusCode) {
 			return d.reconnectWithMiddleware(ctx, id, retries, httpErr, meta)
 		}
 	}
@@ -651,18 +668,30 @@ func (d *dialer) reconnectWithMiddleware(ctx context.Context, id string, retries
 	var outErr error
 	replayRT := defgo.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		if !first.Swap(true) {
-			return &http.Response{
-				StatusCode: httpErr.StatusCode, Header: httpErr.Header.Clone(),
-				Body: io.NopCloser(bytes.NewReader(httpErr.Body)), ContentLength: int64(len(httpErr.Body)), Request: req,
-			}, nil
+			cachedReq := req
+			if parsed, uErr := url.Parse(httpErr.URL); uErr == nil && parsed.Host != "" {
+				cachedReq = req.Clone(req.Context())
+				cachedReq.URL = parsed
+			}
+			return sseHTTPErrorResponse(httpErr, cachedReq), nil
 		}
-		d.baseReq.Header = req.Header.Clone()
-		r, c, m, dialErr := d.dialWithRetry(req.Context(), d.baseReq, id, retries)
+		dialReq := req
+		if dialReq.Method == d.baseReq.Method && dialReq.Body == nil && dialReq.GetBody == nil && d.baseReq.GetBody != nil {
+			dialReq = dialReq.Clone(dialReq.Context())
+			dialReq.GetBody = d.baseReq.GetBody
+		}
+		if !wire.IsCrossOriginRedirect(dialReq.Context()) {
+			d.baseReq.Header = dialReq.Header.Clone()
+		}
+		r, c, m, dialErr := d.dialWithRetry(dialReq.Context(), dialReq, id, retries)
 		if dialErr == nil {
-			dialErr = checkSSEResponse(r, c, m, d.baseReq.Method, d.correlationID, d.cr)
+			dialErr = checkSSEResponse(r, c, m, dialReq.Method, d.correlationID, d.cr)
 		}
 		if dialErr != nil {
 			outConn, outMeta, outErr = nil, m, dialErr
+			if he, ok := errors.AsType[*defgo.HTTPError](dialErr); ok {
+				return sseHTTPErrorResponse(he, dialReq), nil
+			}
 			return nil, dialErr
 		}
 		outConn, outMeta, outErr = c, m, nil
@@ -822,7 +851,7 @@ func (op *EventStreamOp[In, Event]) Open(ctx context.Context, client *defgo.Clie
 		mu.Lock()
 		prev := conn
 		conn, meta = c, m
-		if dialErr == nil && !wire.IsRedirectHop(req.Context()) {
+		if dialErr == nil && !wire.IsCrossOriginRedirect(req.Context()) {
 			d.baseReq.Header = req.Header.Clone()
 		}
 		mu.Unlock()

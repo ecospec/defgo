@@ -524,3 +524,227 @@ func TestAdversarial_R2_SSE01_RedirectsAndMiddlewareFailurePreservesHealth(t *te
 		}
 	})
 }
+
+func TestAdversarial_R2_SL_SSE_RedirectWith401RefreshAndReconnect(t *testing.T) {
+	defgotest.AssertNoGoroutineLeaks(t)
+
+	t.Run("redirected SSE reconnect follows redirect and handles 401 refresh", func(t *testing.T) {
+		var tok atomic.Value
+		tok.Store("t1")
+		var v1Reqs, v2Reqs, refreshCalls atomic.Int32
+		rt := defgo.RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/v1/events":
+				v1Reqs.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header:     http.Header{"Location": {"/v2/events"}},
+					Body:       http.NoBody,
+				}, nil
+			case "/v2/events":
+				n := v2Reqs.Add(1)
+				// On open (n==1) t1 is accepted so refresh happens during reconnect after redirect (n==2).
+				if n >= 2 && r.Header.Get("Authorization") != "Bearer t2" {
+					return &http.Response{
+						StatusCode: http.StatusUnauthorized,
+						Header:     http.Header{},
+						Body:       io.NopCloser(strings.NewReader("stale")),
+					}, nil
+				}
+				if n == 1 {
+					return response(http.StatusOK, "text/event-stream", &brokenMidStreamBody{payload: "id: 1\ndata: one\n\n"}), nil
+				}
+				return defgotest.SSEResponse(defgotest.SSEFrame{Data: "two"})(r)
+			default:
+				return defgotest.TextResponse(http.StatusNotFound, "404")(r)
+			}
+		})
+		c := defgo.NewClient(
+			defgo.WithEndpoints("https://api.example.test"),
+			defgo.WithTransport(rt),
+			defgo.WithMiddleware(
+				middleware.Redirects(nil),
+				middleware.RefreshingBearer(
+					middleware.WithTokenReader(func() string { return tok.Load().(string) }),
+					middleware.WithTokenRefresher(func(context.Context, string) (string, error) {
+						refreshCalls.Add(1)
+						tok.Store("t2")
+						return "t2", nil
+					}),
+				),
+			),
+			defgo.WithRetry(defgo.RetryOptions{MaxRetries: 2, BaseDelay: time.Millisecond, Jitter: -1}),
+		)
+		evMux := sse.NewEventMux[string]().OnText("message", func(s string) string { return s })
+		stream, err := sse.GET[struct{}, string]("/v1/events", sse.WithEvents(evMux)).Open(t.Context(), c, struct{}{})
+		if err != nil {
+			t.Fatalf("unexpected open error: %v", err)
+		}
+		defer stream.Close()
+
+		got := collect(t, stream)
+		if len(got) != 2 || got[0] != "one" || got[1] != "two" || refreshCalls.Load() != 1 || v1Reqs.Load() != 2 {
+			t.Fatalf("got=%v refreshes=%d v1=%d v2=%d", got, refreshCalls.Load(), v1Reqs.Load(), v2Reqs.Load())
+		}
+	})
+
+	t.Run("same-origin redirect plus 401 refresh preserves token header on reconnect", func(t *testing.T) {
+		var tok atomic.Value
+		tok.Store("t1")
+		var v1Reqs, refreshCalls atomic.Int32
+		rt := defgo.RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/v1/events":
+				if v1Reqs.Add(1) == 1 {
+					return &http.Response{
+						StatusCode: http.StatusFound,
+						Header:     http.Header{"Location": {"/v2/events"}},
+						Body:       http.NoBody,
+					}, nil
+				}
+				if gotAuth := r.Header.Get("Authorization"); gotAuth != "Bearer t2" {
+					return defgotest.TextResponse(http.StatusUnauthorized, "missing t2: "+gotAuth)(r)
+				}
+				return defgotest.SSEResponse(defgotest.SSEFrame{Data: "two"})(r)
+			case "/v2/events":
+				if r.Header.Get("Authorization") != "Bearer t2" {
+					return &http.Response{
+						StatusCode: http.StatusUnauthorized,
+						Header:     http.Header{},
+						Body:       io.NopCloser(strings.NewReader("stale")),
+					}, nil
+				}
+				return response(http.StatusOK, "text/event-stream", &brokenMidStreamBody{payload: "id: 1\ndata: one\n\n"}), nil
+			default:
+				return defgotest.TextResponse(http.StatusNotFound, "404")(r)
+			}
+		})
+		c := defgo.NewClient(
+			defgo.WithEndpoints("https://api.example.test"),
+			defgo.WithTransport(rt),
+			defgo.WithMiddleware(
+				middleware.Redirects(nil),
+				middleware.RefreshingBearer(
+					middleware.WithTokenReader(func() string { return tok.Load().(string) }),
+					middleware.WithTokenRefresher(func(context.Context, string) (string, error) {
+						refreshCalls.Add(1)
+						tok.Store("t2")
+						return "t2", nil
+					}),
+				),
+			),
+			defgo.WithRetry(defgo.RetryOptions{MaxRetries: 2, BaseDelay: time.Millisecond, Jitter: -1}),
+		)
+		evMux := sse.NewEventMux[string]().OnText("message", func(s string) string { return s })
+		stream, err := sse.GET[struct{}, string]("/v1/events", sse.WithEvents(evMux)).Open(t.Context(), c, struct{}{})
+		if err != nil {
+			t.Fatalf("unexpected open error: %v", err)
+		}
+		defer stream.Close()
+
+		got := collect(t, stream)
+		if len(got) != 2 || got[0] != "one" || got[1] != "two" || refreshCalls.Load() != 1 {
+			t.Fatalf("got=%v refreshes=%d", got, refreshCalls.Load())
+		}
+	})
+
+	t.Run("POST 307 redirect on reconnect preserves GetBody and cross-origin preserves origin headers", func(t *testing.T) {
+		type postIn struct {
+			Body struct {
+				Prompt string `json:"prompt"`
+			} `body:"json"`
+		}
+		var bodies []string
+		var v1Calls atomic.Int32
+		rt := defgo.RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Host {
+			case "api.example.test":
+				var b []byte
+				if r.Body != nil {
+					b, _ = io.ReadAll(r.Body)
+				}
+				bodies = append(bodies, string(b))
+				if r.URL.Path == "/v1/events" {
+					if v1Calls.Add(1) == 1 {
+						return &http.Response{StatusCode: http.StatusTemporaryRedirect, Header: http.Header{"Location": {"/v2/events"}}, Body: http.NoBody}, nil
+					}
+					return &http.Response{StatusCode: http.StatusTemporaryRedirect, Header: http.Header{"Location": {"https://cdn.example.test/v3/events"}}, Body: http.NoBody}, nil
+				}
+				if r.Header.Get("Authorization") == "" {
+					return defgotest.TextResponse(http.StatusUnauthorized, "missing auth")(r)
+				}
+				return response(http.StatusOK, "text/event-stream", &brokenMidStreamBody{payload: "id: 1\ndata: one\n\n"}), nil
+			case "cdn.example.test":
+				if r.Header.Get("Authorization") != "" {
+					return defgotest.TextResponse(http.StatusBadRequest, "leaked auth cross-origin")(r)
+				}
+				var b []byte
+				if r.Body != nil {
+					b, _ = io.ReadAll(r.Body)
+				}
+				bodies = append(bodies, string(b))
+				return defgotest.SSEResponse(defgotest.SSEFrame{Data: "cdn"})(r)
+			default:
+				return defgotest.TextResponse(http.StatusNotFound, "404")(r)
+			}
+		})
+		c := defgo.NewClient(
+			defgo.WithEndpoints("https://api.example.test"),
+			defgo.WithTransport(rt),
+			defgo.WithMiddleware(
+				middleware.Redirects(nil),
+				middleware.BasicAuth("alice", "secret"),
+			),
+			defgo.WithRetry(defgo.RetryOptions{MaxRetries: 2, BaseDelay: time.Millisecond, Jitter: -1, Methods: []string{http.MethodPost}}),
+		)
+		evMux := sse.NewEventMux[string]().OnText("message", func(s string) string { return s })
+		op := sse.POST[postIn, string]("/v1/events", sse.WithEvents(evMux))
+		stream, err := op.Open(t.Context(), c, postIn{Body: struct {
+			Prompt string `json:"prompt"`
+		}{Prompt: "hi"}})
+		if err != nil {
+			t.Fatalf("unexpected open error: %v", err)
+		}
+		defer stream.Close()
+
+		got := collect(t, stream)
+		if len(got) != 2 || got[0] != "one" || got[1] != "cdn" {
+			t.Fatalf("got=%v bodies=%q", got, bodies)
+		}
+		if len(bodies) != 4 || bodies[3] != bodies[0] {
+			t.Fatalf("expected 307 POST GetBody preserved across reconnect, bodies=%q", bodies)
+		}
+	})
+
+	t.Run("non-replay HTTP status on reconnect with middleware does not rerun middleware", func(t *testing.T) {
+		var calls, outerCalls atomic.Int32
+		c := defgotest.NewClient(
+			defgo.RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				if calls.Add(1) == 1 {
+					return response(http.StatusOK, "text/event-stream", &brokenMidStreamBody{payload: "data: one\n\n"}), nil
+				}
+				return defgotest.TextResponse(http.StatusNotFound, "gone")(r)
+			}),
+			defgo.WithMiddleware(func(next http.RoundTripper) http.RoundTripper {
+				return defgo.RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					outerCalls.Add(1)
+					return next.RoundTrip(r)
+				})
+			}),
+			defgo.WithRetry(defgo.RetryOptions{MaxRetries: 1, BaseDelay: time.Millisecond, Jitter: -1}),
+		)
+		stream, err := op().Open(t.Context(), c, struct{}{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stream.Close()
+		var gotErr error
+		for _, err := range stream.Events() {
+			gotErr = err
+		}
+		var he *defgo.HTTPError
+		if !errors.As(gotErr, &he) || he.StatusCode != http.StatusNotFound || outerCalls.Load() != 1 {
+			t.Fatalf("err=%v outerCalls=%d", gotErr, outerCalls.Load())
+		}
+	})
+}
