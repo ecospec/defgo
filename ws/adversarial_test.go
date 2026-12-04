@@ -115,6 +115,7 @@ func TestAdversarial_RT05c_WSResolveErrorAfterPick(t *testing.T) {
 	})
 
 	b := balancer.NewP2C(&balancer.P2COptions{
+		PendingOnly: true,
 		Outlier: &balancer.OutlierOptions{
 			ConsecutiveFailures: 1,
 			BaseEjectionTime:    15 * time.Millisecond,
@@ -157,6 +158,27 @@ func TestAdversarial_RT05c_WSResolveErrorAfterPick(t *testing.T) {
 	}
 	if ep1Calls.Load() == before {
 		t.Fatalf("RT-05c: ep1 blackholed (ep1Calls=%d, ep2Calls=%d)", ep1Calls.Load(), ep2Calls.Load())
+	}
+
+	var pickEndCount, pickDoneCount atomic.Int32
+	cResolve := defgo.NewClient(
+		defgo.WithEndpoints("https://ep1.example.test"),
+		defgo.WithBalancer(balancer.BalancerFunc(func(info balancer.PickInfo) (balancer.PickResult, error) {
+			checkDone := func(counter *atomic.Int32, d balancer.DoneInfo) {
+				if d.Attempted || d.Code != balancer.PickFaultOK || d.Err == nil {
+					t.Errorf("unexpected DoneInfo: %+v", d)
+				}
+				counter.Add(1)
+			}
+			return balancer.PickResult{
+				Endpoint: info.Members[0].URL,
+				End:      func(d balancer.DoneInfo) { checkDone(&pickEndCount, d) },
+				Done:     func(d balancer.DoneInfo) { checkDone(&pickDoneCount, d) },
+			}, nil
+		})),
+	)
+	if _, err := op.Connect(t.Context(), cResolve, inReq{ID: "a/../b"}, ws.WithDialer(fakeDialer)); err == nil || pickEndCount.Load() != 1 || pickDoneCount.Load() != 1 {
+		t.Fatalf("err=%v end=%d done=%d", err, pickEndCount.Load(), pickDoneCount.Load())
 	}
 }
 

@@ -346,6 +346,7 @@ func TestAdversarial_RT05b_SSERewindAndResolveErrorsAfterPick(t *testing.T) {
 	})
 
 	b := balancer.NewP2C(&balancer.P2COptions{
+		PendingOnly: true,
 		Outlier: &balancer.OutlierOptions{
 			ConsecutiveFailures: 1,
 			BaseEjectionTime:    15 * time.Millisecond,
