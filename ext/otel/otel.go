@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ecospec/defgo"
+	"github.com/ecospec/defgo/internal/wire"
 	"github.com/ecospec/defgo/ws"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -39,67 +40,56 @@ var (
 	durationBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10}
 	defaultPorts    = map[string]int{"http": 80, "ws": 80, "https": 443, "wss": 443}
 	wsSchemes       = map[string]string{"http": "ws", "https": "wss"}
-	sensitiveExact  = map[string]bool{
-		"token": true, "bearer": true, "jwt": true, "key": true, "apikey": true, "secret": true,
-		"password": true, "passwd": true, "pwd": true, "pass": true, "auth": true, "authorization": true,
-		"sig": true, "signature": true, "cookie": true, "set-cookie": true, "credential": true,
-		"credentials": true, "awsaccesskeyid": true, "x-amz-credential": true, "x-goog-credential": true,
-	}
-	sensitiveSuffix = map[string]bool{"token": true, "secret": true, "key": true, "sig": true, "signature": true}
 )
 
-// Option configures OpenTelemetry instrumentation behavior.
-type Option func(*config)
-
-type config struct {
-	tp                                 trace.TracerProvider
-	mp                                 metric.MeterProvider
-	lp                                 otellog.LoggerProvider
-	propagator                         propagation.TextMapPropagator
-	sensitiveQueryKeys                 []string
-	version                            string
-	includeErr, http, sse, ws, wsQuery bool
-}
-
-type metrics struct {
-	operation, http, sseConnect, sseConnection, wsConnect metric.Float64Histogram
-	sseActive                                             metric.Int64UpDownCounter
-}
-
-type instrumentation struct {
-	config
-	tracer  trace.Tracer
-	logger  otellog.Logger
-	metrics metrics
-}
-
-func orNoop[T comparable](v T, err error, fb T) T {
-	if err != nil {
-		otel.Handle(err)
+type (
+	// Option configures OpenTelemetry instrumentation behavior.
+	Option func(*config)
+	config struct {
+		tp                                 trace.TracerProvider
+		mp                                 metric.MeterProvider
+		lp                                 otellog.LoggerProvider
+		propagator                         propagation.TextMapPropagator
+		sensitiveQueryKeys                 map[string]struct{}
+		version                            string
+		includeErr, http, sse, ws, wsQuery bool
 	}
-	return cmp.Or(v, fb)
-}
+	metrics struct {
+		operation, http, sseConnect, sseConnection, wsConnect metric.Float64Histogram
+		sseActive                                             metric.Int64UpDownCounter
+	}
+	instrumentation struct {
+		config
+		tracer  trace.Tracer
+		logger  otellog.Logger
+		metrics metrics
+	}
+)
 
 func newMetrics(m metric.Meter) metrics {
 	h := func(name string) metric.Float64Histogram {
 		v, err := m.Float64Histogram(name, metric.WithUnit("s"), metric.WithExplicitBucketBoundaries(durationBuckets...))
-		return orNoop[metric.Float64Histogram](v, err, noop.Float64Histogram{})
+		if err != nil {
+			otel.Handle(err)
+		}
+		return cmp.Or[metric.Float64Histogram](v, noop.Float64Histogram{})
 	}
 	a, err := m.Int64UpDownCounter("defgo.client.sse.active_streams", metric.WithUnit("{stream}"))
+	if err != nil {
+		otel.Handle(err)
+	}
 	return metrics{
 		h("defgo.client.operation.duration"), h("http.client.request.duration"),
 		h("defgo.client.sse.connect.duration"), h("defgo.client.sse.connection.duration"),
-		h("defgo.client.websocket.connect.duration"), orNoop[metric.Int64UpDownCounter](a, err, noop.Int64UpDownCounter{}),
+		h("defgo.client.websocket.connect.duration"), cmp.Or[metric.Int64UpDownCounter](a, noop.Int64UpDownCounter{}),
 	}
 }
-
 func recordDuration(ctx context.Context, h metric.Float64Histogram, start time.Time, attrs []attribute.KeyValue, errType string) {
 	if errType != "" {
 		attrs = append(attrs, attribute.String("error.type", errType))
 	}
 	h.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(attrs...))
 }
-
 func newInstrumentation(opts []Option) *instrumentation {
 	c := config{http: true, sse: true, ws: true, propagator: propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{})}
 	for _, opt := range opts {
@@ -131,7 +121,6 @@ func WithOpenTelemetry(opts ...Option) defgo.ClientOption {
 	}
 	return func(*defgo.Client) {}
 }
-
 func httpMW(opts []Option, attempt bool) defgo.Middleware {
 	if i := newInstrumentation(opts); i != nil {
 		if attempt {
@@ -155,7 +144,6 @@ func WSDialerMiddleware(opts ...Option) ws.DialerMiddleware {
 	}
 	return func(next ws.Dialer) ws.Dialer { return next }
 }
-
 func WithTracerProvider(tp trace.TracerProvider) Option   { return func(c *config) { c.tp = tp } }
 func WithMeterProvider(mp metric.MeterProvider) Option    { return func(c *config) { c.mp = mp } }
 func WithLoggerProvider(lp otellog.LoggerProvider) Option { return func(c *config) { c.lp = lp } }
@@ -169,250 +157,27 @@ func WithWSEnabled(v bool) Option                { return func(c *config) { c.ws
 func WithWSQueryPropagation(v bool) Option       { return func(c *config) { c.wsQuery = v } }
 func WithInstrumentationVersion(v string) Option { return func(c *config) { c.version = v } }
 func WithSensitiveQueryKeys(keys ...string) Option {
-	k := slices.Clone(keys)
-	return func(c *config) { c.sensitiveQueryKeys = append(c.sensitiveQueryKeys, k...) }
-}
-
-func matchSensitiveToken(tok string, extra []string) bool {
-	if sensitiveExact[tok] {
-		return true
+	set := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		set[strings.ToLower(k)] = struct{}{}
 	}
-	for _, k := range extra {
-		if strings.EqualFold(tok, k) {
-			return true
+	return func(c *config) {
+		if c.sensitiveQueryKeys == nil {
+			c.sensitiveQueryKeys = make(map[string]struct{}, len(set))
 		}
+		maps.Copy(c.sensitiveQueryKeys, set)
 	}
-	return false
-}
-
-func matchFoldSensitive(s string, extra []string) bool {
-	if len(s) <= 64 {
-		var buf [64]byte
-		hasUpper := false
-		for i := 0; i < len(s); i++ {
-			c := s[i]
-			if c >= 'A' && c <= 'Z' {
-				c += 'a' - 'A'
-				hasUpper = true
-			}
-			buf[i] = c
-		}
-		if hasUpper {
-			return matchSensitiveToken(string(buf[:len(s)]), extra)
-		}
-		return matchSensitiveToken(s, extra)
-	}
-	return matchSensitiveToken(strings.ToLower(s), extra)
-}
-
-func sensitiveKey(key string, extra []string) bool {
-	if strings.ContainsAny(key, "%+") {
-		if d, err := url.QueryUnescape(key); err == nil {
-			key = d
-		}
-	}
-	if matchFoldSensitive(key, extra) {
-		return true
-	}
-	start, segStart := -1, -1
-	for i := 0; i <= len(key); i++ {
-		split, segSplit := i == len(key), i == len(key)
-		if !split {
-			c := key[i]
-			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
-				split = true
-				segSplit = c != '-' && c != '_' && c != '.'
-			} else if start >= 0 && i > start && (key[i-1] >= 'a' && key[i-1] <= 'z' || key[i-1] >= '0' && key[i-1] <= '9') && c >= 'A' && c <= 'Z' {
-				if matchFoldSensitive(key[start:i], extra) {
-					return true
-				}
-				start = i
-				continue
-			} else {
-				if start < 0 {
-					start = i
-				}
-				if segStart < 0 {
-					segStart = i
-				}
-				continue
-			}
-		}
-		if segSplit && segStart >= 0 {
-			if matchFoldSensitive(key[segStart:i], extra) {
-				return true
-			}
-			segStart = -1
-		}
-		if split && start >= 0 {
-			if matchFoldSensitive(key[start:i], extra) {
-				return true
-			}
-			start = -1
-		}
-	}
-	return false
-}
-
-func redactQuery(raw string, extra []string) string {
-	var out strings.Builder
-	for rest := raw; rest != ""; {
-		end := len(rest)
-		if i := strings.IndexAny(rest, "&;"); i >= 0 {
-			end = i
-		}
-		part := rest[:end]
-		k, val, hasEq := strings.Cut(part, "=")
-		repPart := part
-		if sensitiveKey(k, extra) {
-			repPart = k + "=" + redactedValue
-		} else if hasEq && val != "" {
-			if repVal := redactParamValue(val, extra...); repVal != val {
-				repPart = k + "=" + repVal
-			}
-		}
-		if repPart != part {
-			if out.Len() == 0 {
-				out.Grow(len(raw))
-				out.WriteString(raw[:len(raw)-len(rest)])
-			}
-			out.WriteString(repPart)
-		} else if out.Len() > 0 {
-			out.WriteString(part)
-		}
-		if end == len(rest) {
-			break
-		}
-		if out.Len() > 0 {
-			out.WriteByte(rest[end])
-		}
-		rest = rest[end+1:]
-	}
-	return cmp.Or(out.String(), raw)
-}
-
-func redactParamValue(val string, extra ...string) string {
-	if rep := redactText(val, extra...); rep != val {
-		return rep
-	}
-	if strings.Contains(val, "%") {
-		if unesc, err := url.QueryUnescape(val); err == nil && unesc != val {
-			if rep := redactText(unesc, extra...); rep != unesc {
-				return url.QueryEscape(rep)
-			}
-		}
-	}
-	return val
-}
-
-func isSchemeChar(c byte) bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '.' || c == '-'
-}
-
-func redactBareQueries(text string, extra ...string) string {
-	if !strings.ContainsAny(text, "?#") || strings.IndexByte(text, '=') < 0 {
-		return text
-	}
-	var out strings.Builder
-	flushed, off := 0, 0
-	for off < len(text) {
-		rel := strings.IndexAny(text[off:], "?#")
-		if rel < 0 {
-			break
-		}
-		qStart := off + rel
-		end := len(text)
-		if i := strings.IndexAny(text[qStart+1:], " \t\r\n\"'<>`"); i >= 0 {
-			end = qStart + 1 + i
-		}
-		seg := text[qStart:end]
-		if strings.Contains(seg, "=") {
-			if rep := redactURL(seg, extra...); rep != seg {
-				if out.Len() == 0 {
-					out.Grow(len(text))
-				}
-				out.WriteString(text[flushed:qStart])
-				out.WriteString(rep)
-				flushed = end
-			}
-		}
-		off = end
-	}
-	if flushed == 0 {
-		return text
-	}
-	out.WriteString(text[flushed:])
-	return out.String()
-}
-
-func redactText(text string, extra ...string) string {
-	if strings.Contains(text, "//") && strings.ContainsAny(text, "@?#") {
-		var out strings.Builder
-		flushed, off := 0, 0
-		for {
-			rel := strings.Index(text[off:], "//")
-			if rel < 0 {
-				break
-			}
-			start, end := off+rel, len(text)
-			if start > off && text[start-1] == ':' {
-				for start--; start > off && isSchemeChar(text[start-1]); start-- {
-				}
-			}
-			if i := strings.IndexAny(text[off+rel+2:], " \t\r\n\"'<>`"); i >= 0 {
-				end = off + rel + 2 + i
-			}
-			if start == 0 && end == len(text) {
-				return redactURL(text, extra...)
-			}
-			if rep := redactURL(text[start:end], extra...); rep != text[start:end] {
-				if out.Len() == 0 {
-					out.Grow(len(text))
-				}
-				out.WriteString(text[flushed:start])
-				out.WriteString(rep)
-				flushed = end
-			}
-			off = end
-		}
-		if flushed > 0 {
-			out.WriteString(text[flushed:])
-			return redactBareQueries(out.String(), extra...)
-		}
-	}
-	return redactBareQueries(text, extra...)
 }
 
 func redactURL(rawURL string, extra ...string) string {
-	if !strings.ContainsAny(rawURL, "@?#") {
-		return rawURL
-	}
-	raw, frag, hasFrag := strings.Cut(rawURL, "#")
-	base, query, hasQuery := strings.Cut(raw, "?")
-	if i := strings.Index(base, "://"); (i >= 0 || strings.HasPrefix(base, "//")) && strings.Contains(base, "@") {
-		if strings.HasPrefix(base, "//") {
-			i = -1
-		}
-		auth, rest, hasPath := strings.Cut(base[i+3:], "/")
-		if _, host, ok := strings.CutLast(auth, "@"); ok {
-			base = base[:i+3] + redactedValue + ":" + redactedValue + "@" + host
-			if hasPath {
-				base += "/" + rest
-			}
+	var set map[string]struct{}
+	if len(extra) > 0 {
+		set = make(map[string]struct{}, len(extra))
+		for _, k := range extra {
+			set[strings.ToLower(k)] = struct{}{}
 		}
 	}
-	if hasQuery {
-		base += "?" + redactQuery(query, extra)
-	}
-	if hasFrag {
-		if strings.Contains(frag, "=") {
-			frag = redactQuery(frag, extra)
-		} else {
-			frag = redactText(frag, extra...)
-		}
-		base += "#" + frag
-	}
-	return base
+	return wire.RedactURL(rawURL, set)
 }
 
 type resolvedTarget struct {
@@ -428,7 +193,7 @@ func (t resolvedTarget) attributes() []attribute.KeyValue {
 	return append(t.serverAttributes(), attribute.String("url.full", t.urlFull))
 }
 
-func targetFromURL(u *url.URL, extra []string) resolvedTarget {
+func targetFromURL(u *url.URL, extra map[string]struct{}) resolvedTarget {
 	if u == nil {
 		return resolvedTarget{}
 	}
@@ -436,14 +201,14 @@ func targetFromURL(u *url.URL, extra []string) resolvedTarget {
 	if port == 0 {
 		port = defaultPorts[strings.ToLower(u.Scheme)]
 	}
-	return resolvedTarget{redactURL(u.String(), extra...), u.Hostname(), port}
+	return resolvedTarget{wire.RedactNetURL(u, extra), u.Hostname(), port}
 }
 
-func targetFromURLString(rawURL string, extra []string) resolvedTarget {
+func targetFromURLString(rawURL string, extra map[string]struct{}) resolvedTarget {
 	if u, err := url.Parse(rawURL); err == nil {
 		return targetFromURL(u, extra)
 	}
-	return resolvedTarget{urlFull: redactURL(rawURL, extra...)}
+	return resolvedTarget{urlFull: wire.RedactURL(rawURL, extra)}
 }
 
 func (i *instrumentation) responseTarget(cur resolvedTarget, respURL *url.URL, ws bool) resolvedTarget {
@@ -479,26 +244,19 @@ func operationName(info defgo.CallInfo) string {
 	}
 	name := "HTTP"
 	switch info.Kind {
-	case "", "http":
-		if m := normalizedMethod(info.Method); m != "_OTHER" {
-			name = m
-		}
 	case "sse":
 		name = "SSE"
 	case "ws":
 		name = "WS"
+	default:
+		if m := normalizedMethod(info.Method); m != "_OTHER" {
+			name = m
+		}
 	}
 	if info.Path != "" {
 		name += " " + info.Path
 	}
 	return name
-}
-
-func sliceOrNil[T any](s []T, wrap func([]T) attribute.Value) attribute.Value {
-	if s == nil {
-		return attribute.Value{}
-	}
-	return wrap(s)
 }
 
 func sliceAttr[T any](v reflect.Value, get func(reflect.Value) T, wrap func([]T) attribute.Value) attribute.Value {
@@ -508,31 +266,12 @@ func sliceAttr[T any](v reflect.Value, get func(reflect.Value) T, wrap func([]T)
 	}
 	return wrap(out)
 }
-
 func metaValue(value any) attribute.Value {
 	switch v := value.(type) {
 	case nil:
 		return attribute.Value{}
 	case string:
 		return attribute.StringValue(v)
-	case bool:
-		return attribute.BoolValue(v)
-	case int:
-		return attribute.IntValue(v)
-	case int64:
-		return attribute.Int64Value(v)
-	case float64:
-		return attribute.Float64Value(v)
-	case []string:
-		return sliceOrNil(v, attribute.StringSliceValue)
-	case []int:
-		return sliceOrNil(v, attribute.IntSliceValue)
-	case []int64:
-		return sliceOrNil(v, attribute.Int64SliceValue)
-	case []float64:
-		return sliceOrNil(v, attribute.Float64SliceValue)
-	case []bool:
-		return sliceOrNil(v, attribute.BoolSliceValue)
 	}
 	v := reflect.ValueOf(value)
 	switch v.Kind() {
@@ -580,21 +319,25 @@ func metaValue(value any) attribute.Value {
 	return attribute.StringValue(fmt.Sprint(value))
 }
 
-func metaAttributes(meta map[string]any, correlation string, sensitive ...string) []attribute.KeyValue {
+func metaAttributes(meta map[string]any, correlation string, extra ...map[string]struct{}) []attribute.KeyValue {
+	var sensitive map[string]struct{}
+	if len(extra) > 0 {
+		sensitive = extra[0]
+	}
 	var attrs []attribute.KeyValue
 	for key, value := range meta {
-		if sensitiveKey(key, sensitive) {
+		if wire.SensitiveKey(key, sensitive, nil) {
 			attrs = append(attrs, attribute.KeyValue{Key: attribute.Key("defgo.meta." + key), Value: attribute.StringValue(redactedValue)})
 			continue
 		}
 		if v := metaValue(value); v.Type() != attribute.INVALID {
 			switch v.Type() {
 			case attribute.STRING:
-				v = attribute.StringValue(redactText(v.AsString(), sensitive...))
+				v = attribute.StringValue(wire.RedactText(v.AsString(), sensitive))
 			case attribute.STRINGSLICE:
 				items := v.AsStringSlice()
 				for idx := range items {
-					items[idx] = redactText(items[idx], sensitive...)
+					items[idx] = wire.RedactText(items[idx], sensitive)
 				}
 				v = attribute.StringSliceValue(items)
 			}
@@ -606,7 +349,6 @@ func metaAttributes(meta map[string]any, correlation string, sensitive ...string
 	}
 	return attrs
 }
-
 func isCallerCancellation(ctx context.Context, err error) bool {
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return false
@@ -620,7 +362,6 @@ func isCallerCancellation(ctx context.Context, err error) bool {
 	}
 	return false
 }
-
 func errorType(err error) string {
 	if httpErr, ok := errors.AsType[*defgo.HTTPError](err); ok {
 		return strconv.Itoa(httpErr.StatusCode)
@@ -635,15 +376,13 @@ func errorType(err error) string {
 	}
 	return fmt.Sprintf("%T", err)
 }
-
 func (i *instrumentation) exceptionAttributes(err error) []attribute.KeyValue {
 	attrs := []attribute.KeyValue{attribute.String("exception.type", fmt.Sprintf("%T", err))}
 	if i.includeErr {
-		attrs = append(attrs, attribute.String("exception.message", redactText(err.Error(), i.sensitiveQueryKeys...)), attribute.String("exception.stacktrace", string(debug.Stack())))
+		attrs = append(attrs, attribute.String("exception.message", wire.RedactText(err.Error(), i.sensitiveQueryKeys)), attribute.String("exception.stacktrace", string(debug.Stack())))
 	}
 	return attrs
 }
-
 func (i *instrumentation) emitOperationLog(ctx context.Context, attrs []attribute.KeyValue, typ string, extra ...attribute.KeyValue) {
 	if i.logger == nil {
 		return
@@ -659,7 +398,6 @@ func (i *instrumentation) emitOperationLog(ctx context.Context, attrs []attribut
 	record.AddAttributes(extra...)
 	i.logger.Emit(ctx, record)
 }
-
 func (i *instrumentation) setSpanError(span trace.Span, typ, msg string) string {
 	span.SetAttributes(attribute.String("error.type", typ))
 	if !i.includeErr {
@@ -668,22 +406,19 @@ func (i *instrumentation) setSpanError(span trace.Span, typ, msg string) string 
 	span.SetStatus(codes.Error, msg)
 	return typ
 }
-
 func (i *instrumentation) fail(ctx context.Context, span trace.Span, err error, transport string, attempt bool) string {
 	if isCallerCancellation(ctx, err) {
 		span.AddEvent(transport + ".aborted")
 		return ""
 	}
-	typ := i.setSpanError(span, errorType(err), redactText(err.Error(), i.sensitiveQueryKeys...))
+	typ := i.setSpanError(span, errorType(err), wire.RedactText(err.Error(), i.sensitiveQueryKeys))
 	if attempt {
-		span.AddEvent("exception", trace.WithAttributes(i.exceptionAttributes(err)...))
-		if transport != "http" {
+		if span.AddEvent("exception", trace.WithAttributes(i.exceptionAttributes(err)...)); transport != "http" {
 			span.AddEvent(transport + ".error")
 		}
 	}
 	return typ
 }
-
 func (i *instrumentation) status(span trace.Span, status int) string {
 	if status > 0 {
 		span.SetAttributes(attribute.Int("http.response.status_code", status))
@@ -693,7 +428,6 @@ func (i *instrumentation) status(span trace.Span, status int) string {
 	}
 	return i.setSpanError(span, strconv.Itoa(status), http.StatusText(status))
 }
-
 func (i *instrumentation) middleware(next http.RoundTripper) http.RoundTripper {
 	return defgo.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		ctx := req.Context()
@@ -707,7 +441,7 @@ func (i *instrumentation) middleware(next http.RoundTripper) http.RoundTripper {
 			return next.RoundTrip(req)
 		}
 		opID, name := operationID(info.Meta), operationName(info)
-		attrs := append(metaAttributes(info.Meta, info.CorrelationID, i.sensitiveQueryKeys...), attribute.String("defgo.operation.name", name))
+		attrs := append(metaAttributes(info.Meta, info.CorrelationID, i.sensitiveQueryKeys), attribute.String("defgo.operation.name", name))
 		if opID != "" {
 			attrs = append(attrs, attribute.String("defgo.operation.id", opID))
 		}
@@ -715,8 +449,10 @@ func (i *instrumentation) middleware(next http.RoundTripper) http.RoundTripper {
 		opCtx, span := i.tracer.Start(ctx, name, trace.WithSpanKind(trace.SpanKindInternal), trace.WithAttributes(attrs...))
 		defer span.End()
 		resp, err := next.RoundTrip(req.Clone(opCtx))
-		var typ string
-		var extra []attribute.KeyValue
+		var (
+			typ   string
+			extra []attribute.KeyValue
+		)
 		if err != nil {
 			transport := kind
 			if kind == "ws" {
@@ -735,14 +471,12 @@ func (i *instrumentation) middleware(next http.RoundTripper) http.RoundTripper {
 		return resp, err
 	})
 }
-
 func (i *instrumentation) startAttempt(ctx context.Context, name, method string, target resolvedTarget, headers http.Header, meta map[string]any, attempt int, correlation string) (context.Context, trace.Span) {
 	if !trace.SpanContextFromContext(ctx).IsValid() {
 		ctx = i.propagator.Extract(ctx, propagation.HeaderCarrier(headers))
 	}
-	attrs := append(target.attributes(), metaAttributes(meta, correlation, i.sensitiveQueryKeys...)...)
 	normalized := normalizedMethod(method)
-	attrs = append(attrs, attribute.String("http.request.method", normalized))
+	attrs := append(append(target.attributes(), metaAttributes(meta, correlation, i.sensitiveQueryKeys)...), attribute.String("http.request.method", normalized))
 	if method != normalized {
 		attrs = append(attrs, attribute.String("http.request.method_original", method))
 	}
@@ -751,14 +485,12 @@ func (i *instrumentation) startAttempt(ctx context.Context, name, method string,
 	}
 	return i.tracer.Start(ctx, name, trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(attrs...))
 }
-
 func (i *instrumentation) inject(ctx context.Context, headers *http.Header) {
 	if *headers == nil {
 		*headers = make(http.Header)
 	}
 	i.propagator.Inject(ctx, propagation.HeaderCarrier(*headers))
 }
-
 func (i *instrumentation) attemptMiddleware(next http.RoundTripper) http.RoundTripper {
 	return defgo.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		info, _ := defgo.CallInfoFromContext(req.Context())
@@ -769,19 +501,15 @@ func (i *instrumentation) attemptMiddleware(next http.RoundTripper) http.RoundTr
 		return i.attempt(req, info, next, kind == "sse")
 	})
 }
-
 func (i *instrumentation) attempt(req *http.Request, info defgo.CallInfo, next http.RoundTripper, sse bool) (*http.Response, error) {
-	ctx := req.Context()
-	target := targetFromURL(req.URL, i.sensitiveQueryKeys)
-	method, name := req.Method, normalizedMethod(req.Method)
+	ctx, target, method, name := req.Context(), targetFromURL(req.URL, i.sensitiveQueryKeys), req.Method, normalizedMethod(req.Method)
 	if sse {
 		name, method = "SSE", cmp.Or(method, http.MethodGet)
 	} else if name == "_OTHER" {
 		name = "HTTP"
 	}
-	start := time.Now()
+	start, endSpan := time.Now(), true
 	spanCtx, span := i.startAttempt(ctx, name, method, target, req.Header, info.Meta, info.Attempt, info.CorrelationID)
-	endSpan := true
 	defer func() {
 		if endSpan {
 			span.End()
@@ -822,28 +550,29 @@ func (i *instrumentation) attempt(req *http.Request, info defgo.CallInfo, next h
 	if !sse || err != nil || resp == nil || status >= 400 {
 		return resp, err
 	}
-	span.AddEvent("sse.connected")
-	if resp.Body != nil {
+	if span.AddEvent("sse.connected"); resp.Body != nil {
 		// Do not mutate the transport's response object when transferring body ownership.
 		copyResp := *resp
 		i.metrics.sseActive.Add(spanCtx, 1, metric.WithAttributes(serverAttrs...))
 		copyResp.Body = &sseBody{ReadCloser: resp.Body, ctx: spanCtx, span: span, ins: i, started: time.Now(), attrs: serverAttrs}
-		resp = &copyResp
-		endSpan = false
+		resp, endSpan = &copyResp, false
 	}
 	return resp, nil
 }
 
-type sseBody struct {
-	io.ReadCloser
-	ctx                   context.Context
-	span                  trace.Span
-	ins                   *instrumentation
-	started               time.Time
-	attrs                 []attribute.KeyValue
-	finishOnce, closeOnce sync.Once
-	closeErr              error
-}
+type (
+	sseBody struct {
+		io.ReadCloser
+		ctx                   context.Context
+		span                  trace.Span
+		ins                   *instrumentation
+		started               time.Time
+		attrs                 []attribute.KeyValue
+		finishOnce, closeOnce sync.Once
+		closeErr              error
+	}
+	queryCarrier url.Values
+)
 
 func (b *sseBody) finish(err error) {
 	b.finishOnce.Do(func() {
@@ -858,7 +587,6 @@ func (b *sseBody) finish(err error) {
 		b.span.End()
 	})
 }
-
 func (b *sseBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	if err != nil {
@@ -870,7 +598,6 @@ func (b *sseBody) Read(p []byte) (int, error) {
 	}
 	return n, err
 }
-
 func (b *sseBody) Close() error {
 	b.closeOnce.Do(func() {
 		ctxErr := b.ctx.Err()
@@ -879,18 +606,13 @@ func (b *sseBody) Close() error {
 	})
 	return b.closeErr
 }
-
-type queryCarrier url.Values
-
 func (q queryCarrier) Get(key string) string { return url.Values(q).Get(key) }
 func (q queryCarrier) Set(key, value string) { url.Values(q).Set(key, value) }
 func (q queryCarrier) Keys() []string        { return slices.Collect(maps.Keys(q)) }
-
 func (i *instrumentation) wsDialer(next ws.Dialer) ws.Dialer {
 	return ws.DialerFunc(func(ctx context.Context, targetURL string, opts ws.DialOptions) (ws.DialResponse, error) {
 		info, _ := defgo.CallInfoFromContext(ctx)
-		target := targetFromURLString(targetURL, i.sensitiveQueryKeys)
-		start := time.Now()
+		target, start := targetFromURLString(targetURL, i.sensitiveQueryKeys), time.Now()
 		spanCtx, span := i.startAttempt(ctx, "WS", http.MethodGet, target, opts.Headers, info.Meta, info.Attempt, info.CorrelationID)
 		defer span.End()
 		if len(opts.Subprotocols) > 0 {

@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 	"uuid"
+
+	"github.com/ecospec/defgo/balancer"
 )
 
 func TestBridgeNewCorrelationID(t *testing.T) {
@@ -33,12 +35,13 @@ func TestBridgeNewCorrelationID(t *testing.T) {
 
 func TestBridgeStructs(t *testing.T) {
 	p := Placement{
-		Path:    map[string]string{"id": "42"},
-		Query:   url.Values{"filter": {"active"}},
+		Path:    "/items/42",
+		Query:   "filter=active",
+		RawPath: true,
 		Headers: http.Header{"X-Trace": {"abc"}},
 		Body:    map[string]string{"name": "widget"},
 	}
-	if p.Path["id"] != "42" || p.Query.Get("filter") != "active" || p.Headers.Get("X-Trace") != "abc" {
+	if p.Path != "/items/42" || p.Query != "filter=active" || !p.RawPath || p.Headers.Get("X-Trace") != "abc" {
 		t.Fatalf("unexpected Placement: %+v", p)
 	}
 	body, ok := p.Body.(map[string]string)
@@ -172,4 +175,29 @@ func TestBridgeHelpers(t *testing.T) {
 	if fallback.String() != "https://defgo.local/items" {
 		t.Fatalf("LogicalBaseURL fallback = %s", fallback)
 	}
+	bPolicy, bBudget := BuildRetryPolicy(RetryPolicy{
+		Budget: &RetryBudgetConfig{Disabled: true},
+		ShouldRetry: func(RetryDecisionInput) (bool, error) {
+			panic("boom")
+		},
+	}, "test: panic")
+	if bBudget == nil {
+		t.Fatal("expected non-nil budget")
+	}
+	if _, err := bPolicy.ShouldRetry(RetryDecisionInput{}); err == nil || !strings.Contains(err.Error(), "test: panic: boom") {
+		t.Fatalf("BuildRetryPolicy panic err = %v", err)
+	}
+	var endCalled, doneCalled bool
+	FinishPick(balancer.PickResult{
+		End:  func(balancer.DoneInfo) { endCalled = true },
+		Done: func(balancer.DoneInfo) { doneCalled = true },
+	}, balancer.DoneInfo{Attempted: true})
+	if !endCalled || !doneCalled {
+		t.Fatal("FinishPick missed callbacks")
+	}
+	synth := HTTPErrorResponse(http.StatusUnauthorized, http.Header{"X-Err": {"1"}}, []byte("nope"), nil)
+	if synth.StatusCode != http.StatusUnauthorized || synth.Header.Get("X-Err") != "1" {
+		t.Fatalf("HTTPErrorResponse = %+v", synth)
+	}
+	_ = synth.Body.Close()
 }

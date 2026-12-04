@@ -980,8 +980,31 @@ func TestOutlierNonMemberChild(t *testing.T) {
 	o := OutlierDetection(BalancerFunc(func(PickInfo) (PickResult, error) {
 		return PickResult{Endpoint: "external", Start: func() { events = append(events, "start") }, End: func(DoneInfo) { events = append(events, "end") }, Done: func(DoneInfo) { events = append(events, "done") }}, nil
 	}), OutlierOptions{}).(*outlierDetection)
-	finishPick(requirePick(t, o, memberInfo("a"), "external"), unavailable)
-	if !slices.Equal(events, []string{"start", "end", "done"}) || len(o.states.m) != 1 || o.states.m["external"] != nil {
+	extInfo := memberInfo("a")
+	finishPick(requirePick(t, o, extInfo, "external"), unavailable)
+	finishPick(requirePick(t, o, extInfo, "external"), DoneInfo{Attempted: true})
+	if !slices.Equal(events, []string{"start", "end", "done", "start", "end", "done"}) || len(o.states.m) != 1 || o.states.m["external"] != nil {
 		t.Fatal(events, o.states.m)
+	}
+	var calls int
+	flaky := OutlierDetection(BalancerFunc(func(info PickInfo) (PickResult, error) {
+		calls++
+		if calls > 1 {
+			return PickResult{}, ErrNoCandidate
+		}
+		return PickResult{Endpoint: info.Members[0].URL}, nil
+	}), OutlierOptions{})
+	twenty := make([]EndpointMember, 20)
+	for i := range twenty {
+		twenty[i] = EndpointMember{URL: fmt.Sprintf("https://n%d.test", i), Weight: 1}
+	}
+	info20 := PickInfo{Members: twenty}
+	rrOut := OutlierDetection(NewRoundRobin(), OutlierOptions{})
+	finishPick(requirePick(t, rrOut, info20, ""), DoneInfo{Attempted: true})
+	finishPick(requirePick(t, rrOut, info20, ""), DoneInfo{Attempted: true})
+	flakyInfo := memberInfo("a", "b")
+	finishPick(requirePick(t, flaky, flakyInfo, "a"), DoneInfo{Attempted: true})
+	if _, err := flaky.Pick(flakyInfo); !errors.Is(err, ErrNoCandidate) {
+		t.Fatalf("expected fast child error, got %v", err)
 	}
 }

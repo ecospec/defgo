@@ -715,8 +715,15 @@ func TestRootFastSlowAndDecodeCoverage(t *testing.T) {
 	type otherKey struct{}
 	parentWithKey := context.WithValue(t.Context(), otherKey{}, "hello")
 	cc := &callCtx{Context: parentWithKey, lci: lazyCallInfo{static: &callStatic{kind: "http"}}}
-	if cc.Value(otherKey{}) != "hello" {
-		t.Fatal("callCtx failed to delegate other key")
+	fc := &fastCallCtx{Context: parentWithKey, static: &callStatic{kind: "http"}}
+	if cc.Value(otherKey{}) != "hello" || fc.Value(otherKey{}) != "hello" {
+		t.Fatal("callCtx/fastCallCtx failed to delegate other key")
+	}
+	cNilNorm := NewClient(WithEndpoints("http://nilnorm.test"), WithTransport(RoundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200}, nil
+	})))
+	if b, err := GET[struct{}, []byte]("/").Do(t.Context(), cNilNorm, struct{}{}); err != nil || len(b) != 0 {
+		t.Fatalf("nil Header/Body normalizeRoundTrip = %q, %v", b, err)
 	}
 
 	if h := buildHeaders(nil, nil, nil, ""); len(h) != 0 {

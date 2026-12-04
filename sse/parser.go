@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"slices"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -15,7 +15,10 @@ import (
 
 const defaultMaxBufferSize = 64 * 1024
 
-var errBufferFault = fmt.Errorf("%w: SSE buffer limit exceeded", defgo.ErrBodyTooLarge)
+var (
+	errBufferFault = fmt.Errorf("%w: SSE buffer limit exceeded", defgo.ErrBodyTooLarge)
+	readerPool     = sync.Pool{New: func() any { return new(reader) }}
+)
 
 // RawEvent is a parsed SSE event before decoding by an EventMux.
 type RawEvent struct {
@@ -32,32 +35,49 @@ type reader struct {
 	eofErr                                               error
 	first, skipLF, hasData, hasRetry, bufValid, bufHasCR bool
 	event, prevEv                                        string
-	data, lineBuf, lastID, pendingID                     []byte
+	data, dataView, lineBuf, lastID, pendingID           []byte
 	retry                                                time.Duration
 	terminal                                             error
 }
 
-func newReader(r io.Reader, maxBufferSize int) *reader {
-	if maxBufferSize <= 0 {
-		maxBufferSize = defaultMaxBufferSize
+func newReader(src io.Reader, maxBufferSize int) *reader {
+	r := readerPool.Get().(*reader)
+	r.src, r.max, r.first = src, cmp.Or(maxBufferSize, defaultMaxBufferSize), true
+	if maxBufferSize < 0 {
+		r.max = defaultMaxBufferSize
 	}
-	return &reader{src: r, max: maxBufferSize, first: true}
+	return r
 }
-
+func releaseReader(r *reader) {
+	r.onID, r.src, r.eofErr, r.terminal, r.dataView = nil, nil, nil, nil, nil
+	r.event, r.prevEv, r.pos, r.end, r.retry = "", "", 0, 0, 0
+	r.first, r.skipLF, r.hasData, r.hasRetry, r.bufValid, r.bufHasCR = false, false, false, false, false, false
+	for _, bp := range [4]*[]byte{&r.data, &r.lineBuf, &r.lastID, &r.pendingID} {
+		if cap(*bp) > 8192 {
+			*bp = nil
+		} else {
+			*bp = (*bp)[:0]
+		}
+	}
+	readerPool.Put(r)
+}
+func (r *reader) payload() []byte {
+	if r.dataView != nil {
+		return r.dataView
+	}
+	return r.data
+}
 func (r *reader) lastEventID() string { return string(r.lastID) }
-
-func (r *reader) truncated() bool {
-	return len(r.lineBuf) > 0 || r.hasData || r.event != ""
-}
-
+func (r *reader) truncated() bool     { return len(r.lineBuf) > 0 || r.hasData || r.event != "" }
 func (r *reader) setID(id string) {
 	if id != "" {
-		r.lastID = append(r.lastID[:0], id...)
-		r.pendingID = append(r.pendingID[:0], id...)
+		r.lastID, r.pendingID = append(r.lastID[:0], id...), append(r.pendingID[:0], id...)
 	}
 }
-
 func (r *reader) refill() error {
+	if r.dataView != nil {
+		r.data, r.dataView = append(r.data[:0], r.dataView...), nil
+	}
 	if r.eofErr != nil {
 		r.pos, r.end = 0, 0
 		return r.eofErr
@@ -67,8 +87,7 @@ func (r *reader) refill() error {
 		if n > 0 {
 			chunk := r.buf[:n]
 			r.pos, r.end, r.eofErr = 0, n, err
-			r.bufValid = utf8.Valid(chunk)
-			r.bufHasCR = bytes.IndexByte(chunk, '\r') >= 0
+			r.bufValid, r.bufHasCR = utf8.Valid(chunk), bytes.IndexByte(chunk, '\r') >= 0
 			return nil
 		}
 		if err != nil {
@@ -119,58 +138,32 @@ func (r *reader) readLine() ([]byte, bool, error) {
 			r.pos = r.end
 			continue
 		}
-		r.pos += n + 1
-		if len(r.lineBuf) == 0 {
+		if r.pos += n + 1; len(r.lineBuf) == 0 {
 			return avail[:n], r.bufValid, nil
 		}
-		r.lineBuf = append(r.lineBuf, avail[:n]...)
-		return r.lineBuf, lineValid && r.bufValid, nil
+		return append(r.lineBuf, avail[:n]...), lineValid && r.bufValid, nil
 	}
 }
-
 func (r *reader) next() (RawEvent, error) {
 	ev, err := r.nextRaw()
 	if err == nil {
-		ev.ID, ev.Data = string(r.lastID), string(r.data)
+		ev.ID, ev.Data = string(r.lastID), string(r.payload())
 	}
 	return ev, err
 }
-
-func findColon(line []byte) int {
-	limit := min(len(line), 8)
-	for i := range limit {
-		if line[i] == ':' {
-			return i
-		}
-	}
-	if len(line) > 8 {
-		return findColonSlow(line)
-	}
-	return -1
-}
-
-func findColonSlow(line []byte) int {
-	if j := bytes.IndexByte(line[8:], ':'); j >= 0 {
-		return 8 + j
-	}
-	return -1
-}
-
-func hasNUL(b []byte) bool {
-	if len(b) <= 8 {
-		return slices.Contains(b, 0)
-	}
-	return bytes.IndexByte(b, 0) >= 0
-}
-
+func findColon(line []byte) int { return bytes.IndexByte(line, ':') }
+func hasNUL(b []byte) bool      { return bytes.IndexByte(b, 0) >= 0 }
 func (r *reader) nextRaw() (RawEvent, error) {
 	if r.terminal != nil {
 		return RawEvent{}, r.terminal
 	}
-	r.data = r.data[:0]
+	r.data, r.dataView = r.data[:0], nil
 	for {
-		var line []byte
-		var valid bool
+		var (
+			line  []byte
+			valid bool
+			err   error
+		)
 		if r.pos < r.end && !r.skipLF && !r.bufHasCR {
 			avail := r.buf[r.pos:r.end]
 			if avail[0] == '\n' {
@@ -184,19 +177,13 @@ func (r *reader) nextRaw() (RawEvent, error) {
 				goto parseLine
 			}
 		}
-		{
-			var err error
-			if line, valid, err = r.readLine(); err != nil {
-				r.terminal = err
-				return RawEvent{}, err
-			}
+		if line, valid, err = r.readLine(); err != nil {
+			r.terminal = err
+			return RawEvent{}, err
 		}
 	parseLine:
 		if r.first {
-			r.first = false
-			if len(line) >= 3 && line[0] == 0xef && line[1] == 0xbb && line[2] == 0xbf {
-				line = line[3:]
-			}
+			r.first, line = false, bytes.TrimPrefix(line, []byte{0xef, 0xbb, 0xbf})
 		}
 		if len(line) > 0 {
 			if line[0] == ':' {
@@ -205,17 +192,19 @@ func (r *reader) nextRaw() (RawEvent, error) {
 			if !valid && !utf8.Valid(line) {
 				line = []byte(string(bytes.Runes(line)))
 			}
-			var field, value []byte
+			field, value := line, []byte(nil)
 			if colon := findColon(line); colon > 0 {
-				field, value = line[:colon], line[colon+1:]
-				if len(value) > 0 && value[0] == ' ' {
-					value = value[1:]
-				}
-			} else {
-				field = line
+				field, value = line[:colon], bytes.TrimPrefix(line[colon+1:], []byte{' '})
 			}
 			switch string(field) {
 			case "data":
+				if !r.hasData && len(r.lineBuf) == 0 {
+					r.dataView, r.hasData = value, true
+					continue
+				}
+				if r.dataView != nil {
+					r.data, r.dataView = append(r.data[:0], r.dataView...), nil
+				}
 				if rem := r.max - len(r.data); len(value) > rem || (r.hasData && len(value) == rem) {
 					r.terminal = errBufferFault
 					return RawEvent{}, r.terminal
@@ -241,8 +230,7 @@ func (r *reader) nextRaw() (RawEvent, error) {
 						ms = -1
 						break
 					}
-					d := int64(c - '0')
-					if ms > (maxMS-d)/10 {
+					if d := int64(c - '0'); ms > (maxMS-d)/10 {
 						ms = maxMS
 					} else {
 						ms = ms*10 + d
@@ -256,8 +244,7 @@ func (r *reader) nextRaw() (RawEvent, error) {
 		}
 	emptyLine:
 		if !bytes.Equal(r.pendingID, r.lastID) {
-			r.lastID = append(r.lastID[:0], r.pendingID...)
-			if r.onID != nil {
+			if r.lastID = append(r.lastID[:0], r.pendingID...); r.onID != nil {
 				r.onID(r.lastID)
 			}
 		}

@@ -20,25 +20,6 @@ import (
 	"unsafe"
 )
 
-type BodyTypes struct {
-	Stream, Multipart reflect.Type
-	MakeMultipart     func(func(*multipart.Writer) error) any
-}
-
-type fieldLoc struct {
-	ptrOffs []uintptr
-	offset  uintptr
-}
-
-func (l fieldLoc) resolve(base unsafe.Pointer) unsafe.Pointer {
-	for _, off := range l.ptrOffs {
-		if base = *(*unsafe.Pointer)(unsafe.Add(base, off)); base == nil {
-			return nil
-		}
-	}
-	return unsafe.Add(base, l.offset)
-}
-
 const (
 	kindScalar uint8 = iota
 	kindSlice
@@ -54,36 +35,45 @@ const (
 	bodyCustom
 )
 
-type paramDesc struct {
-	base        reflect.Type
-	depth, kind uint8
-	elem        *paramDesc
-}
-
-type fieldStep struct {
-	loc                   fieldLoc
-	typ                   reflect.Type
-	tag, name, field, qEq string
-	omit, inline          bool
-	bodyMode              uint8
-	param                 *paramDesc
-	evalBody              func(unsafe.Pointer) (any, error)
-	projIdx               int
-	pathSlots             []int
-}
-
-type compiledPlan struct {
-	pt                           *PathTemplate
-	steps, querySteps, projSteps []fieldStep
-	projType                     reflect.Type
-	nilRequired, fastPaths       bool
-}
-
-type multipartPart struct {
-	name, text string
-	binary     bool
-	bytes      []byte
-}
+type (
+	BodyTypes struct {
+		Stream, Multipart reflect.Type
+		MakeMultipart     func(func(*multipart.Writer) error) any
+	}
+	fieldLoc struct {
+		ptrOffs []uintptr
+		offset  uintptr
+	}
+	paramDesc struct {
+		base        reflect.Type
+		depth, kind uint8
+		elem        *paramDesc
+	}
+	fieldStep struct {
+		loc                   fieldLoc
+		typ                   reflect.Type
+		tag, name, field, qEq string
+		omit, inline          bool
+		bodyMode, scalarKind  uint8
+		param                 *paramDesc
+		evalBody              func(unsafe.Pointer) (any, error)
+		projIdx               int
+		pathSlots             []int
+	}
+	compiledPlan struct {
+		pt                           *PathTemplate
+		steps, querySteps, projSteps []fieldStep
+		projType                     reflect.Type
+		headerCount                  int
+		nilRequired, fastPaths       bool
+		fastScalar                   bool
+	}
+	multipartPart struct {
+		name, text string
+		binary     bool
+		bytes      []byte
+	}
+)
 
 var (
 	bindingTags = [...]string{"path", "query", "header", "cookie", "body", "json"}
@@ -93,6 +83,15 @@ var (
 	valuesType  = reflect.TypeFor[url.Values]()
 	stringType  = reflect.TypeFor[string]()
 )
+
+func (l fieldLoc) resolve(base unsafe.Pointer) unsafe.Pointer {
+	for _, off := range l.ptrOffs {
+		if base = *(*unsafe.Pointer)(unsafe.Add(base, off)); base == nil {
+			return nil
+		}
+	}
+	return unsafe.Add(base, l.offset)
+}
 
 func ValidateValue(value any) error {
 	if v, ok := value.(interface{ Validate() error }); ok && v != nil {
@@ -111,42 +110,33 @@ func ValidToken(s string) bool {
 	})
 }
 
-func compileGeneric[In, R any](path, method string, bt BodyTypes, eval func(*compiledPlan, unsafe.Pointer) (R, error)) (func(In) (R, error), bool, error) {
+func Compile[In any](path, method string, bt BodyTypes) (func(In) (Placement, error), bool, error) {
 	typ := reflect.TypeFor[In]()
 	isPtr := typ != nil && typ.Kind() == reflect.Pointer
 	plan, noop, err := compilePlan(typ, path, method, bt)
 	if err != nil || noop {
-		var zero R
-		return func(In) (R, error) { return zero, nil }, noop, err
+		return func(In) (Placement, error) { return Placement{}, nil }, noop, err
 	}
-	return func(in In) (R, error) {
+	if plan.fastScalar {
+		return func(in In) (Placement, error) {
+			base := unsafe.Pointer(&in)
+			if isPtr {
+				base = *(*unsafe.Pointer)(base)
+			}
+			p, err := plan.evalFastScalar(base)
+			runtime.KeepAlive(in)
+			return p, err
+		}, false, nil
+	}
+	return func(in In) (Placement, error) {
 		base := unsafe.Pointer(&in)
 		if isPtr {
 			base = *(*unsafe.Pointer)(base)
 		}
-		r, err := eval(plan, base)
+		p, err := plan.eval(base)
 		runtime.KeepAlive(in)
-		return r, err
-	}, false, nil
-}
-
-func Compile[In any](path, method string, bt BodyTypes) (func(In) (Placement, error), error) {
-	fn, _, err := CompileOp[In](path, method, bt)
-	return fn, err
-}
-
-func CompileOp[In any](path, method string, bt BodyTypes) (func(In) (Placement, error), bool, error) {
-	return compileGeneric[In](path, method, bt, func(plan *compiledPlan, base unsafe.Pointer) (Placement, error) {
-		p, _, err := plan.eval(base, false)
 		return p, err
-	})
-}
-
-func CompileDirect[In any](path, method string, bt BodyTypes) (func(In) (DirectPlacement, error), bool, error) {
-	return compileGeneric[In](path, method, bt, func(plan *compiledPlan, base unsafe.Pointer) (DirectPlacement, error) {
-		_, d, err := plan.eval(base, true)
-		return d, err
-	})
+	}, false, nil
 }
 
 func compileType(typ reflect.Type, path, method string, bt BodyTypes) (func(reflect.Value) (Placement, error), error) {
@@ -171,8 +161,7 @@ func compileType(typ reflect.Type, path, method string, bt BodyTypes) (func(refl
 			}
 			ptr = root.Addr().UnsafePointer()
 		}
-		p, _, err := plan.eval(ptr, false)
-		return p, err
+		return plan.eval(ptr)
 	}, nil
 }
 
@@ -227,6 +216,23 @@ func hasCSVOpt(s, key string) bool {
 	return false
 }
 
+func fastScalarKind(ps *paramDesc, ptrOffs []uintptr) uint8 {
+	if len(ptrOffs) != 0 || ps.depth != 0 || ps.kind != kindScalar {
+		return 0
+	}
+	switch ps.base.Kind() {
+	case reflect.String:
+		return 1
+	case reflect.Int:
+		return 2
+	case reflect.Int64:
+		return 3
+	case reflect.Bool:
+		return 4
+	}
+	return 0
+}
+
 func compilePlan(typ reflect.Type, path, method string, bt BodyTypes) (*compiledPlan, bool, error) {
 	pt, err := CompilePathTemplate(path)
 	if err != nil {
@@ -238,7 +244,7 @@ func compilePlan(typ reflect.Type, path, method string, bt BodyTypes) (*compiled
 	if typ == nil || typ.Kind() != reflect.Struct {
 		return nil, false, errors.New("defgo: input must be a struct or pointer to struct")
 	}
-	plan, seen := &compiledPlan{pt: pt, fastPaths: pt.fastSegs}, map[string]bool{}
+	plan, seen := &compiledPlan{pt: pt, fastPaths: pt.fastSegs, fastScalar: true}, map[string]bool{}
 	var projected []reflect.StructField
 	var pathParams []string
 	hasBody := false
@@ -299,6 +305,7 @@ func compilePlan(typ reflect.Type, path, method string, bt BodyTypes) (*compiled
 			if method == http.MethodGet || method == http.MethodHead || method == "WS" {
 				return false, fmt.Errorf("defgo: %s cannot have a body", method)
 			}
+			plan.fastScalar = false
 			if tag == "json" {
 				if hasBody {
 					return false, errors.New("defgo: body and json projection cannot coexist")
@@ -328,13 +335,17 @@ func compilePlan(typ reflect.Type, path, method string, bt BodyTypes) (*compiled
 		if err != nil {
 			return false, fmt.Errorf("defgo: %s: %w", f.Name, err)
 		}
-		st := fieldStep{loc: loc, tag: tag, name: name, field: f.Name, omit: omit, param: ps}
+		sk := fastScalarKind(ps, loc.ptrOffs)
+		plan.fastScalar = plan.fastScalar && sk != 0 && tag != "cookie"
+		st := fieldStep{loc: loc, tag: tag, name: name, field: f.Name, omit: omit, scalarKind: sk, param: ps}
 		if tag == "query" {
 			st.qEq = url.QueryEscape(name) + "="
 			plan.querySteps = append(plan.querySteps, st)
 			return false, nil
 		}
-		if tag == "path" {
+		if tag == "header" || tag == "cookie" {
+			plan.headerCount++
+		} else {
 			pathParams = append(pathParams, name)
 			for si, seg := range pt.segments {
 				if seg.param && seg.text == name {
@@ -371,8 +382,7 @@ func compilePlan(typ reflect.Type, path, method string, bt BodyTypes) (*compiled
 
 func appendQueryVal(qb *strings.Builder, val string) {
 	for i := range len(val) {
-		c := val[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+		if c := val[i]; !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
 			qb.WriteString(url.QueryEscape(val))
 			return
 		}
@@ -380,15 +390,8 @@ func appendQueryVal(qb *strings.Builder, val string) {
 	qb.WriteString(val)
 }
 
-func applyStep(s *fieldStep, val string, direct bool, slots []string, hdrOut *http.Header, pPath *map[string]string) error {
+func applyStep(s *fieldStep, val string, slots []string, hdrOut *http.Header, hdrCap int) error {
 	if s.tag == "path" {
-		if !direct {
-			if *pPath == nil {
-				*pPath = make(map[string]string, 2)
-			}
-			(*pPath)[s.name] = val
-			return nil
-		}
 		for _, idx := range s.pathSlots {
 			slots[idx] = val
 		}
@@ -397,32 +400,21 @@ func applyStep(s *fieldStep, val string, direct bool, slots []string, hdrOut *ht
 	if s.tag == "cookie" && strings.ContainsFunc(val, unicode.IsControl) {
 		return fmt.Errorf("defgo: control character in cookie %s", s.name)
 	}
-	if s.tag == "header" && strings.ContainsFunc(val, func(r rune) bool {
-		return (r < ' ' && r != '\t') || r == 0x7f
-	}) {
+	if s.tag == "header" && strings.ContainsFunc(val, func(r rune) bool { return (r < ' ' && r != '\t') || r == 0x7f }) {
 		return fmt.Errorf("defgo: control character in header %s", s.name)
 	}
 	if *hdrOut == nil {
-		*hdrOut = make(http.Header, 4)
+		*hdrOut = make(http.Header, max(1, hdrCap))
 	}
 	if s.tag == "cookie" {
 		(&http.Request{Header: *hdrOut}).AddCookie(&http.Cookie{Name: s.name, Value: val})
-	} else if cur := (*hdrOut)[s.name]; cur == nil {
-		(*hdrOut)[s.name] = []string{val}
 	} else {
-		(*hdrOut)[s.name] = append(cur, val)
+		(*hdrOut)[s.name] = append((*hdrOut)[s.name], val)
 	}
 	return nil
 }
 
-func emitQuery(s *fieldStep, val string, direct bool, qb *strings.Builder, q *url.Values, nQuery int) {
-	if !direct {
-		if *q == nil {
-			*q = make(url.Values, nQuery)
-		}
-		(*q).Add(s.name, val)
-		return
-	}
+func emitQuery(s *fieldStep, val string, qb *strings.Builder) {
 	if qb.Len() > 0 {
 		qb.WriteByte('&')
 	}
@@ -430,28 +422,105 @@ func emitQuery(s *fieldStep, val string, direct bool, qb *strings.Builder, q *ur
 	appendQueryVal(qb, val)
 }
 
-func (plan *compiledPlan) eval(base unsafe.Pointer, direct bool) (p Placement, d DirectPlacement, err error) {
+func readFastScalar(kind uint8, ptr unsafe.Pointer, omit bool) (string, bool) {
+	switch kind {
+	case 1:
+		s := *(*string)(ptr)
+		return s, !omit || s != ""
+	case 2:
+		v := *(*int)(ptr)
+		return strconv.FormatInt(int64(v), 10), !omit || v != 0
+	case 3:
+		v := *(*int64)(ptr)
+		return strconv.FormatInt(v, 10), !omit || v != 0
+	default:
+		b := *(*bool)(ptr)
+		return strconv.FormatBool(b), !omit || b
+	}
+}
+
+func allocSlots(pt *PathTemplate, buf *[8]string) ([]string, bool) {
+	if len(pt.params) == 0 {
+		return buf[:0], false
+	}
+	if n := len(pt.segments); n <= len(*buf) {
+		return buf[:n], true
+	} else {
+		return make([]string, n), true
+	}
+}
+
+func (plan *compiledPlan) finishPath(slots []string, hasPath bool) (string, bool, error) {
+	if !hasPath {
+		return plan.pt.raw, plan.pt.fastStatic, nil
+	}
+	rawPath := plan.fastPaths
+	var pb strings.Builder
+	pb.Grow(len(plan.pt.raw) + 16)
+	for i, seg := range plan.pt.segments {
+		if i > 0 {
+			pb.WriteByte('/')
+		}
+		if !seg.param {
+			pb.WriteString(seg.text)
+			continue
+		}
+		val := slots[i]
+		if val == "" || val == "." || val == ".." || hasControl(val) {
+			return "", false, errors.New("defgo: invalid or missing path parameter: " + seg.text)
+		}
+		esc := url.PathEscape(val)
+		if rawPath && strings.IndexByte(esc, '%') >= 0 && (strings.Contains(esc, "%2e") || strings.Contains(esc, "%2E") || strings.Contains(esc, "%2f") || strings.Contains(esc, "%2F")) {
+			rawPath = false
+		}
+		pb.WriteString(esc)
+	}
+	return pb.String(), rawPath, nil
+}
+
+func (plan *compiledPlan) evalFastScalar(base unsafe.Pointer) (p Placement, err error) {
 	if base == nil {
 		if plan.nilRequired {
-			err = errors.New("defgo: nil input with non-optional fields")
-		} else if direct {
-			d.Path, d.RawPath = plan.pt.raw, plan.pt.fastStatic
+			return p, errors.New("defgo: nil input with non-optional fields")
 		}
-		return
+		p.Path, p.RawPath = plan.pt.raw, plan.pt.fastStatic
+		return p, nil
 	}
 	var slotBuf [8]string
-	slots, hasPath, rawPath := slotBuf[:0], direct && len(plan.pt.params) > 0, plan.fastPaths
-	if hasPath {
-		if n := len(plan.pt.segments); n <= len(slotBuf) {
-			slots = slotBuf[:n]
-		} else {
-			slots = make([]string, n)
+	slots, hasPath := allocSlots(plan.pt, &slotBuf)
+	for i := range plan.steps {
+		s := &plan.steps[i]
+		if val, ok := readFastScalar(s.scalarKind, unsafe.Add(base, s.loc.offset), s.omit); ok {
+			if err = applyStep(s, val, slots, &p.Headers, plan.headerCount); err != nil {
+				return p, err
+			}
 		}
 	}
-	hdrOut, bodyOut := &p.Headers, &p.Body
-	if direct {
-		hdrOut, bodyOut = &d.Headers, &d.Body
+	if len(plan.querySteps) > 0 {
+		var qb strings.Builder
+		qb.Grow(24 * len(plan.querySteps))
+		for i := range plan.querySteps {
+			s := &plan.querySteps[i]
+			if val, ok := readFastScalar(s.scalarKind, unsafe.Add(base, s.loc.offset), s.omit); ok {
+				emitQuery(s, val, &qb)
+			}
+		}
+		p.Query = qb.String()
 	}
+	p.Path, p.RawPath, err = plan.finishPath(slots, hasPath)
+	return p, err
+}
+
+func (plan *compiledPlan) eval(base unsafe.Pointer) (p Placement, err error) {
+	if base == nil {
+		if plan.nilRequired {
+			return p, errors.New("defgo: nil input with non-optional fields")
+		}
+		p.Path, p.RawPath = plan.pt.raw, plan.pt.fastStatic
+		return p, nil
+	}
+	var slotBuf [8]string
+	slots, hasPath := allocSlots(plan.pt, &slotBuf)
 	for i := range plan.steps {
 		s := &plan.steps[i]
 		ptr := s.loc.resolve(base)
@@ -459,17 +528,13 @@ func (plan *compiledPlan) eval(base unsafe.Pointer, direct bool) (p Placement, d
 			if ptr != nil && (!s.omit || !reflect.NewAt(s.typ, ptr).Elem().IsZero()) {
 				switch s.bodyMode {
 				case bodyCustom:
-					if *bodyOut, err = s.evalBody(ptr); err != nil {
-						return
+					if p.Body, err = s.evalBody(ptr); err != nil {
+						return p, err
 					}
 				case bodyJSONPtr:
-					if direct {
-						*bodyOut = reflect.NewAt(s.typ, ptr).Interface()
-					} else {
-						*bodyOut = reflect.NewAt(s.typ, ptr).Elem().Interface()
-					}
+					p.Body = reflect.NewAt(s.typ, ptr).Interface()
 				default:
-					*bodyOut = reflect.NewAt(s.typ, ptr).Elem().Interface()
+					p.Body = reflect.NewAt(s.typ, ptr).Elem().Interface()
 				}
 			}
 			continue
@@ -477,81 +542,54 @@ func (plan *compiledPlan) eval(base unsafe.Pointer, direct bool) (p Placement, d
 		var emitted bool
 		if ptr != nil && s.param.depth == 0 && s.param.kind == kindScalar {
 			if val, ok := encodeScalar(s.param.base, ptr, s.omit); ok {
-				if err = applyStep(s, val, direct, slots, hdrOut, &p.Path); err != nil {
-					return
+				if err = applyStep(s, val, slots, &p.Headers, plan.headerCount); err != nil {
+					return p, err
 				}
 				emitted = true
 			}
 		} else if emitted, err = encodeParam(s.param, ptr, s.field, s.omit, func(val string, _ []byte, _ bool) error {
-			return applyStep(s, val, direct, slots, hdrOut, &p.Path)
+			return applyStep(s, val, slots, &p.Headers, plan.headerCount)
 		}); err != nil {
-			return
+			return p, err
 		}
 		if !emitted && s.tag == "path" {
-			err = fmt.Errorf("defgo: missing required path parameter %s (nil or omitted field)", s.name)
-			return
+			return p, fmt.Errorf("defgo: missing required path parameter %s (nil or omitted field)", s.name)
 		}
 	}
-	var qb strings.Builder
-	if direct && len(plan.querySteps) > 0 {
+	if len(plan.querySteps) > 0 {
+		var qb strings.Builder
 		qb.Grow(24 * len(plan.querySteps))
-	}
-	for i := range plan.querySteps {
-		s := &plan.querySteps[i]
-		ptr := s.loc.resolve(base)
-		if ptr != nil && s.param.depth == 0 && s.param.kind == kindScalar {
-			if val, ok := encodeScalar(s.param.base, ptr, s.omit); ok {
-				emitQuery(s, val, direct, &qb, &p.Query, len(plan.querySteps))
+		for i := range plan.querySteps {
+			s := &plan.querySteps[i]
+			ptr := s.loc.resolve(base)
+			if ptr != nil && s.param.depth == 0 && s.param.kind == kindScalar {
+				if val, ok := encodeScalar(s.param.base, ptr, s.omit); ok {
+					emitQuery(s, val, &qb)
+				}
+				continue
 			}
-			continue
-		}
-		if _, err = encodeParam(s.param, ptr, s.field, s.omit, func(val string, _ []byte, _ bool) error {
-			emitQuery(s, val, direct, &qb, &p.Query, len(plan.querySteps))
-			return nil
-		}); err != nil {
-			return
-		}
-	}
-	if direct {
-		d.Query = qb.String()
-		if !hasPath {
-			d.Path, d.RawPath = plan.pt.raw, plan.pt.fastStatic
-		} else {
-			var pb strings.Builder
-			pb.Grow(len(plan.pt.raw) + 16)
-			for i, seg := range plan.pt.segments {
-				if i > 0 {
-					pb.WriteByte('/')
-				}
-				if !seg.param {
-					pb.WriteString(seg.text)
-					continue
-				}
-				val := slots[i]
-				if val == "" || val == "." || val == ".." || hasControl(val) {
-					err = errors.New("defgo: invalid or missing path parameter: " + seg.text)
-					return
-				}
-				esc := url.PathEscape(val)
-				if rawPath && (strings.Contains(esc, "%2e") || strings.Contains(esc, "%2E") || strings.Contains(esc, "%2f") || strings.Contains(esc, "%2F")) {
-					rawPath = false
-				}
-				pb.WriteString(esc)
+			if _, err = encodeParam(s.param, ptr, s.field, s.omit, func(val string, _ []byte, _ bool) error {
+				emitQuery(s, val, &qb)
+				return nil
+			}); err != nil {
+				return p, err
 			}
-			d.Path, d.RawPath = pb.String(), rawPath
 		}
+		p.Query = qb.String()
+	}
+	if p.Path, p.RawPath, err = plan.finishPath(slots, hasPath); err != nil {
+		return p, err
 	}
 	if plan.projType != nil {
 		v := reflect.New(plan.projType).Elem()
 		for i := range plan.projSteps {
-			ps := &plan.projSteps[i]
-			if ptr := ps.loc.resolve(base); ptr != nil {
-				v.Field(ps.projIdx).Set(reflect.NewAt(ps.typ, ptr).Elem())
+			if ps := &plan.projSteps[i]; ps.loc.resolve(base) != nil {
+				v.Field(ps.projIdx).Set(reflect.NewAt(ps.typ, ps.loc.resolve(base)).Elem())
 			}
 		}
-		*bodyOut = v.Interface()
+		p.Body = v.Interface()
 	}
-	return
+	return p, nil
 }
 
 func unwrapPtrType(t reflect.Type, seen map[reflect.Type]bool, errMsg string) (reflect.Type, uint8, error) {
@@ -568,17 +606,13 @@ func unwrapPtrType(t reflect.Type, seen map[reflect.Type]bool, errMsg string) (r
 func encodeScalar(t reflect.Type, ptr unsafe.Pointer, omit bool) (string, bool) {
 	switch t.Kind() {
 	case reflect.String:
-		s := *(*string)(ptr)
-		return s, !omit || s != ""
+		return readFastScalar(1, ptr, omit)
 	case reflect.Int:
-		v := *(*int)(ptr)
-		return strconv.FormatInt(int64(v), 10), !omit || v != 0
+		return readFastScalar(2, ptr, omit)
 	case reflect.Int64:
-		v := *(*int64)(ptr)
-		return strconv.FormatInt(v, 10), !omit || v != 0
+		return readFastScalar(3, ptr, omit)
 	case reflect.Bool:
-		b := *(*bool)(ptr)
-		return strconv.FormatBool(b), !omit || b
+		return readFastScalar(4, ptr, omit)
 	}
 	rv := reflect.NewAt(t, ptr).Elem()
 	if omit && rv.IsZero() {
@@ -668,19 +702,21 @@ func encodeParam(ps *paramDesc, ptr unsafe.Pointer, field string, omit bool, emi
 				err = errors.New("defgo: nil TextMarshaler")
 				break
 			}
-			var b []byte
-			if b, err = rv.Interface().(encoding.TextMarshaler).MarshalText(); err == nil {
+			if b, mErr := rv.Interface().(encoding.TextMarshaler).MarshalText(); mErr != nil {
+				err = mErr
+			} else {
 				emitted, err = true, emit(string(b), nil, false)
 			}
 		}
 	case kindSlice:
 		rv := reflect.NewAt(ps.base, ptr).Elem()
 		for i := range rv.Len() {
-			var ok bool
-			if ok, err = encodeParam(ps.elem, rv.Index(i).Addr().UnsafePointer(), "", false, emit); err != nil {
+			ok, sErr := encodeParam(ps.elem, rv.Index(i).Addr().UnsafePointer(), "", false, emit)
+			emitted = emitted || ok
+			if sErr != nil {
+				err = sErr
 				break
 			}
-			emitted = emitted || ok
 		}
 	default:
 		if val, ok := encodeScalar(ps.base, ptr, omit); ok {

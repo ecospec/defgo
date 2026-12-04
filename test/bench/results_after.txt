@@ -3,250 +3,250 @@ goos: darwin
 goarch: arm64
 pkg: github.com/ecospec/defgo/test/bench
 cpu: Apple M1 Max
-BenchmarkCompetitorsInMemoryGETJSON/defgo-10    	  713014	       743.5 ns/op	  65.90 MB/s	    1043 B/op	       9 allocs/op
-BenchmarkCompetitorsInMemoryGETJSON/defgo-10    	  799315	       763.3 ns/op	  64.19 MB/s	    1043 B/op	       9 allocs/op
-BenchmarkCompetitorsInMemoryGETJSON/defgo-10    	  690189	       770.4 ns/op	  63.61 MB/s	    1043 B/op	       9 allocs/op
-BenchmarkCompetitorsInMemoryGETJSON/defgo-10    	  854740	       709.1 ns/op	  69.10 MB/s	    1043 B/op	       9 allocs/op
-BenchmarkCompetitorsInMemoryGETJSON/defgo-10    	  791665	       771.1 ns/op	  63.55 MB/s	    1043 B/op	       9 allocs/op
-BenchmarkCompetitorsInMemoryGETJSON/resty-10    	  158467	      3869 ns/op	  12.66 MB/s	    4776 B/op	      37 allocs/op
-BenchmarkCompetitorsInMemoryGETJSON/resty-10    	  159253	      4031 ns/op	  12.15 MB/s	    4768 B/op	      37 allocs/op
-BenchmarkCompetitorsInMemoryGETJSON/resty-10    	  154635	      3786 ns/op	  12.94 MB/s	    4774 B/op	      37 allocs/op
-BenchmarkCompetitorsInMemoryGETJSON/resty-10    	  160272	      4804 ns/op	  10.20 MB/s	    4763 B/op	      37 allocs/op
-BenchmarkCompetitorsInMemoryGETJSON/resty-10    	  154316	      4676 ns/op	  10.48 MB/s	    4771 B/op	      37 allocs/op
-BenchmarkCompetitorsInMemoryGETJSON/req-10      	  143317	      4261 ns/op	  11.50 MB/s	    4678 B/op	      45 allocs/op
-BenchmarkCompetitorsInMemoryGETJSON/req-10      	  132477	      4378 ns/op	  11.19 MB/s	    4676 B/op	      45 allocs/op
-BenchmarkCompetitorsInMemoryGETJSON/req-10      	  142069	      4188 ns/op	  11.70 MB/s	    4678 B/op	      45 allocs/op
-BenchmarkCompetitorsInMemoryGETJSON/req-10      	  149474	      4463 ns/op	  10.98 MB/s	    4677 B/op	      45 allocs/op
-BenchmarkCompetitorsInMemoryGETJSON/req-10      	  143269	      4087 ns/op	  11.99 MB/s	    4676 B/op	      45 allocs/op
-BenchmarkCompetitorsInMemoryGETJSON/retryablehttp-10         	  498472	      1217 ns/op	  40.26 MB/s	    1482 B/op	      17 allocs/op
-BenchmarkCompetitorsInMemoryGETJSON/retryablehttp-10         	  512470	      1223 ns/op	  40.06 MB/s	    1482 B/op	      17 allocs/op
-BenchmarkCompetitorsInMemoryGETJSON/retryablehttp-10         	  490036	      1221 ns/op	  40.13 MB/s	    1482 B/op	      17 allocs/op
-BenchmarkCompetitorsInMemoryGETJSON/retryablehttp-10         	  488666	      1219 ns/op	  40.19 MB/s	    1482 B/op	      17 allocs/op
-BenchmarkCompetitorsInMemoryGETJSON/retryablehttp-10         	  491509	      1232 ns/op	  39.78 MB/s	    1482 B/op	      17 allocs/op
-BenchmarkCompetitorsInMemoryGETJSON/requests-10              	  299088	      1938 ns/op	  25.28 MB/s	    2510 B/op	      23 allocs/op
-BenchmarkCompetitorsInMemoryGETJSON/requests-10              	  303919	      2003 ns/op	  24.46 MB/s	    2511 B/op	      23 allocs/op
-BenchmarkCompetitorsInMemoryGETJSON/requests-10              	  304815	      1967 ns/op	  24.91 MB/s	    2510 B/op	      23 allocs/op
-BenchmarkCompetitorsInMemoryGETJSON/requests-10              	  312592	      2022 ns/op	  24.24 MB/s	    2509 B/op	      23 allocs/op
-BenchmarkCompetitorsInMemoryGETJSON/requests-10              	  302676	      2001 ns/op	  24.48 MB/s	    2510 B/op	      23 allocs/op
-BenchmarkCompetitorsInMemoryGETJSON/nethttp-10               	  514474	      1228 ns/op	  39.90 MB/s	    1457 B/op	      16 allocs/op
-BenchmarkCompetitorsInMemoryGETJSON/nethttp-10               	  475657	      1478 ns/op	  33.15 MB/s	    1457 B/op	      16 allocs/op
-BenchmarkCompetitorsInMemoryGETJSON/nethttp-10               	  480770	      1223 ns/op	  40.07 MB/s	    1458 B/op	      16 allocs/op
-BenchmarkCompetitorsInMemoryGETJSON/nethttp-10               	  502420	      1279 ns/op	  38.31 MB/s	    1458 B/op	      16 allocs/op
-BenchmarkCompetitorsInMemoryGETJSON/nethttp-10               	  504116	      1213 ns/op	  40.41 MB/s	    1459 B/op	      16 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/defgo-10           	  402900	      1491 ns/op	  32.86 MB/s	    1860 B/op	      19 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/defgo-10           	  395366	      1519 ns/op	  32.25 MB/s	    1859 B/op	      19 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/defgo-10           	  381386	      1654 ns/op	  29.62 MB/s	    1858 B/op	      19 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/defgo-10           	  394669	      2400 ns/op	  20.41 MB/s	    1858 B/op	      19 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/defgo-10           	  157135	      4617 ns/op	  10.61 MB/s	    1857 B/op	      19 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/resty-10           	   45633	     14397 ns/op	   3.40 MB/s	    6188 B/op	      56 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/resty-10           	   55424	     12036 ns/op	   4.07 MB/s	    6202 B/op	      56 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/resty-10           	   80860	      6612 ns/op	   7.41 MB/s	    6222 B/op	      56 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/resty-10           	   99020	      7550 ns/op	   6.49 MB/s	    6203 B/op	      56 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/resty-10           	  102534	      6009 ns/op	   8.15 MB/s	    6233 B/op	      56 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/req-10             	   94668	      6493 ns/op	   7.55 MB/s	    6892 B/op	      67 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/req-10             	   82700	      7811 ns/op	   6.27 MB/s	    6893 B/op	      67 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/req-10             	   90993	      6463 ns/op	   7.58 MB/s	    6893 B/op	      67 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/req-10             	   81096	      6581 ns/op	   7.45 MB/s	    6894 B/op	      67 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/req-10             	   98917	      6085 ns/op	   8.05 MB/s	    6894 B/op	      67 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/retryablehttp-10   	  263854	      2400 ns/op	  20.42 MB/s	    2649 B/op	      34 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/retryablehttp-10   	  264639	      2301 ns/op	  21.29 MB/s	    2648 B/op	      34 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/retryablehttp-10   	  262429	      2284 ns/op	  21.46 MB/s	    2648 B/op	      34 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/retryablehttp-10   	  261387	      2304 ns/op	  21.27 MB/s	    2646 B/op	      34 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/retryablehttp-10   	  264902	      2288 ns/op	  21.42 MB/s	    2645 B/op	      34 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/requests-10        	  181214	      3295 ns/op	  14.87 MB/s	    4177 B/op	      43 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/requests-10        	  177890	      3392 ns/op	  14.44 MB/s	    4178 B/op	      43 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/requests-10        	  188356	      3246 ns/op	  15.10 MB/s	    4178 B/op	      43 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/requests-10        	  176402	      3278 ns/op	  14.95 MB/s	    4180 B/op	      43 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/requests-10        	  184425	      3232 ns/op	  15.16 MB/s	    4179 B/op	      43 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/nethttp-10         	  272266	      2268 ns/op	  21.61 MB/s	    2600 B/op	      31 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/nethttp-10         	  279567	      2213 ns/op	  22.14 MB/s	    2600 B/op	      31 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/nethttp-10         	  272728	      2195 ns/op	  22.33 MB/s	    2600 B/op	      31 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/nethttp-10         	  271099	      2216 ns/op	  22.11 MB/s	    2599 B/op	      31 allocs/op
-BenchmarkCompetitorsInMemoryBoundPOSTJSON/nethttp-10         	  264243	      2537 ns/op	  19.31 MB/s	    2598 B/op	      31 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/defgo-10                	   10057	     58493 ns/op	   0.84 MB/s	    5666 B/op	      64 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/defgo-10                	   10000	     56177 ns/op	   0.87 MB/s	    5664 B/op	      64 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/defgo-10                	   10000	     59073 ns/op	   0.83 MB/s	    5627 B/op	      64 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/defgo-10                	   10000	     55842 ns/op	   0.88 MB/s	    5648 B/op	      64 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/defgo-10                	   10000	     55989 ns/op	   0.88 MB/s	    5643 B/op	      64 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/resty-10                	   10000	     63612 ns/op	   0.77 MB/s	    9970 B/op	      90 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/resty-10                	    8488	     91793 ns/op	   0.53 MB/s	    9893 B/op	      90 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/resty-10                	    9794	     64065 ns/op	   0.76 MB/s	    9846 B/op	      90 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/resty-10                	    8197	     75504 ns/op	   0.65 MB/s	    9837 B/op	      90 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/resty-10                	    8115	     78993 ns/op	   0.62 MB/s	    9786 B/op	      90 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/req-10                  	    6800	     78186 ns/op	   0.63 MB/s	   14488 B/op	     119 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/req-10                  	    7137	     79422 ns/op	   0.62 MB/s	   14508 B/op	     119 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/req-10                  	    8258	     81897 ns/op	   0.60 MB/s	   14513 B/op	     119 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/req-10                  	    7189	     88564 ns/op	   0.55 MB/s	   14496 B/op	     119 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/req-10                  	    7564	     75278 ns/op	   0.65 MB/s	   14519 B/op	     119 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/retryablehttp-10        	   10000	     60181 ns/op	   0.81 MB/s	    6186 B/op	      73 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/retryablehttp-10        	    9856	     60438 ns/op	   0.81 MB/s	    6174 B/op	      73 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/retryablehttp-10        	    9650	     62621 ns/op	   0.78 MB/s	    6162 B/op	      73 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/retryablehttp-10        	    9918	     64908 ns/op	   0.75 MB/s	    6163 B/op	      73 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/retryablehttp-10        	    8823	     67672 ns/op	   0.72 MB/s	    6173 B/op	      73 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/requests-10             	    8559	     66956 ns/op	   0.73 MB/s	    7110 B/op	      78 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/requests-10             	    9727	     66449 ns/op	   0.74 MB/s	    7106 B/op	      78 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/requests-10             	    9084	     96656 ns/op	   0.51 MB/s	    7093 B/op	      78 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/requests-10             	    8650	     68080 ns/op	   0.72 MB/s	    7092 B/op	      78 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/requests-10             	    9898	     66160 ns/op	   0.74 MB/s	    7082 B/op	      78 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/nethttp-10              	    8515	     59213 ns/op	   0.83 MB/s	    6144 B/op	      72 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/nethttp-10              	   10000	     57686 ns/op	   0.85 MB/s	    6151 B/op	      72 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/nethttp-10              	   10000	     58329 ns/op	   0.84 MB/s	    6140 B/op	      72 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/nethttp-10              	   10000	     56798 ns/op	   0.86 MB/s	    6155 B/op	      72 allocs/op
-BenchmarkCompetitorsKeepAliveGETJSON/nethttp-10              	   10000	     66588 ns/op	   0.74 MB/s	    6138 B/op	      72 allocs/op
-BenchmarkCompetitorsRetry503Failover/defgo-10                	  396406	      1525 ns/op	  32.14 MB/s	    1994 B/op	      19 allocs/op
-BenchmarkCompetitorsRetry503Failover/defgo-10                	  393675	      1685 ns/op	  29.07 MB/s	    1994 B/op	      19 allocs/op
-BenchmarkCompetitorsRetry503Failover/defgo-10                	  206528	      3106 ns/op	  15.78 MB/s	    1992 B/op	      19 allocs/op
-BenchmarkCompetitorsRetry503Failover/defgo-10                	  218946	      2420 ns/op	  20.25 MB/s	    1993 B/op	      19 allocs/op
-BenchmarkCompetitorsRetry503Failover/defgo-10                	  333854	      1824 ns/op	  26.87 MB/s	    1992 B/op	      19 allocs/op
-BenchmarkCompetitorsRetry503Failover/resty-10                	   75595	      8932 ns/op	   5.49 MB/s	    8335 B/op	      66 allocs/op
-BenchmarkCompetitorsRetry503Failover/resty-10                	   78933	      7543 ns/op	   6.50 MB/s	    8369 B/op	      66 allocs/op
-BenchmarkCompetitorsRetry503Failover/resty-10                	   76686	      8095 ns/op	   6.05 MB/s	    8350 B/op	      66 allocs/op
-BenchmarkCompetitorsRetry503Failover/resty-10                	   83236	      7309 ns/op	   6.70 MB/s	    8362 B/op	      66 allocs/op
-BenchmarkCompetitorsRetry503Failover/resty-10                	   79954	      7441 ns/op	   6.59 MB/s	    8370 B/op	      66 allocs/op
-BenchmarkCompetitorsRetry503Failover/req-10                  	   63045	      9663 ns/op	   5.07 MB/s	    8364 B/op	      85 allocs/op
-BenchmarkCompetitorsRetry503Failover/req-10                  	   61742	      9677 ns/op	   5.06 MB/s	    8363 B/op	      85 allocs/op
-BenchmarkCompetitorsRetry503Failover/req-10                  	   62887	      9693 ns/op	   5.06 MB/s	    8362 B/op	      85 allocs/op
-BenchmarkCompetitorsRetry503Failover/req-10                  	   50186	     11405 ns/op	   4.30 MB/s	    8353 B/op	      85 allocs/op
-BenchmarkCompetitorsRetry503Failover/req-10                  	   55850	     14350 ns/op	   3.41 MB/s	    8361 B/op	      85 allocs/op
-BenchmarkCompetitorsRetry503Failover/retryablehttp-10        	  281924	      2552 ns/op	  19.20 MB/s	    2547 B/op	      30 allocs/op
-BenchmarkCompetitorsRetry503Failover/retryablehttp-10        	  264002	      2361 ns/op	  20.75 MB/s	    2547 B/op	      30 allocs/op
-BenchmarkCompetitorsRetry503Failover/retryablehttp-10        	  189328	      2770 ns/op	  17.69 MB/s	    2546 B/op	      30 allocs/op
-BenchmarkCompetitorsRetry503Failover/retryablehttp-10        	  207157	      3345 ns/op	  14.65 MB/s	    2546 B/op	      30 allocs/op
-BenchmarkCompetitorsRetry503Failover/retryablehttp-10        	  287071	      2359 ns/op	  20.77 MB/s	    2549 B/op	      30 allocs/op
-BenchmarkCompetitorsSSE1000Events/defgo-10                   	    1605	    375898 ns/op	 212.25 MB/s	   18581 B/op	    1074 allocs/op
-BenchmarkCompetitorsSSE1000Events/defgo-10                   	    1624	    384484 ns/op	 207.51 MB/s	   18569 B/op	    1074 allocs/op
-BenchmarkCompetitorsSSE1000Events/defgo-10                   	    1599	    375972 ns/op	 212.21 MB/s	   18579 B/op	    1074 allocs/op
-BenchmarkCompetitorsSSE1000Events/defgo-10                   	    1603	    377233 ns/op	 211.50 MB/s	   18569 B/op	    1074 allocs/op
-BenchmarkCompetitorsSSE1000Events/defgo-10                   	    1596	    385721 ns/op	 206.85 MB/s	   18569 B/op	    1074 allocs/op
-BenchmarkCompetitorsSSE1000Events/tmaxmax_go_sse-10          	    1156	    526255 ns/op	 151.61 MB/s	  270291 B/op	    5026 allocs/op
-BenchmarkCompetitorsSSE1000Events/tmaxmax_go_sse-10          	    1141	    530972 ns/op	 150.26 MB/s	  270230 B/op	    5026 allocs/op
-BenchmarkCompetitorsSSE1000Events/tmaxmax_go_sse-10          	    1118	    545127 ns/op	 146.36 MB/s	  270232 B/op	    5026 allocs/op
-BenchmarkCompetitorsSSE1000Events/tmaxmax_go_sse-10          	    1087	    524312 ns/op	 152.17 MB/s	  270247 B/op	    5026 allocs/op
-BenchmarkCompetitorsSSE1000Events/tmaxmax_go_sse-10          	    1158	    524411 ns/op	 152.14 MB/s	  270277 B/op	    5026 allocs/op
-BenchmarkCompetitorsSSE1000Events/bufio_Scanner-10           	    1623	    365862 ns/op	 218.08 MB/s	  123203 B/op	    2024 allocs/op
-BenchmarkCompetitorsSSE1000Events/bufio_Scanner-10           	    1664	    365339 ns/op	 218.39 MB/s	  123183 B/op	    2024 allocs/op
-BenchmarkCompetitorsSSE1000Events/bufio_Scanner-10           	    1653	    367351 ns/op	 217.19 MB/s	  123174 B/op	    2024 allocs/op
-BenchmarkCompetitorsSSE1000Events/bufio_Scanner-10           	    1567	    379326 ns/op	 210.34 MB/s	  123207 B/op	    2024 allocs/op
-BenchmarkCompetitorsSSE1000Events/bufio_Scanner-10           	    1572	    383969 ns/op	 207.79 MB/s	  123190 B/op	    2024 allocs/op
-BenchmarkCompetitorsWSEcho/64B/defgo-10                      	   12687	     44767 ns/op	   1.43 MB/s	      72 B/op	       3 allocs/op
-BenchmarkCompetitorsWSEcho/64B/defgo-10                      	   14574	     40872 ns/op	   1.57 MB/s	      72 B/op	       3 allocs/op
-BenchmarkCompetitorsWSEcho/64B/defgo-10                      	   16044	     35588 ns/op	   1.80 MB/s	      72 B/op	       3 allocs/op
-BenchmarkCompetitorsWSEcho/64B/defgo-10                      	   18946	     32776 ns/op	   1.95 MB/s	      72 B/op	       3 allocs/op
-BenchmarkCompetitorsWSEcho/64B/defgo-10                      	   20620	     29949 ns/op	   2.14 MB/s	      72 B/op	       3 allocs/op
-BenchmarkCompetitorsWSEcho/64B/coder_websocket-10            	   20247	     26828 ns/op	   2.39 MB/s	     976 B/op	      15 allocs/op
-BenchmarkCompetitorsWSEcho/64B/coder_websocket-10            	   26304	     22572 ns/op	   2.84 MB/s	     976 B/op	      15 allocs/op
-BenchmarkCompetitorsWSEcho/64B/coder_websocket-10            	   24944	     24917 ns/op	   2.57 MB/s	     976 B/op	      15 allocs/op
-BenchmarkCompetitorsWSEcho/64B/coder_websocket-10            	   23842	     27381 ns/op	   2.34 MB/s	     976 B/op	      15 allocs/op
-BenchmarkCompetitorsWSEcho/64B/coder_websocket-10            	   21956	     29510 ns/op	   2.17 MB/s	     976 B/op	      15 allocs/op
-BenchmarkCompetitorsWSEcho/64B/gorilla_websocket-10          	   24720	     23183 ns/op	   2.76 MB/s	     576 B/op	       5 allocs/op
-BenchmarkCompetitorsWSEcho/64B/gorilla_websocket-10          	   28827	     23224 ns/op	   2.76 MB/s	     576 B/op	       5 allocs/op
-BenchmarkCompetitorsWSEcho/64B/gorilla_websocket-10          	   26310	     22459 ns/op	   2.85 MB/s	     576 B/op	       5 allocs/op
-BenchmarkCompetitorsWSEcho/64B/gorilla_websocket-10          	   20386	     26746 ns/op	   2.39 MB/s	     576 B/op	       5 allocs/op
-BenchmarkCompetitorsWSEcho/64B/gorilla_websocket-10          	   23473	     26910 ns/op	   2.38 MB/s	     576 B/op	       5 allocs/op
-BenchmarkCompetitorsWSEcho/16KB/defgo-10                     	    8702	     75473 ns/op	 217.08 MB/s	   16392 B/op	       4 allocs/op
-BenchmarkCompetitorsWSEcho/16KB/defgo-10                     	    7768	    111067 ns/op	 147.51 MB/s	   16392 B/op	       4 allocs/op
-BenchmarkCompetitorsWSEcho/16KB/defgo-10                     	    7544	     76833 ns/op	 213.24 MB/s	   16392 B/op	       4 allocs/op
-BenchmarkCompetitorsWSEcho/16KB/defgo-10                     	    9068	     65578 ns/op	 249.84 MB/s	   16392 B/op	       4 allocs/op
-BenchmarkCompetitorsWSEcho/16KB/defgo-10                     	    8301	     68415 ns/op	 239.48 MB/s	   16392 B/op	       4 allocs/op
-BenchmarkCompetitorsWSEcho/16KB/coder_websocket-10           	    7526	     78563 ns/op	 208.54 MB/s	   39592 B/op	      64 allocs/op
-BenchmarkCompetitorsWSEcho/16KB/coder_websocket-10           	    8947	     80748 ns/op	 202.90 MB/s	   39592 B/op	      64 allocs/op
-BenchmarkCompetitorsWSEcho/16KB/coder_websocket-10           	    8554	     80752 ns/op	 202.89 MB/s	   39592 B/op	      64 allocs/op
-BenchmarkCompetitorsWSEcho/16KB/coder_websocket-10           	    6781	     86903 ns/op	 188.53 MB/s	   39592 B/op	      64 allocs/op
-BenchmarkCompetitorsWSEcho/16KB/coder_websocket-10           	    7320	     80037 ns/op	 204.70 MB/s	   39592 B/op	      64 allocs/op
-BenchmarkCompetitorsWSEcho/16KB/gorilla_websocket-10         	    6346	     78909 ns/op	 207.63 MB/s	   37848 B/op	      27 allocs/op
-BenchmarkCompetitorsWSEcho/16KB/gorilla_websocket-10         	    7186	     76951 ns/op	 212.91 MB/s	   37848 B/op	      27 allocs/op
-BenchmarkCompetitorsWSEcho/16KB/gorilla_websocket-10         	    8335	     88431 ns/op	 185.27 MB/s	   37849 B/op	      27 allocs/op
-BenchmarkCompetitorsWSEcho/16KB/gorilla_websocket-10         	    6990	     82865 ns/op	 197.72 MB/s	   37848 B/op	      27 allocs/op
-BenchmarkCompetitorsWSEcho/16KB/gorilla_websocket-10         	    8296	     78179 ns/op	 209.57 MB/s	   37848 B/op	      27 allocs/op
-BenchmarkHTTPDispatchEmpty-10                                	 2335353	       252.5 ns/op	     576 B/op	       4 allocs/op
-BenchmarkHTTPDispatchEmpty-10                                	 2467772	       250.9 ns/op	     576 B/op	       4 allocs/op
-BenchmarkHTTPDispatchEmpty-10                                	 2333170	       281.8 ns/op	     576 B/op	       4 allocs/op
-BenchmarkHTTPDispatchEmpty-10                                	 1636062	       402.4 ns/op	     576 B/op	       4 allocs/op
-BenchmarkHTTPDispatchEmpty-10                                	 1000000	       563.3 ns/op	     576 B/op	       4 allocs/op
-BenchmarkHTTPBoundPostJSON-10                                	  299516	      2287 ns/op	  21.43 MB/s	    1858 B/op	      19 allocs/op
-BenchmarkHTTPBoundPostJSON-10                                	  317667	      2539 ns/op	  19.30 MB/s	    1858 B/op	      19 allocs/op
-BenchmarkHTTPBoundPostJSON-10                                	  245072	      2339 ns/op	  20.95 MB/s	    1858 B/op	      19 allocs/op
-BenchmarkHTTPBoundPostJSON-10                                	  288092	      3694 ns/op	  13.26 MB/s	    1857 B/op	      19 allocs/op
-BenchmarkHTTPBoundPostJSON-10                                	  355555	      1970 ns/op	  24.88 MB/s	    1858 B/op	      19 allocs/op
-BenchmarkWireResolveURL-10                                   	 1000000	       646.9 ns/op	     976 B/op	       9 allocs/op
-BenchmarkWireResolveURL-10                                   	 1000000	       635.7 ns/op	     976 B/op	       9 allocs/op
-BenchmarkWireResolveURL-10                                   	 1000000	       614.0 ns/op	     976 B/op	       9 allocs/op
-BenchmarkWireResolveURL-10                                   	  994021	       591.2 ns/op	     976 B/op	       9 allocs/op
-BenchmarkWireResolveURL-10                                   	 1000000	       588.7 ns/op	     976 B/op	       9 allocs/op
-BenchmarkBalancerPickFirst-10                                	30625525	        19.80 ns/op	       0 B/op	       0 allocs/op
-BenchmarkBalancerPickFirst-10                                	30833665	        19.53 ns/op	       0 B/op	       0 allocs/op
-BenchmarkBalancerPickFirst-10                                	30662239	        19.49 ns/op	       0 B/op	       0 allocs/op
-BenchmarkBalancerPickFirst-10                                	30433228	        19.50 ns/op	       0 B/op	       0 allocs/op
-BenchmarkBalancerPickFirst-10                                	30451957	        19.54 ns/op	       0 B/op	       0 allocs/op
-BenchmarkBalancerRoundRobinWeighted-10                       	12294619	        48.72 ns/op	       0 B/op	       0 allocs/op
-BenchmarkBalancerRoundRobinWeighted-10                       	12160580	        48.97 ns/op	       0 B/op	       0 allocs/op
-BenchmarkBalancerRoundRobinWeighted-10                       	12258855	        50.21 ns/op	       0 B/op	       0 allocs/op
-BenchmarkBalancerRoundRobinWeighted-10                       	12154965	        49.77 ns/op	       0 B/op	       0 allocs/op
-BenchmarkBalancerRoundRobinWeighted-10                       	12006933	        49.68 ns/op	       0 B/op	       0 allocs/op
-BenchmarkBalancerP2C-10                                      	 1894947	       314.3 ns/op	      96 B/op	       3 allocs/op
-BenchmarkBalancerP2C-10                                      	 1934850	       310.0 ns/op	      96 B/op	       3 allocs/op
-BenchmarkBalancerP2C-10                                      	 1931929	       308.6 ns/op	      96 B/op	       3 allocs/op
-BenchmarkBalancerP2C-10                                      	 1681401	       343.0 ns/op	      96 B/op	       3 allocs/op
-BenchmarkBalancerP2C-10                                      	 1896639	       314.4 ns/op	      96 B/op	       3 allocs/op
-BenchmarkBalancerOutlier-10                                  	 2760278	       221.2 ns/op	      84 B/op	       2 allocs/op
-BenchmarkBalancerOutlier-10                                  	 2763220	       217.1 ns/op	      84 B/op	       2 allocs/op
-BenchmarkBalancerOutlier-10                                  	 2750334	       217.7 ns/op	      84 B/op	       2 allocs/op
-BenchmarkBalancerOutlier-10                                  	 2717528	       225.0 ns/op	      84 B/op	       2 allocs/op
-BenchmarkBalancerOutlier-10                                  	 2649846	       231.3 ns/op	      84 B/op	       2 allocs/op
-BenchmarkSSEStreamParse-10                                   	    1276	    534195 ns/op	 149.36 MB/s	   18584 B/op	    1074 allocs/op
-BenchmarkSSEStreamParse-10                                   	    1287	    490954 ns/op	 162.51 MB/s	   18556 B/op	    1074 allocs/op
-BenchmarkSSEStreamParse-10                                   	    1347	    607576 ns/op	 131.32 MB/s	   18569 B/op	    1074 allocs/op
-BenchmarkSSEStreamParse-10                                   	    1249	    476886 ns/op	 167.31 MB/s	   18576 B/op	    1074 allocs/op
-BenchmarkSSEStreamParse-10                                   	    1467	    424066 ns/op	 188.15 MB/s	   18582 B/op	    1074 allocs/op
-BenchmarkWSFrameThroughput/64B-10                            	   15276	     37405 ns/op	   1.71 MB/s	      72 B/op	       3 allocs/op
-BenchmarkWSFrameThroughput/64B-10                            	   15879	     36200 ns/op	   1.77 MB/s	      72 B/op	       3 allocs/op
-BenchmarkWSFrameThroughput/64B-10                            	   15190	     37798 ns/op	   1.69 MB/s	      72 B/op	       3 allocs/op
-BenchmarkWSFrameThroughput/64B-10                            	   17302	     34680 ns/op	   1.85 MB/s	      72 B/op	       3 allocs/op
-BenchmarkWSFrameThroughput/64B-10                            	   18560	     34469 ns/op	   1.86 MB/s	      72 B/op	       3 allocs/op
-BenchmarkWSFrameThroughput/16KB-10                           	    8167	     86532 ns/op	 189.34 MB/s	   16392 B/op	       4 allocs/op
-BenchmarkWSFrameThroughput/16KB-10                           	    9073	     75119 ns/op	 218.11 MB/s	   16392 B/op	       4 allocs/op
-BenchmarkWSFrameThroughput/16KB-10                           	    6008	     87716 ns/op	 186.79 MB/s	   16392 B/op	       4 allocs/op
-BenchmarkWSFrameThroughput/16KB-10                           	   10000	     74817 ns/op	 218.99 MB/s	   16392 B/op	       4 allocs/op
-BenchmarkWSFrameThroughput/16KB-10                           	    6218	     91013 ns/op	 180.02 MB/s	   16392 B/op	       4 allocs/op
-BenchmarkMiddlewareSlogDisabled-10                           	 8242220	        64.77 ns/op	     144 B/op	       1 allocs/op
-BenchmarkMiddlewareSlogDisabled-10                           	 9813127	        61.66 ns/op	     144 B/op	       1 allocs/op
-BenchmarkMiddlewareSlogDisabled-10                           	10868793	        72.27 ns/op	     144 B/op	       1 allocs/op
-BenchmarkMiddlewareSlogDisabled-10                           	 8839561	        64.73 ns/op	     144 B/op	       1 allocs/op
-BenchmarkMiddlewareSlogDisabled-10                           	 9718651	        66.38 ns/op	     144 B/op	       1 allocs/op
-BenchmarkMiddlewareSlogRedaction-10                          	  131869	      4603 ns/op	     961 B/op	      10 allocs/op
-BenchmarkMiddlewareSlogRedaction-10                          	  120556	      6585 ns/op	     960 B/op	      10 allocs/op
-BenchmarkMiddlewareSlogRedaction-10                          	  121507	      4961 ns/op	     960 B/op	      10 allocs/op
-BenchmarkMiddlewareSlogRedaction-10                          	  119470	      4658 ns/op	     960 B/op	      10 allocs/op
-BenchmarkMiddlewareSlogRedaction-10                          	  130782	      4733 ns/op	     960 B/op	      10 allocs/op
-BenchmarkMiddlewareBulkhead-10                               	 7916197	        77.50 ns/op	     144 B/op	       1 allocs/op
-BenchmarkMiddlewareBulkhead-10                               	 8338795	        80.93 ns/op	     144 B/op	       1 allocs/op
-BenchmarkMiddlewareBulkhead-10                               	 7341402	        82.02 ns/op	     144 B/op	       1 allocs/op
-BenchmarkMiddlewareBulkhead-10                               	 6174172	       124.1 ns/op	     144 B/op	       1 allocs/op
-BenchmarkMiddlewareBulkhead-10                               	 4621422	       123.0 ns/op	     144 B/op	       1 allocs/op
-BenchmarkMiddlewareIdempotency-10                            	  598098	      1035 ns/op	    1072 B/op	       7 allocs/op
-BenchmarkMiddlewareIdempotency-10                            	  952878	       872.1 ns/op	    1072 B/op	       7 allocs/op
-BenchmarkMiddlewareIdempotency-10                            	 1000000	       655.8 ns/op	    1072 B/op	       7 allocs/op
-BenchmarkMiddlewareIdempotency-10                            	 1000000	       556.7 ns/op	    1072 B/op	       7 allocs/op
-BenchmarkMiddlewareIdempotency-10                            	 1000000	       537.9 ns/op	    1072 B/op	       7 allocs/op
-BenchmarkKeepAliveThroughput/defgo_DirectStreamingJSONv2-10  	    9903	     58340 ns/op	   0.84 MB/s	    5645 B/op	      64 allocs/op
-BenchmarkKeepAliveThroughput/defgo_DirectStreamingJSONv2-10  	    9956	     56885 ns/op	   0.86 MB/s	    5628 B/op	      64 allocs/op
-BenchmarkKeepAliveThroughput/defgo_DirectStreamingJSONv2-10  	   10000	     58449 ns/op	   0.84 MB/s	    5641 B/op	      64 allocs/op
-BenchmarkKeepAliveThroughput/defgo_DirectStreamingJSONv2-10  	   10000	     58820 ns/op	   0.83 MB/s	    5642 B/op	      64 allocs/op
-BenchmarkKeepAliveThroughput/defgo_DirectStreamingJSONv2-10  	   10262	     57543 ns/op	   0.85 MB/s	    5630 B/op	      64 allocs/op
-BenchmarkKeepAliveThroughput/nethttp_RawJSONv2-10            	   10000	     60517 ns/op	   0.81 MB/s	    6132 B/op	      72 allocs/op
-BenchmarkKeepAliveThroughput/nethttp_RawJSONv2-10            	   10000	     60502 ns/op	   0.81 MB/s	    6180 B/op	      72 allocs/op
-BenchmarkKeepAliveThroughput/nethttp_RawJSONv2-10            	    8641	     65182 ns/op	   0.75 MB/s	    6149 B/op	      72 allocs/op
-BenchmarkKeepAliveThroughput/nethttp_RawJSONv2-10            	    8760	     75054 ns/op	   0.65 MB/s	    6144 B/op	      72 allocs/op
-BenchmarkKeepAliveThroughput/nethttp_RawJSONv2-10            	    9140	     61761 ns/op	   0.79 MB/s	    6166 B/op	      72 allocs/op
-BenchmarkInMemoryStreamingJSONv2/defgo_DirectStreamingJSONv2-10         	  717907	       853.7 ns/op	  57.40 MB/s	    1044 B/op	       9 allocs/op
-BenchmarkInMemoryStreamingJSONv2/defgo_DirectStreamingJSONv2-10         	  764294	       826.6 ns/op	  59.28 MB/s	    1044 B/op	       9 allocs/op
-BenchmarkInMemoryStreamingJSONv2/defgo_DirectStreamingJSONv2-10         	  741021	      1112 ns/op	  44.05 MB/s	    1044 B/op	       9 allocs/op
-BenchmarkInMemoryStreamingJSONv2/defgo_DirectStreamingJSONv2-10         	  697640	       876.1 ns/op	  55.93 MB/s	    1044 B/op	       9 allocs/op
-BenchmarkInMemoryStreamingJSONv2/defgo_DirectStreamingJSONv2-10         	  754681	       852.5 ns/op	  57.48 MB/s	    1044 B/op	       9 allocs/op
-BenchmarkInMemoryStreamingJSONv2/raw_RoundTripperJSONv2-10              	  516166	      1161 ns/op	  42.19 MB/s	    1272 B/op	      13 allocs/op
-BenchmarkInMemoryStreamingJSONv2/raw_RoundTripperJSONv2-10              	  547192	      1157 ns/op	  42.35 MB/s	    1273 B/op	      13 allocs/op
-BenchmarkInMemoryStreamingJSONv2/raw_RoundTripperJSONv2-10              	  502938	      1212 ns/op	  40.44 MB/s	    1272 B/op	      13 allocs/op
-BenchmarkInMemoryStreamingJSONv2/raw_RoundTripperJSONv2-10              	  534794	      1161 ns/op	  42.22 MB/s	    1273 B/op	      13 allocs/op
-BenchmarkInMemoryStreamingJSONv2/raw_RoundTripperJSONv2-10              	  503646	      1187 ns/op	  41.29 MB/s	    1273 B/op	      13 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/defgo-10    	  694342	       780.5 ns/op	  62.78 MB/s	    1219 B/op	      11 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/defgo-10    	  779515	       777.7 ns/op	  63.01 MB/s	    1219 B/op	      11 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/defgo-10    	  692806	       774.5 ns/op	  63.27 MB/s	    1219 B/op	      11 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/defgo-10    	  769484	       781.0 ns/op	  62.74 MB/s	    1219 B/op	      11 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/defgo-10    	  822866	       767.7 ns/op	  63.83 MB/s	    1219 B/op	      11 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/resty-10    	  157723	      3775 ns/op	  12.98 MB/s	    4767 B/op	      37 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/resty-10    	  160663	      3752 ns/op	  13.06 MB/s	    4766 B/op	      37 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/resty-10    	  157455	      4809 ns/op	  10.19 MB/s	    4770 B/op	      37 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/resty-10    	  132470	      7546 ns/op	   6.49 MB/s	    4769 B/op	      37 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/resty-10    	  125275	      4716 ns/op	  10.39 MB/s	    4772 B/op	      37 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/req-10      	  113353	      5263 ns/op	   9.31 MB/s	    4677 B/op	      45 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/req-10      	  123169	      4517 ns/op	  10.85 MB/s	    4678 B/op	      45 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/req-10      	  151786	      4309 ns/op	  11.37 MB/s	    4676 B/op	      45 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/req-10      	  155678	      3937 ns/op	  12.45 MB/s	    4677 B/op	      45 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/req-10      	  149989	      3917 ns/op	  12.51 MB/s	    4677 B/op	      45 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/retryablehttp-10         	  514773	      1209 ns/op	  40.53 MB/s	    1482 B/op	      17 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/retryablehttp-10         	  523468	      1181 ns/op	  41.48 MB/s	    1482 B/op	      17 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/retryablehttp-10         	  508762	      1182 ns/op	  41.44 MB/s	    1482 B/op	      17 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/retryablehttp-10         	  507328	      1229 ns/op	  39.88 MB/s	    1482 B/op	      17 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/retryablehttp-10         	  523252	      1175 ns/op	  41.71 MB/s	    1482 B/op	      17 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/requests-10              	  308251	      1873 ns/op	  26.17 MB/s	    2510 B/op	      23 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/requests-10              	  310666	      2195 ns/op	  22.33 MB/s	    2510 B/op	      23 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/requests-10              	  343224	      1795 ns/op	  27.30 MB/s	    2510 B/op	      23 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/requests-10              	  334221	      1950 ns/op	  25.13 MB/s	    2510 B/op	      23 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/requests-10              	  315213	      1874 ns/op	  26.15 MB/s	    2510 B/op	      23 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/nethttp-10               	  532311	      1206 ns/op	  40.63 MB/s	    1459 B/op	      16 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/nethttp-10               	  466533	      1140 ns/op	  42.97 MB/s	    1458 B/op	      16 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/nethttp-10               	  522086	      1115 ns/op	  43.93 MB/s	    1458 B/op	      16 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/nethttp-10               	  513466	      1453 ns/op	  33.72 MB/s	    1457 B/op	      16 allocs/op
+BenchmarkCompetitorsInMemoryGETJSON/nethttp-10               	  483003	      1204 ns/op	  40.69 MB/s	    1458 B/op	      16 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/defgo-10           	  417142	      1573 ns/op	  31.15 MB/s	    1842 B/op	      19 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/defgo-10           	  409412	      1472 ns/op	  33.30 MB/s	    1842 B/op	      19 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/defgo-10           	  362287	      2387 ns/op	  20.53 MB/s	    1842 B/op	      19 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/defgo-10           	  415824	      1859 ns/op	  26.35 MB/s	    1842 B/op	      19 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/defgo-10           	  389702	      2337 ns/op	  20.96 MB/s	    1841 B/op	      19 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/resty-10           	   92685	      7819 ns/op	   6.27 MB/s	    6205 B/op	      56 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/resty-10           	   81514	      6993 ns/op	   7.01 MB/s	    6229 B/op	      56 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/resty-10           	   87488	      6155 ns/op	   7.96 MB/s	    6211 B/op	      56 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/resty-10           	   95666	      6212 ns/op	   7.89 MB/s	    6209 B/op	      56 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/resty-10           	  110122	      5777 ns/op	   8.48 MB/s	    6218 B/op	      56 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/req-10             	   81944	      6653 ns/op	   7.37 MB/s	    6889 B/op	      67 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/req-10             	   99619	      6196 ns/op	   7.91 MB/s	    6892 B/op	      67 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/req-10             	  106432	      6562 ns/op	   7.47 MB/s	    6891 B/op	      67 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/req-10             	  102732	      6455 ns/op	   7.59 MB/s	    6892 B/op	      67 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/req-10             	   91134	      6500 ns/op	   7.54 MB/s	    6894 B/op	      67 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/retryablehttp-10   	  268255	      2263 ns/op	  21.65 MB/s	    2647 B/op	      34 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/retryablehttp-10   	  277492	      2170 ns/op	  22.58 MB/s	    2647 B/op	      34 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/retryablehttp-10   	  284238	      2183 ns/op	  22.44 MB/s	    2646 B/op	      34 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/retryablehttp-10   	  270744	      2154 ns/op	  22.74 MB/s	    2647 B/op	      34 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/retryablehttp-10   	  275996	      2213 ns/op	  22.14 MB/s	    2648 B/op	      34 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/requests-10        	  197179	      3093 ns/op	  15.84 MB/s	    4178 B/op	      43 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/requests-10        	  196754	      3087 ns/op	  15.87 MB/s	    4179 B/op	      43 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/requests-10        	  184687	      3214 ns/op	  15.25 MB/s	    4178 B/op	      43 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/requests-10        	  175086	      3274 ns/op	  14.96 MB/s	    4179 B/op	      43 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/requests-10        	  175465	      3247 ns/op	  15.09 MB/s	    4178 B/op	      43 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/nethttp-10         	  289083	      5316 ns/op	   9.22 MB/s	    2597 B/op	      31 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/nethttp-10         	  192643	      2945 ns/op	  16.64 MB/s	    2598 B/op	      31 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/nethttp-10         	  271392	      2193 ns/op	  22.35 MB/s	    2600 B/op	      31 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/nethttp-10         	  289978	      2177 ns/op	  22.51 MB/s	    2598 B/op	      31 allocs/op
+BenchmarkCompetitorsInMemoryBoundPOSTJSON/nethttp-10         	  278868	      2128 ns/op	  23.02 MB/s	    2599 B/op	      31 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/defgo-10                	   10620	     55991 ns/op	   0.88 MB/s	    5642 B/op	      64 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/defgo-10                	   10000	     57113 ns/op	   0.86 MB/s	    5643 B/op	      64 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/defgo-10                	    9392	     54530 ns/op	   0.90 MB/s	    5612 B/op	      64 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/defgo-10                	   10000	     55791 ns/op	   0.88 MB/s	    5623 B/op	      64 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/defgo-10                	   10000	     54123 ns/op	   0.91 MB/s	    5634 B/op	      64 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/resty-10                	   10000	     60839 ns/op	   0.81 MB/s	    9765 B/op	      90 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/resty-10                	   10000	     57117 ns/op	   0.86 MB/s	    9968 B/op	      90 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/resty-10                	    8931	     75397 ns/op	   0.65 MB/s	    9964 B/op	      90 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/resty-10                	   10000	     59406 ns/op	   0.82 MB/s	    9967 B/op	      90 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/resty-10                	   10976	     54741 ns/op	   0.90 MB/s	    9730 B/op	      90 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/req-10                  	    8697	     63561 ns/op	   0.77 MB/s	   14511 B/op	     119 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/req-10                  	    9577	     63466 ns/op	   0.77 MB/s	   14508 B/op	     119 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/req-10                  	    8923	     66276 ns/op	   0.74 MB/s	   14522 B/op	     119 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/req-10                  	    9060	     66666 ns/op	   0.74 MB/s	   14520 B/op	     119 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/req-10                  	   10000	     63726 ns/op	   0.77 MB/s	   14522 B/op	     119 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/retryablehttp-10        	   10000	     51025 ns/op	   0.96 MB/s	    6169 B/op	      73 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/retryablehttp-10        	   10000	     54658 ns/op	   0.90 MB/s	    6174 B/op	      73 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/retryablehttp-10        	   10000	     54938 ns/op	   0.89 MB/s	    6201 B/op	      73 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/retryablehttp-10        	   10000	     54736 ns/op	   0.90 MB/s	    6177 B/op	      73 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/retryablehttp-10        	   10000	     51884 ns/op	   0.94 MB/s	    6182 B/op	      73 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/requests-10             	   10000	     56554 ns/op	   0.87 MB/s	    7092 B/op	      78 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/requests-10             	   10000	     54823 ns/op	   0.89 MB/s	    7089 B/op	      78 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/requests-10             	    9006	     57155 ns/op	   0.86 MB/s	    7093 B/op	      78 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/requests-10             	   10000	     56503 ns/op	   0.87 MB/s	    7103 B/op	      78 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/requests-10             	   10000	     56261 ns/op	   0.87 MB/s	    7093 B/op	      78 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/nethttp-10              	   11336	     52108 ns/op	   0.94 MB/s	    6159 B/op	      72 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/nethttp-10              	   10000	     53560 ns/op	   0.91 MB/s	    6164 B/op	      72 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/nethttp-10              	   10000	     54817 ns/op	   0.89 MB/s	    6135 B/op	      72 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/nethttp-10              	   10000	     59922 ns/op	   0.82 MB/s	    6155 B/op	      72 allocs/op
+BenchmarkCompetitorsKeepAliveGETJSON/nethttp-10              	   10000	     55266 ns/op	   0.89 MB/s	    6147 B/op	      72 allocs/op
+BenchmarkCompetitorsRetry503Failover/defgo-10                	  365173	      1633 ns/op	  30.01 MB/s	    2333 B/op	      22 allocs/op
+BenchmarkCompetitorsRetry503Failover/defgo-10                	  399817	      2140 ns/op	  22.90 MB/s	    2333 B/op	      22 allocs/op
+BenchmarkCompetitorsRetry503Failover/defgo-10                	  331782	      1768 ns/op	  27.72 MB/s	    2332 B/op	      22 allocs/op
+BenchmarkCompetitorsRetry503Failover/defgo-10                	  366819	      1632 ns/op	  30.02 MB/s	    2332 B/op	      22 allocs/op
+BenchmarkCompetitorsRetry503Failover/defgo-10                	  395130	      1588 ns/op	  30.85 MB/s	    2333 B/op	      22 allocs/op
+BenchmarkCompetitorsRetry503Failover/resty-10                	   77028	      8335 ns/op	   5.88 MB/s	    8366 B/op	      66 allocs/op
+BenchmarkCompetitorsRetry503Failover/resty-10                	   79803	      8431 ns/op	   5.81 MB/s	    8373 B/op	      66 allocs/op
+BenchmarkCompetitorsRetry503Failover/resty-10                	   72698	      8655 ns/op	   5.66 MB/s	    8374 B/op	      66 allocs/op
+BenchmarkCompetitorsRetry503Failover/resty-10                	   86452	      6780 ns/op	   7.23 MB/s	    8390 B/op	      66 allocs/op
+BenchmarkCompetitorsRetry503Failover/resty-10                	   85401	      6919 ns/op	   7.08 MB/s	    8383 B/op	      66 allocs/op
+BenchmarkCompetitorsRetry503Failover/req-10                  	   74044	      8287 ns/op	   5.91 MB/s	    8359 B/op	      85 allocs/op
+BenchmarkCompetitorsRetry503Failover/req-10                  	   69306	      8471 ns/op	   5.78 MB/s	    8363 B/op	      85 allocs/op
+BenchmarkCompetitorsRetry503Failover/req-10                  	   70388	      8524 ns/op	   5.75 MB/s	    8367 B/op	      85 allocs/op
+BenchmarkCompetitorsRetry503Failover/req-10                  	   74574	      8148 ns/op	   6.01 MB/s	    8365 B/op	      85 allocs/op
+BenchmarkCompetitorsRetry503Failover/req-10                  	   72430	      8256 ns/op	   5.93 MB/s	    8366 B/op	      85 allocs/op
+BenchmarkCompetitorsRetry503Failover/retryablehttp-10        	  298280	      2127 ns/op	  23.04 MB/s	    2552 B/op	      30 allocs/op
+BenchmarkCompetitorsRetry503Failover/retryablehttp-10        	  290793	      2472 ns/op	  19.82 MB/s	    2548 B/op	      30 allocs/op
+BenchmarkCompetitorsRetry503Failover/retryablehttp-10        	  289491	      2085 ns/op	  23.50 MB/s	    2554 B/op	      30 allocs/op
+BenchmarkCompetitorsRetry503Failover/retryablehttp-10        	  280054	      2054 ns/op	  23.85 MB/s	    2553 B/op	      30 allocs/op
+BenchmarkCompetitorsRetry503Failover/retryablehttp-10        	  290814	      2049 ns/op	  23.91 MB/s	    2552 B/op	      30 allocs/op
+BenchmarkCompetitorsSSE1000Events/defgo-10                   	    1644	    359263 ns/op	 222.08 MB/s	   13710 B/op	    1071 allocs/op
+BenchmarkCompetitorsSSE1000Events/defgo-10                   	    1695	    359353 ns/op	 222.03 MB/s	   13702 B/op	    1071 allocs/op
+BenchmarkCompetitorsSSE1000Events/defgo-10                   	    1680	    357466 ns/op	 223.20 MB/s	   13703 B/op	    1071 allocs/op
+BenchmarkCompetitorsSSE1000Events/defgo-10                   	    1662	    359494 ns/op	 221.94 MB/s	   13722 B/op	    1071 allocs/op
+BenchmarkCompetitorsSSE1000Events/defgo-10                   	    1689	    358130 ns/op	 222.79 MB/s	   13718 B/op	    1071 allocs/op
+BenchmarkCompetitorsSSE1000Events/tmaxmax_go_sse-10          	    1185	    504833 ns/op	 158.04 MB/s	  270411 B/op	    5026 allocs/op
+BenchmarkCompetitorsSSE1000Events/tmaxmax_go_sse-10          	    1209	    495186 ns/op	 161.12 MB/s	  270371 B/op	    5026 allocs/op
+BenchmarkCompetitorsSSE1000Events/tmaxmax_go_sse-10          	    1220	    495256 ns/op	 161.10 MB/s	  270394 B/op	    5026 allocs/op
+BenchmarkCompetitorsSSE1000Events/tmaxmax_go_sse-10          	    1183	    501922 ns/op	 158.96 MB/s	  270350 B/op	    5026 allocs/op
+BenchmarkCompetitorsSSE1000Events/tmaxmax_go_sse-10          	    1179	    502229 ns/op	 158.86 MB/s	  270344 B/op	    5026 allocs/op
+BenchmarkCompetitorsSSE1000Events/bufio_Scanner-10           	    1719	    349294 ns/op	 228.42 MB/s	  123247 B/op	    2024 allocs/op
+BenchmarkCompetitorsSSE1000Events/bufio_Scanner-10           	    1750	    346291 ns/op	 230.40 MB/s	  123184 B/op	    2024 allocs/op
+BenchmarkCompetitorsSSE1000Events/bufio_Scanner-10           	    1736	    351399 ns/op	 227.05 MB/s	  123222 B/op	    2024 allocs/op
+BenchmarkCompetitorsSSE1000Events/bufio_Scanner-10           	    1618	    429153 ns/op	 185.92 MB/s	  123203 B/op	    2024 allocs/op
+BenchmarkCompetitorsSSE1000Events/bufio_Scanner-10           	    1120	    509227 ns/op	 156.68 MB/s	  123195 B/op	    2024 allocs/op
+BenchmarkCompetitorsWSEcho/64B/defgo-10                      	   15910	     39792 ns/op	   1.61 MB/s	      72 B/op	       3 allocs/op
+BenchmarkCompetitorsWSEcho/64B/defgo-10                      	   16674	     30883 ns/op	   2.07 MB/s	      72 B/op	       3 allocs/op
+BenchmarkCompetitorsWSEcho/64B/defgo-10                      	   21584	     28642 ns/op	   2.23 MB/s	      72 B/op	       3 allocs/op
+BenchmarkCompetitorsWSEcho/64B/defgo-10                      	   18301	     31711 ns/op	   2.02 MB/s	      72 B/op	       3 allocs/op
+BenchmarkCompetitorsWSEcho/64B/defgo-10                      	   20085	     30291 ns/op	   2.11 MB/s	      72 B/op	       3 allocs/op
+BenchmarkCompetitorsWSEcho/64B/coder_websocket-10            	   21740	     27041 ns/op	   2.37 MB/s	     976 B/op	      15 allocs/op
+BenchmarkCompetitorsWSEcho/64B/coder_websocket-10            	   21331	     29185 ns/op	   2.19 MB/s	     976 B/op	      15 allocs/op
+BenchmarkCompetitorsWSEcho/64B/coder_websocket-10            	   20856	     28755 ns/op	   2.23 MB/s	     976 B/op	      15 allocs/op
+BenchmarkCompetitorsWSEcho/64B/coder_websocket-10            	   10000	    201322 ns/op	   0.32 MB/s	     976 B/op	      15 allocs/op
+BenchmarkCompetitorsWSEcho/64B/coder_websocket-10            	    4399	    249782 ns/op	   0.26 MB/s	     976 B/op	      15 allocs/op
+BenchmarkCompetitorsWSEcho/64B/gorilla_websocket-10          	    7246	     71942 ns/op	   0.89 MB/s	     576 B/op	       5 allocs/op
+BenchmarkCompetitorsWSEcho/64B/gorilla_websocket-10          	   10000	    113536 ns/op	   0.56 MB/s	     576 B/op	       5 allocs/op
+BenchmarkCompetitorsWSEcho/64B/gorilla_websocket-10          	   10000	     61516 ns/op	   1.04 MB/s	     576 B/op	       5 allocs/op
+BenchmarkCompetitorsWSEcho/64B/gorilla_websocket-10          	    6996	    101373 ns/op	   0.63 MB/s	     576 B/op	       5 allocs/op
+BenchmarkCompetitorsWSEcho/64B/gorilla_websocket-10          	   15460	     34919 ns/op	   1.83 MB/s	     576 B/op	       5 allocs/op
+BenchmarkCompetitorsWSEcho/16KB/defgo-10                     	   10000	     93779 ns/op	 174.71 MB/s	   16392 B/op	       4 allocs/op
+BenchmarkCompetitorsWSEcho/16KB/defgo-10                     	    6793	     80862 ns/op	 202.62 MB/s	   16392 B/op	       4 allocs/op
+BenchmarkCompetitorsWSEcho/16KB/defgo-10                     	   10000	     84919 ns/op	 192.94 MB/s	   16392 B/op	       4 allocs/op
+BenchmarkCompetitorsWSEcho/16KB/defgo-10                     	    9931	    306885 ns/op	  53.39 MB/s	   16392 B/op	       4 allocs/op
+BenchmarkCompetitorsWSEcho/16KB/defgo-10                     	     391	   1588781 ns/op	  10.31 MB/s	   16392 B/op	       4 allocs/op
+BenchmarkCompetitorsWSEcho/16KB/coder_websocket-10           	     525	    968293 ns/op	  16.92 MB/s	   39593 B/op	      64 allocs/op
+BenchmarkCompetitorsWSEcho/16KB/coder_websocket-10           	     937	   1322467 ns/op	  12.39 MB/s	   39593 B/op	      64 allocs/op
+BenchmarkCompetitorsWSEcho/16KB/coder_websocket-10           	    4112	    131229 ns/op	 124.85 MB/s	   39592 B/op	      64 allocs/op
+BenchmarkCompetitorsWSEcho/16KB/coder_websocket-10           	    6200	     90971 ns/op	 180.10 MB/s	   39592 B/op	      64 allocs/op
+BenchmarkCompetitorsWSEcho/16KB/coder_websocket-10           	    8558	     91992 ns/op	 178.10 MB/s	   39592 B/op	      64 allocs/op
+BenchmarkCompetitorsWSEcho/16KB/gorilla_websocket-10         	    6562	     86496 ns/op	 189.42 MB/s	   37848 B/op	      27 allocs/op
+BenchmarkCompetitorsWSEcho/16KB/gorilla_websocket-10         	    7620	     79288 ns/op	 206.64 MB/s	   37848 B/op	      27 allocs/op
+BenchmarkCompetitorsWSEcho/16KB/gorilla_websocket-10         	    9351	     85587 ns/op	 191.43 MB/s	   37848 B/op	      27 allocs/op
+BenchmarkCompetitorsWSEcho/16KB/gorilla_websocket-10         	    8416	     78467 ns/op	 208.80 MB/s	   37849 B/op	      27 allocs/op
+BenchmarkCompetitorsWSEcho/16KB/gorilla_websocket-10         	    8018	     79573 ns/op	 205.90 MB/s	   37848 B/op	      27 allocs/op
+BenchmarkHTTPDispatchEmpty-10                                	 2263970	       263.9 ns/op	     704 B/op	       5 allocs/op
+BenchmarkHTTPDispatchEmpty-10                                	 2442007	       273.4 ns/op	     704 B/op	       5 allocs/op
+BenchmarkHTTPDispatchEmpty-10                                	 2143556	       267.1 ns/op	     704 B/op	       5 allocs/op
+BenchmarkHTTPDispatchEmpty-10                                	 2306588	       269.8 ns/op	     704 B/op	       5 allocs/op
+BenchmarkHTTPDispatchEmpty-10                                	 2338742	       254.3 ns/op	     704 B/op	       5 allocs/op
+BenchmarkHTTPBoundPostJSON-10                                	  400390	      1596 ns/op	  30.70 MB/s	    1845 B/op	      19 allocs/op
+BenchmarkHTTPBoundPostJSON-10                                	  409592	      1520 ns/op	  32.24 MB/s	    1845 B/op	      19 allocs/op
+BenchmarkHTTPBoundPostJSON-10                                	  395881	      1539 ns/op	  31.85 MB/s	    1845 B/op	      19 allocs/op
+BenchmarkHTTPBoundPostJSON-10                                	  401436	      1556 ns/op	  31.50 MB/s	    1844 B/op	      19 allocs/op
+BenchmarkHTTPBoundPostJSON-10                                	  373407	      1575 ns/op	  31.11 MB/s	    1845 B/op	      19 allocs/op
+BenchmarkWireResolveURL-10                                   	 1262130	       473.6 ns/op	     880 B/op	       8 allocs/op
+BenchmarkWireResolveURL-10                                   	 1000000	       650.5 ns/op	     880 B/op	       8 allocs/op
+BenchmarkWireResolveURL-10                                   	 1000000	       580.9 ns/op	     880 B/op	       8 allocs/op
+BenchmarkWireResolveURL-10                                   	 1232721	       481.5 ns/op	     880 B/op	       8 allocs/op
+BenchmarkWireResolveURL-10                                   	 1296972	       469.1 ns/op	     880 B/op	       8 allocs/op
+BenchmarkBalancerPickFirst-10                                	42872199	        14.12 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBalancerPickFirst-10                                	41175914	        16.60 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBalancerPickFirst-10                                	30712399	        29.34 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBalancerPickFirst-10                                	35566708	        15.63 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBalancerPickFirst-10                                	42670965	        14.29 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBalancerRoundRobinWeighted-10                       	11591262	        56.57 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBalancerRoundRobinWeighted-10                       	11194960	        62.69 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBalancerRoundRobinWeighted-10                       	 7477027	        67.55 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBalancerRoundRobinWeighted-10                       	11044552	        53.74 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBalancerRoundRobinWeighted-10                       	11994792	        52.06 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBalancerP2C-10                                      	 2303629	       251.4 ns/op	      96 B/op	       3 allocs/op
+BenchmarkBalancerP2C-10                                      	 2381014	       248.6 ns/op	      96 B/op	       3 allocs/op
+BenchmarkBalancerP2C-10                                      	 2355066	       250.0 ns/op	      96 B/op	       3 allocs/op
+BenchmarkBalancerP2C-10                                      	 2309829	       253.7 ns/op	      96 B/op	       3 allocs/op
+BenchmarkBalancerP2C-10                                      	 2430603	       248.0 ns/op	      96 B/op	       3 allocs/op
+BenchmarkBalancerOutlier-10                                  	 7882246	        78.39 ns/op	      68 B/op	       2 allocs/op
+BenchmarkBalancerOutlier-10                                  	 7359000	        81.45 ns/op	      68 B/op	       2 allocs/op
+BenchmarkBalancerOutlier-10                                  	 8049882	        85.56 ns/op	      68 B/op	       2 allocs/op
+BenchmarkBalancerOutlier-10                                  	 7468588	        88.16 ns/op	      68 B/op	       2 allocs/op
+BenchmarkBalancerOutlier-10                                  	 7940306	        79.52 ns/op	      68 B/op	       2 allocs/op
+BenchmarkSSEStreamParse-10                                   	    1578	    478509 ns/op	 166.74 MB/s	   13719 B/op	    1071 allocs/op
+BenchmarkSSEStreamParse-10                                   	    1465	    493776 ns/op	 161.58 MB/s	   13702 B/op	    1071 allocs/op
+BenchmarkSSEStreamParse-10                                   	    1627	    397106 ns/op	 200.92 MB/s	   13701 B/op	    1071 allocs/op
+BenchmarkSSEStreamParse-10                                   	    1503	    390664 ns/op	 204.23 MB/s	   13708 B/op	    1071 allocs/op
+BenchmarkSSEStreamParse-10                                   	    1600	    394301 ns/op	 202.35 MB/s	   13711 B/op	    1071 allocs/op
+BenchmarkWSFrameThroughput/64B-10                            	   21472	     29820 ns/op	   2.15 MB/s	      72 B/op	       3 allocs/op
+BenchmarkWSFrameThroughput/64B-10                            	   14162	     40575 ns/op	   1.58 MB/s	      72 B/op	       3 allocs/op
+BenchmarkWSFrameThroughput/64B-10                            	   18234	     32129 ns/op	   1.99 MB/s	      72 B/op	       3 allocs/op
+BenchmarkWSFrameThroughput/64B-10                            	   17168	     33975 ns/op	   1.88 MB/s	      72 B/op	       3 allocs/op
+BenchmarkWSFrameThroughput/64B-10                            	   16951	     40720 ns/op	   1.57 MB/s	      72 B/op	       3 allocs/op
+BenchmarkWSFrameThroughput/16KB-10                           	   10000	     77539 ns/op	 211.30 MB/s	   16392 B/op	       4 allocs/op
+BenchmarkWSFrameThroughput/16KB-10                           	   10000	     80913 ns/op	 202.49 MB/s	   16392 B/op	       4 allocs/op
+BenchmarkWSFrameThroughput/16KB-10                           	   10000	     95096 ns/op	 172.29 MB/s	   16392 B/op	       4 allocs/op
+BenchmarkWSFrameThroughput/16KB-10                           	    9640	     64134 ns/op	 255.46 MB/s	   16392 B/op	       4 allocs/op
+BenchmarkWSFrameThroughput/16KB-10                           	   10000	     61944 ns/op	 264.50 MB/s	   16392 B/op	       4 allocs/op
+BenchmarkMiddlewareSlogDisabled-10                           	10229313	        59.40 ns/op	     144 B/op	       1 allocs/op
+BenchmarkMiddlewareSlogDisabled-10                           	10431516	        59.73 ns/op	     144 B/op	       1 allocs/op
+BenchmarkMiddlewareSlogDisabled-10                           	10535949	        58.24 ns/op	     144 B/op	       1 allocs/op
+BenchmarkMiddlewareSlogDisabled-10                           	10058893	        58.76 ns/op	     144 B/op	       1 allocs/op
+BenchmarkMiddlewareSlogDisabled-10                           	 9910911	        59.97 ns/op	     144 B/op	       1 allocs/op
+BenchmarkMiddlewareSlogRedaction-10                          	  134133	      5434 ns/op	     848 B/op	       8 allocs/op
+BenchmarkMiddlewareSlogRedaction-10                          	  141132	      4371 ns/op	     848 B/op	       8 allocs/op
+BenchmarkMiddlewareSlogRedaction-10                          	  140028	      4325 ns/op	     848 B/op	       8 allocs/op
+BenchmarkMiddlewareSlogRedaction-10                          	  138985	      4329 ns/op	     848 B/op	       8 allocs/op
+BenchmarkMiddlewareSlogRedaction-10                          	  141368	      4353 ns/op	     848 B/op	       8 allocs/op
+BenchmarkMiddlewareBulkhead-10                               	 8529915	        68.35 ns/op	     144 B/op	       1 allocs/op
+BenchmarkMiddlewareBulkhead-10                               	 8964840	        66.59 ns/op	     144 B/op	       1 allocs/op
+BenchmarkMiddlewareBulkhead-10                               	 8878995	        67.67 ns/op	     144 B/op	       1 allocs/op
+BenchmarkMiddlewareBulkhead-10                               	 9075238	        65.94 ns/op	     144 B/op	       1 allocs/op
+BenchmarkMiddlewareBulkhead-10                               	 9107646	        66.04 ns/op	     144 B/op	       1 allocs/op
+BenchmarkMiddlewareIdempotency-10                            	 1604350	       372.1 ns/op	     928 B/op	       6 allocs/op
+BenchmarkMiddlewareIdempotency-10                            	 1632595	       367.8 ns/op	     928 B/op	       6 allocs/op
+BenchmarkMiddlewareIdempotency-10                            	 1655716	       358.3 ns/op	     928 B/op	       6 allocs/op
+BenchmarkMiddlewareIdempotency-10                            	 1618051	       368.6 ns/op	     928 B/op	       6 allocs/op
+BenchmarkMiddlewareIdempotency-10                            	 1625374	       422.6 ns/op	     928 B/op	       6 allocs/op
+BenchmarkKeepAliveThroughput/defgo_DirectStreamingJSONv2-10  	    9548	     63794 ns/op	   0.77 MB/s	    5666 B/op	      64 allocs/op
+BenchmarkKeepAliveThroughput/defgo_DirectStreamingJSONv2-10  	   10000	     59658 ns/op	   0.82 MB/s	    5646 B/op	      64 allocs/op
+BenchmarkKeepAliveThroughput/defgo_DirectStreamingJSONv2-10  	    9940	     58043 ns/op	   0.84 MB/s	    5644 B/op	      64 allocs/op
+BenchmarkKeepAliveThroughput/defgo_DirectStreamingJSONv2-10  	   10000	     54229 ns/op	   0.90 MB/s	    5650 B/op	      64 allocs/op
+BenchmarkKeepAliveThroughput/defgo_DirectStreamingJSONv2-10  	   10000	     58326 ns/op	   0.84 MB/s	    5652 B/op	      64 allocs/op
+BenchmarkKeepAliveThroughput/nethttp_RawJSONv2-10            	   10000	     57537 ns/op	   0.85 MB/s	    6181 B/op	      72 allocs/op
+BenchmarkKeepAliveThroughput/nethttp_RawJSONv2-10            	   10000	     59255 ns/op	   0.83 MB/s	    6152 B/op	      72 allocs/op
+BenchmarkKeepAliveThroughput/nethttp_RawJSONv2-10            	   10000	     54030 ns/op	   0.91 MB/s	    6202 B/op	      72 allocs/op
+BenchmarkKeepAliveThroughput/nethttp_RawJSONv2-10            	   10000	     57735 ns/op	   0.85 MB/s	    6184 B/op	      72 allocs/op
+BenchmarkKeepAliveThroughput/nethttp_RawJSONv2-10            	    9838	     58181 ns/op	   0.84 MB/s	    6163 B/op	      72 allocs/op
+BenchmarkInMemoryStreamingJSONv2/defgo_DirectStreamingJSONv2-10         	  711810	       863.7 ns/op	  56.73 MB/s	    1222 B/op	      11 allocs/op
+BenchmarkInMemoryStreamingJSONv2/defgo_DirectStreamingJSONv2-10         	  710359	       932.1 ns/op	  52.57 MB/s	    1223 B/op	      11 allocs/op
+BenchmarkInMemoryStreamingJSONv2/defgo_DirectStreamingJSONv2-10         	  633189	       859.7 ns/op	  57.00 MB/s	    1222 B/op	      11 allocs/op
+BenchmarkInMemoryStreamingJSONv2/defgo_DirectStreamingJSONv2-10         	  697558	       847.7 ns/op	  57.81 MB/s	    1222 B/op	      11 allocs/op
+BenchmarkInMemoryStreamingJSONv2/defgo_DirectStreamingJSONv2-10         	  729246	       854.4 ns/op	  57.35 MB/s	    1223 B/op	      11 allocs/op
+BenchmarkInMemoryStreamingJSONv2/raw_RoundTripperJSONv2-10              	  558696	      1122 ns/op	  43.68 MB/s	    1275 B/op	      13 allocs/op
+BenchmarkInMemoryStreamingJSONv2/raw_RoundTripperJSONv2-10              	  539376	      1074 ns/op	  45.64 MB/s	    1274 B/op	      13 allocs/op
+BenchmarkInMemoryStreamingJSONv2/raw_RoundTripperJSONv2-10              	  577038	      1272 ns/op	  38.51 MB/s	    1275 B/op	      13 allocs/op
+BenchmarkInMemoryStreamingJSONv2/raw_RoundTripperJSONv2-10              	  523021	      1103 ns/op	  44.41 MB/s	    1275 B/op	      13 allocs/op
+BenchmarkInMemoryStreamingJSONv2/raw_RoundTripperJSONv2-10              	  549506	      1107 ns/op	  44.25 MB/s	    1275 B/op	      13 allocs/op
 PASS
-ok  	github.com/ecospec/defgo/test/bench	152.992s
+ok  	github.com/ecospec/defgo/test/bench	158.690s

@@ -265,14 +265,21 @@ func TestResilienceHelpers(t *testing.T) {
 	if err := SleepContext(t.Context(), 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := SleepContext(t.Context(), time.Microsecond); err != nil {
-		t.Fatal(err)
+	for range 16 {
+		if err := SleepContext(t.Context(), time.Microsecond); err != nil {
+			t.Fatal(err)
+		}
 	}
 	canceled, cancel := context.WithCancelCause(t.Context())
 	cause := errors.New("stop")
 	cancel(cause)
 	if err := SleepContext(canceled, time.Second); !errors.Is(err, cause) {
 		t.Fatalf("SleepContext canceled = %v", err)
+	}
+	dlCtx, dlCancel := context.WithTimeout(t.Context(), 2*time.Millisecond)
+	defer dlCancel()
+	if err := SleepContext(dlCtx, time.Second); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("SleepContext timeout = %v", err)
 	}
 
 	if !IsTimeoutErr(context.DeadlineExceeded) || !IsTimeoutErr(timeoutNetErr{true}) || IsTimeoutErr(errors.New("other")) {

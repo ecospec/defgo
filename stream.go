@@ -2,6 +2,7 @@ package defgo
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
@@ -60,7 +61,7 @@ func (b *trackedResponseBody) Read(p []byte) (int, error) {
 		if errors.Is(err, io.EOF) {
 			b.af.finishPick(b.status, true, wire.ClassifyHTTPStatus(b.status), nil)
 		} else {
-			finalizeStreamPick(b.af, b.status, b.parentCtx, err)
+			finalizeBody(b.af, b.status, b.parentCtx, err, balancer.PickFaultUnreachable, true)
 		}
 	}
 	return n, err
@@ -68,10 +69,9 @@ func (b *trackedResponseBody) Read(p []byte) (int, error) {
 
 func (b *trackedResponseBody) Close() error {
 	err := b.ReadCloser.Close()
-	finalizeStreamRead(b.af, b.status, b.parentCtx, err)
+	finalizeBody(b.af, b.status, b.parentCtx, err, wire.ClassifyHTTPStatus(b.status), false)
 	return err
 }
-
 func isNonAttemptStreamErr(parentCtx context.Context, err error) bool {
 	if err == nil {
 		return false
@@ -79,40 +79,24 @@ func isNonAttemptStreamErr(parentCtx context.Context, err error) bool {
 	_, isPanic := errors.AsType[wire.ProgressPanicError](err)
 	return isPanic || parentCtx.Err() != nil
 }
-
-func finalizeStreamPick(af *attemptFinalizer, status int, parentCtx context.Context, readErr error) {
-	if isNonAttemptStreamErr(parentCtx, readErr) {
-		af.finishPick(status, false, balancer.PickFaultOK, readErr)
+func finalizeBody(af *attemptFinalizer, status int, parentCtx context.Context, err error, okCode balancer.PickFaultCode, pickOnly bool) {
+	if af == nil {
 		return
 	}
-	af.finishPick(status, true, balancer.PickFaultUnreachable, readErr)
+	attempted, code := true, okCode
+	if isNonAttemptStreamErr(parentCtx, err) {
+		attempted, code = false, balancer.PickFaultOK
+	}
+	if pickOnly {
+		af.finishPick(status, attempted, code, err)
+		return
+	}
+	af.finalize(status, attempted, code, err)
 }
-
-func finalizeStreamRead(af *attemptFinalizer, status int, parentCtx context.Context, closeErr error) {
-	if isNonAttemptStreamErr(parentCtx, closeErr) {
-		af.finalize(status, false, balancer.PickFaultOK, closeErr)
-		return
-	}
-	af.finalize(status, true, wire.ClassifyHTTPStatus(status), closeErr)
-}
-
-func finalizeAfterRead(af *attemptFinalizer, status int, parentCtx context.Context, err error) {
-	if err == nil {
-		af.finalize(status, true, wire.ClassifyHTTPStatus(status), nil)
-		return
-	}
-	if _, isPanic := errors.AsType[wire.ProgressPanicError](err); isPanic || parentCtx.Err() != nil {
-		af.finalize(status, false, balancer.PickFaultOK, err)
-		return
-	}
-	af.finalize(status, true, balancer.PickFaultUnreachable, err)
-}
-
 func readResponseBytes(body io.ReadCloser, length, limit int64, progress func(int64, int64)) ([]byte, error) {
 	defer func() { _ = closeBodyErr(body) }()
 	return wire.ReadBoundedBytes(body, length, limit, progress, ErrBodyTooLarge)
 }
-
 func isJSONMediaType(ct string) bool {
 	if ct == "application/json" || ct == "application/json; charset=utf-8" {
 		return true
@@ -120,7 +104,6 @@ func isJSONMediaType(ct string) bool {
 	mt, _, err := mime.ParseMediaType(ct)
 	return err == nil && (mt == "application/json" || (strings.HasSuffix(mt, "+json") && len(mt) > 5))
 }
-
 func (c *Client) decodeResponse(body io.ReadCloser, length int64, contentType string, progress func(int64, int64), dst any) error {
 	kind := outJSON
 	switch dst.(type) {
@@ -133,7 +116,6 @@ func (c *Client) decodeResponse(body io.ReadCloser, length int64, contentType st
 	}
 	return c.decodeResponseWith(body, length, contentType, progress, dst, kind, true)
 }
-
 func (c *Client) decodeResponseWith(body io.ReadCloser, length int64, contentType string, progress func(int64, int64), dst any, kind outKind, canValidate bool) error {
 	if body == nil {
 		body = http.NoBody
@@ -175,7 +157,6 @@ func (c *Client) decodeResponseWith(body io.ReadCloser, length int64, contentTyp
 	}
 	return nil
 }
-
 func (c *Client) decodeJSONBody(body io.ReadCloser, length, maxBytes int64, progress func(int64, int64), dst any) error {
 	if progress == nil && (maxBytes <= 0 || maxBytes >= 4096) {
 		small, n := jsonSmallPool.Get().(*[4096]byte), 0
@@ -183,8 +164,7 @@ func (c *Client) decodeJSONBody(body io.ReadCloser, length, maxBytes int64, prog
 		for n < len(small) {
 			var k int
 			k, err = body.Read(small[n:])
-			n += k
-			if err != nil {
+			if n += k; err != nil {
 				break
 			}
 			if k == 0 {
@@ -198,8 +178,7 @@ func (c *Client) decodeJSONBody(body io.ReadCloser, length, maxBytes int64, prog
 				return io.ErrUnexpectedEOF
 			}
 			err = jsonv2.Unmarshal(small[:n], dst, c.jsonOpts)
-			jsonSmallPool.Put(small)
-			if err != nil {
+			if jsonSmallPool.Put(small); err != nil {
 				return fmt.Errorf("defgo: decode response JSON: %w", err)
 			}
 			return nil
@@ -214,21 +193,13 @@ func (c *Client) decodeJSONBody(body io.ReadCloser, length, maxBytes int64, prog
 	if progress != nil {
 		body = &wire.ProgressReader{ReadCloser: body, Fn: progress, Total: length}
 	}
-	limited := wire.NewByteCountReader(body, maxBytes)
-	dec := jsonDecPool.Get().(*jsontext.Decoder)
-	defer func() {
-		dec.Reset(emptyJSONReader)
-		jsonDecPool.Put(dec)
-	}()
+	limited, dec := wire.NewByteCountReader(body, maxBytes), jsonDecPool.Get().(*jsontext.Decoder)
+	defer func() { dec.Reset(emptyJSONReader); jsonDecPool.Put(dec) }()
 	dec.Reset(limited, c.jsonOpts)
 	err := jsonv2.UnmarshalDecode(dec, dst)
 	if err == nil {
 		if _, tokErr := dec.ReadToken(); tokErr != io.EOF {
-			if tokErr != nil {
-				err = tokErr
-			} else {
-				err = &jsontext.SyntacticError{ByteOffset: dec.InputOffset(), Err: errors.New("after top-level value")}
-			}
+			err = cmp.Or[error](tokErr, &jsontext.SyntacticError{ByteOffset: dec.InputOffset(), Err: errors.New("after top-level value")})
 		}
 	}
 	if err == nil && limited.Err != nil {

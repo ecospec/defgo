@@ -75,17 +75,22 @@ func emit(b *irBundle, pkg string) ([]generatedFile, error) {
 		return nil, fmt.Errorf("invalid package name %q", pkg)
 	}
 	used, files := map[string]bool{}, map[string]*source{}
-	for _, d := range b.Schemas {
-		if used[d.Name] {
-			return nil, fmt.Errorf("duplicate declaration %s", d.Name)
+	reserve := func(name string) error {
+		if used[name] {
+			return fmt.Errorf("duplicate declaration %s", name)
 		}
-		used[d.Name] = true
+		used[name] = true
+		return nil
+	}
+	for _, d := range b.Schemas {
+		if err := reserve(d.Name); err != nil {
+			return nil, err
+		}
 	}
 	for _, op := range b.Operations {
-		if used[op.Name] {
-			return nil, fmt.Errorf("duplicate declaration %s", op.Name)
+		if err := reserve(op.Name); err != nil {
+			return nil, err
 		}
-		used[op.Name] = true
 	}
 	src := func(name string) *source {
 		if files[name] == nil {
@@ -125,10 +130,6 @@ func emitOp(s *source, op *operationDef, used map[string]bool) {
 	if len(op.SSEEvents) > 0 {
 		pkg, custom = "sse", op.Method != "GET" && op.Method != "POST"
 	}
-	fn := pkg + "." + op.Method
-	if custom {
-		fn = pkg + ".Define"
-	}
 	var mux strings.Builder
 	if len(op.SSEEvents) > 0 {
 		out = uniqueName(used, op.Name+"Event")
@@ -150,11 +151,11 @@ func emitOp(s *source, op *operationDef, used map[string]bool) {
 	if op.ErrorSchema != nil {
 		s.pf("// Errors decode into %s via (*defgo.HTTPError).DecodeJSON.\n", op.ErrorSchema.goType())
 	}
-	s.pf("var %s = %s[%s,%s](", op.Name, fn, in, out)
 	if custom {
-		s.pf("%q,", op.Method)
+		s.pf("var %s = %s.Define[%s,%s](%q,%q,", op.Name, pkg, in, out, op.Method, op.PathTemplate)
+	} else {
+		s.pf("var %s = %s.%s[%s,%s](%q,", op.Name, pkg, op.Method, in, out, op.PathTemplate)
 	}
-	s.pf("%q,", op.PathTemplate)
 	if len(op.SSEEvents) > 0 {
 		s.pf("sse.WithEvents(%s),", mux.String())
 	}
@@ -268,8 +269,10 @@ func emitObjectCodecs(s *source, d *schemaDecl, strict, reserved bool) {
 		t := d.Additional.goType()
 		unknown = fmt.Sprintf("var value %s;if err:=jsonv2.UnmarshalDecode(dec,&value);err!=nil{return err};if v.AdditionalProperties==nil{v.AdditionalProperties=make(map[string]%s)};v.AdditionalProperties[key]=value\n", t, t)
 	}
-	var seenDecl string
-	var mask func(int) string
+	var (
+		seenDecl string
+		mask     func(int) string
+	)
 	if strict {
 		s.need["strings"] = true
 		seenDecl, mask = requiredBitmask(len(d.RequiredKeys))
@@ -291,16 +294,10 @@ func emitObjectCodecs(s *source, d *schemaDecl, strict, reserved bool) {
 			}
 		}
 	}
-	s.pf("default:\n%s}}\nif _,err:=dec.ReadToken();err!=nil{return err}\n", unknown)
-	if strict {
-		s.pf("var missing []string\n")
-		for i, key := range d.RequiredKeys {
-			s.pf("if %s&(uint64(1)<<%d)==0{missing=append(missing,%q)}\n", mask(i), i%64, key)
-		}
-		s.pf("if len(missing)>0{return fmt.Errorf(%q,strings.Join(missing,\", \"))}\n", d.Name+": missing required fields: %s")
+	if s.pf("default:\n%s}}\nif _,err:=dec.ReadToken();err!=nil{return err}\n", unknown); strict {
+		emitMissingCheck(s, d.Name, d.RequiredKeys, mask)
 	}
-	s.pf("return nil\n}\n")
-	if reserved {
+	if s.pf("return nil\n}\n"); reserved {
 		s.pf("func (v %s) MarshalJSONTo(enc *jsontext.Encoder) error {\nif err:=enc.WriteToken(jsontext.BeginObject);err!=nil{return err}\n", d.Name)
 		quoted := make([]string, len(d.Fields))
 		for i, f := range d.Fields {
@@ -318,6 +315,13 @@ func emitObjectCodecs(s *source, d *schemaDecl, strict, reserved bool) {
 		}
 		s.pf("return enc.WriteToken(jsontext.EndObject)\n}\n")
 	}
+}
+func emitMissingCheck(s *source, declName string, requiredKeys []string, mask func(int) string) {
+	s.pf("var missing []string\n")
+	for i, key := range requiredKeys {
+		s.pf("if %s&(uint64(1)<<%d)==0{missing=append(missing,%q)}\n", mask(i), i%64, key)
+	}
+	s.pf("if len(missing)>0{return fmt.Errorf(%q,strings.Join(missing,\", \"))}\n", declName+": missing required fields: %s")
 }
 
 type intersectionFieldInfo struct {
@@ -395,11 +399,8 @@ func emitStrictRequiredCheck(s *source, declName string, requiredKeys []string) 
 	for i, key := range requiredKeys {
 		s.pf("case %q:%s|=uint64(1)<<%d\n", key, mask(i), i%64)
 	}
-	s.pf("}\nif err:=reqDec.SkipValue();err!=nil{return err}\n}\nif _,err:=reqDec.ReadToken();err!=nil{return err}\nvar missing []string\n")
-	for i, key := range requiredKeys {
-		s.pf("if %s&(uint64(1)<<%d)==0{missing=append(missing,%q)}\n", mask(i), i%64, key)
-	}
-	s.pf("if len(missing)>0{return fmt.Errorf(%q,strings.Join(missing,\", \"))}\n", declName+": missing required fields: %s")
+	s.pf("}\nif err:=reqDec.SkipValue();err!=nil{return err}\n}\nif _,err:=reqDec.ReadToken();err!=nil{return err}\n")
+	emitMissingCheck(s, declName, requiredKeys, mask)
 }
 
 func emitIntersection(s *source, d *schemaDecl, fields []intersectionFieldInfo) {
@@ -479,11 +480,10 @@ func emitUnion(s *source, d *schemaDecl, used map[string]bool) {
 		s.pf("}\nreturn fmt.Errorf(%q,tagVal)\n}\n", d.Name+": unknown discriminator %q")
 		return
 	}
-	for _, name := range names {
-		s.pf("{var value %s;if err:=jsonv2.Unmarshal(raw,&value,jsonv2.RejectUnknownMembers(true));err==nil{u.Value=value;return nil}}\n", name)
-	}
-	for _, name := range names {
-		s.pf("{var value %s;if err:=jsonv2.Unmarshal(raw,&value);err==nil{u.Value=value;return nil}}\n", name)
+	for _, opt := range []string{",jsonv2.RejectUnknownMembers(true)", ""} {
+		for _, name := range names {
+			s.pf("{var value %s;if err:=jsonv2.Unmarshal(raw,&value%s);err==nil{u.Value=value;return nil}}\n", name, opt)
+		}
 	}
 	s.pf("return fmt.Errorf(%q)\n}\n", d.Name+": no union variant matched")
 }

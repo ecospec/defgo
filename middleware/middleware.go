@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -15,13 +14,23 @@ import (
 	"github.com/ecospec/defgo/internal/wire"
 )
 
-func cloneSetHeader(req *http.Request, key, val string) *http.Request {
-	r := req.Clone(req.Context())
-	if r.Header == nil {
-		r.Header = make(http.Header)
+func cloneSetHeader(req *http.Request, canonKey, val string) *http.Request {
+	r := *req
+	if len(req.Header) == 0 {
+		r.Header = http.Header{canonKey: {val}}
+		return &r
 	}
-	r.Header.Set(key, val)
-	return r
+	h := make(http.Header, len(req.Header)+1)
+	for k, vs := range req.Header {
+		h[k] = slices.Clip(vs)
+	}
+	h[canonKey] = []string{val}
+	r.Header = h
+	return &r
+}
+func hasHeader(h http.Header, canonKey string) bool {
+	vs := h[canonKey]
+	return len(vs) > 0 && vs[0] != ""
 }
 func closeReqBody(req *http.Request) {
 	if req != nil && req.Body != nil {
@@ -32,7 +41,7 @@ func BasicAuth(user, pass string) defgo.Middleware {
 	value := "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
 	return func(next http.RoundTripper) http.RoundTripper {
 		return defgo.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
-			if wire.IsCrossOriginRedirect(req.Context()) || (req.Header != nil && req.Header.Get("Authorization") != "") {
+			if wire.IsCrossOriginRedirect(req.Context()) || hasHeader(req.Header, "Authorization") {
 				return next.RoundTrip(req)
 			}
 			return next.RoundTrip(cloneSetHeader(req, "Authorization", value))
@@ -40,7 +49,7 @@ func BasicAuth(user, pass string) defgo.Middleware {
 	}
 }
 func IdempotencyKey(headerName string, keyFn ...func(*http.Request) string) defgo.Middleware {
-	if strings.TrimSpace(headerName) == "" {
+	if headerName = http.CanonicalHeaderKey(strings.TrimSpace(headerName)); headerName == "" {
 		headerName = "Idempotency-Key"
 	}
 	gen := func(*http.Request) string { return wire.NewCorrelationID() }
@@ -49,9 +58,8 @@ func IdempotencyKey(headerName string, keyFn ...func(*http.Request) string) defg
 	}
 	return func(next http.RoundTripper) http.RoundTripper {
 		return defgo.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
-			if wire.IsCrossOriginRedirect(req.Context()) ||
-				(!strings.EqualFold(req.Method, http.MethodPost) && !strings.EqualFold(req.Method, http.MethodPatch)) ||
-				(req.Header != nil && req.Header.Get(headerName) != "") {
+			isTarget := req.Method == http.MethodPost || req.Method == http.MethodPatch || strings.EqualFold(req.Method, http.MethodPost) || strings.EqualFold(req.Method, http.MethodPatch)
+			if wire.IsCrossOriginRedirect(req.Context()) || !isTarget || hasHeader(req.Header, headerName) {
 				return next.RoundTrip(req)
 			}
 			if key := gen(req); key != "" {
@@ -64,10 +72,17 @@ func IdempotencyKey(headerName string, keyFn ...func(*http.Request) string) defg
 
 var ErrBulkheadOverflow = errors.New("middleware: concurrency limit queue overflow")
 
-type BulkheadOverflowError struct {
-	Key                      string
-	MaxConcurrency, MaxQueue int
-}
+type (
+	BulkheadOverflowError struct {
+		Key                      string
+		MaxConcurrency, MaxQueue int
+	}
+	BulkheadOption func(*func(*http.Request) string)
+	bulkheadState  struct {
+		active  int
+		waiters []chan struct{}
+	}
+)
 
 func (e *BulkheadOverflowError) Error() string {
 	return fmt.Sprintf("%s: key=%q concurrency=%d queue=%d", ErrBulkheadOverflow, e.Key, e.MaxConcurrency, e.MaxQueue)
@@ -77,14 +92,6 @@ func WithBulkheadKey(fn func(*http.Request) string) BulkheadOption {
 	return func(k *func(*http.Request) string) { *k = fn }
 }
 
-type (
-	BulkheadOption func(*func(*http.Request) string)
-	bulkheadState  struct {
-		active  int
-		waiters []chan struct{}
-	}
-)
-
 func ConcurrencyLimit(maxConcurrent, maxQueued int, opts ...BulkheadOption) defgo.Middleware {
 	var keyFn func(*http.Request) string
 	for _, opt := range opts {
@@ -92,9 +99,11 @@ func ConcurrencyLimit(maxConcurrent, maxQueued int, opts ...BulkheadOption) defg
 			opt(&keyFn)
 		}
 	}
-	var mu sync.Mutex
-	var single bulkheadState
-	var states map[string]*bulkheadState
+	var (
+		mu     sync.Mutex
+		single bulkheadState
+		states map[string]*bulkheadState
+	)
 	if keyFn != nil {
 		states = make(map[string]*bulkheadState)
 	}
@@ -121,8 +130,7 @@ func ConcurrencyLimit(maxConcurrent, maxQueued int, opts ...BulkheadOption) defg
 			if keyFn != nil {
 				key = keyFn(req)
 			}
-			mu.Lock()
-			if keyFn != nil {
+			if mu.Lock(); keyFn != nil {
 				if s = states[key]; s == nil {
 					s = &bulkheadState{}
 					states[key] = s
@@ -130,7 +138,6 @@ func ConcurrencyLimit(maxConcurrent, maxQueued int, opts ...BulkheadOption) defg
 			}
 			if s.active < maxConcurrent {
 				s.active++
-				mu.Unlock()
 			} else if maxQueued >= 0 && len(s.waiters) >= maxQueued {
 				mu.Unlock()
 				closeReqBody(req)
@@ -154,21 +161,30 @@ func ConcurrencyLimit(maxConcurrent, maxQueued int, opts ...BulkheadOption) defg
 					closeReqBody(req)
 					return nil, err
 				}
-				mu.Unlock()
 			}
+			mu.Unlock()
 			defer func() { mu.Lock(); release(key, s); mu.Unlock() }()
 			return next.RoundTrip(req)
 		})
 	}
 }
 
-type refreshingBearerOptions struct {
-	header        string
-	read          func() string
-	refresh       func(context.Context, string) (string, error)
-	shouldRefresh func(*http.Response) bool
-}
-type RefreshingBearerOption func(*refreshingBearerOptions)
+type (
+	refreshingBearerOptions struct {
+		header        string
+		read          func() string
+		refresh       func(context.Context, string) (string, error)
+		shouldRefresh func(*http.Response) bool
+	}
+	RefreshingBearerOption func(*refreshingBearerOptions)
+	tokenFlight            struct {
+		done         chan struct{}
+		cancel       context.CancelFunc
+		waiters      int
+		stale, token string
+		err          error
+	}
+)
 
 func WithTokenReader(fn func() string) RefreshingBearerOption {
 	return func(o *refreshingBearerOptions) { o.read = fn }
@@ -178,8 +194,8 @@ func WithTokenRefresher(fn func(context.Context, string) (string, error)) Refres
 }
 func WithRefreshHeader(name string) RefreshingBearerOption {
 	return func(o *refreshingBearerOptions) {
-		if strings.TrimSpace(name) != "" {
-			o.header = name
+		if k := http.CanonicalHeaderKey(strings.TrimSpace(name)); k != "" {
+			o.header = k
 		}
 	}
 }
@@ -191,14 +207,68 @@ func WithShouldRefresh(fn func(*http.Response) bool) RefreshingBearerOption {
 	}
 }
 
-type tokenFlight struct {
-	done         chan struct{}
-	cancel       context.CancelFunc
-	waiters      int
-	stale, token string
-	err          error
+func refreshBearerFlight(ctx context.Context, stale string, seen *tokenFlight, mu *sync.Mutex, flight **tokenFlight, o refreshingBearerOptions) (string, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		mu.Lock()
+		if tok := o.read(); tok != stale {
+			mu.Unlock()
+			return tok, nil
+		}
+		if f := *flight; f != nil {
+			select {
+			case <-f.done:
+				if f == seen || f.stale != stale {
+					*flight = nil
+				}
+			default:
+			}
+		}
+		var refreshCtx context.Context
+		f, owner := *flight, false
+		if f == nil {
+			var cancel context.CancelFunc
+			refreshCtx, cancel = context.WithCancel(context.WithoutCancel(ctx))
+			f, owner = &tokenFlight{done: make(chan struct{}), cancel: cancel, waiters: 1, stale: stale}, true
+			*flight = f
+		} else {
+			f.waiters++
+		}
+		mu.Unlock()
+		if owner {
+			go func() {
+				defer func() {
+					if p := recover(); p != nil {
+						f.err = fmt.Errorf("refresh callback panicked: %v", p)
+					}
+					f.cancel()
+					close(f.done)
+				}()
+				f.token, f.err = o.refresh(refreshCtx, stale)
+			}()
+		}
+		select {
+		case <-ctx.Done():
+			mu.Lock()
+			f.waiters--
+			abandoned := f.waiters == 0
+			if abandoned && *flight == f {
+				*flight = nil
+			}
+			mu.Unlock()
+			if abandoned {
+				f.cancel()
+			}
+			return "", ctx.Err()
+		case <-f.done:
+			if f.stale == stale {
+				return f.token, f.err
+			}
+		}
+	}
 }
-
 func RefreshingBearer(opts ...RefreshingBearerOption) defgo.Middleware {
 	o := refreshingBearerOptions{header: "Authorization", shouldRefresh: func(r *http.Response) bool { return r != nil && r.StatusCode == http.StatusUnauthorized }}
 	for _, opt := range opts {
@@ -206,70 +276,10 @@ func RefreshingBearer(opts ...RefreshingBearerOption) defgo.Middleware {
 			opt(&o)
 		}
 	}
-	var mu sync.Mutex
-	var flight *tokenFlight
-	refresh := func(ctx context.Context, stale string, seen *tokenFlight) (string, error) {
-		for {
-			if err := ctx.Err(); err != nil {
-				return "", err
-			}
-			mu.Lock()
-			if tok := o.read(); tok != stale {
-				mu.Unlock()
-				return tok, nil
-			}
-			f, owner := flight, false
-			if f != nil {
-				select {
-				case <-f.done:
-					if f == seen || f.stale != stale {
-						f = nil
-					}
-				default:
-				}
-			}
-			var refreshCtx context.Context
-			if f == nil {
-				var cancel context.CancelFunc
-				refreshCtx, cancel = context.WithCancel(context.WithoutCancel(ctx))
-				f, owner = &tokenFlight{done: make(chan struct{}), cancel: cancel, waiters: 1, stale: stale}, true
-				flight = f
-			} else {
-				f.waiters++
-			}
-			mu.Unlock()
-			if owner {
-				go func() {
-					defer func() {
-						if p := recover(); p != nil {
-							f.err = fmt.Errorf("refresh callback panicked: %v", p)
-						}
-						f.cancel()
-						close(f.done)
-					}()
-					f.token, f.err = o.refresh(refreshCtx, stale)
-				}()
-			}
-			select {
-			case <-ctx.Done():
-				mu.Lock()
-				f.waiters--
-				abandoned := f.waiters == 0
-				if abandoned && flight == f {
-					flight = nil
-				}
-				mu.Unlock()
-				if abandoned {
-					f.cancel()
-				}
-				return "", ctx.Err()
-			case <-f.done:
-				if f.stale == stale {
-					return f.token, f.err
-				}
-			}
-		}
-	}
+	var (
+		mu     sync.Mutex
+		flight *tokenFlight
+	)
 	return func(next http.RoundTripper) http.RoundTripper {
 		return defgo.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
 			if o.read == nil || o.refresh == nil {
@@ -287,11 +297,10 @@ func RefreshingBearer(opts ...RefreshingBearerOption) defgo.Middleware {
 			if err != nil || !o.shouldRefresh(resp) || (req.Body != nil && req.Body != http.NoBody && req.GetBody == nil) {
 				return resp, err
 			}
-			if resp != nil && resp.Body != nil {
-				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-				_ = resp.Body.Close()
+			if resp != nil {
+				_ = wire.DrainAndClose(resp.Body, 4096)
 			}
-			token, err := refresh(req.Context(), used, seen)
+			token, err := refreshBearerFlight(req.Context(), used, seen, &mu, &flight, o)
 			if err != nil {
 				return nil, fmt.Errorf("middleware: token refresh failed: %w", err)
 			}

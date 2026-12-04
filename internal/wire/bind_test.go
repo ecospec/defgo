@@ -87,13 +87,13 @@ func requireEq[T any](t *testing.T, got, want T) {
 
 func checkBad[In any](t *testing.T, path, method, want string) {
 	t.Helper()
-	_, err := Compile[In](path, method, testBodies)
+	_, _, err := Compile[In](path, method, testBodies)
 	requireErr(t, err, want)
 }
 
 func compileAndBuild[In any](t *testing.T, path, method string, in In) Placement {
 	t.Helper()
-	build, err := Compile[In](path, method, testBodies)
+	build, _, err := Compile[In](path, method, testBodies)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +106,7 @@ func compileAndBuild[In any](t *testing.T, path, method string, in In) Placement
 
 func buildError[In any](t *testing.T, path, method string, in In, want string) {
 	t.Helper()
-	build, err := Compile[In](path, method, testBodies)
+	build, _, err := Compile[In](path, method, testBodies)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -366,8 +366,12 @@ func TestParametersAndOmission(t *testing.T) {
 		Texts:       []*pointerText{&pt1, nil, &pt2},
 	}
 	p := compileAndBuild(t, "/{id}", "GET", &in)
-	requireEq(t, p.Path, map[string]string{"id": "a/b"})
-	requireEq(t, p.Query, url.Values{
+	requireEq(t, p.Path, "/a%2Fb")
+	gotQ, qErr := url.ParseQuery(p.Query)
+	if qErr != nil {
+		t.Fatal(qErr)
+	}
+	requireEq(t, gotQ, url.Values{
 		"q":     {"search"},
 		"alias": {"alias"},
 		"bool":  {"true"},
@@ -434,7 +438,7 @@ func TestRuntimeFailuresAndNilOptionalInputs(t *testing.T) {
 	p = compileAndBuild(t, "/", "GET", (*QueryFields)(nil))
 	requireEq(t, len(p.Query), 0)
 	p = compileAndBuild(t, "/", "GET", (*struct{})(nil))
-	requireEq(t, len(p.Path), 0)
+	requireEq(t, p.Path, "")
 	p = compileAndBuild(t, "/", "GET", struct{ *QueryFields }{})
 	requireEq(t, len(p.Query), 0)
 
@@ -460,7 +464,7 @@ func TestRuntimeFailuresAndNilOptionalInputs(t *testing.T) {
 	p = compileAndBuild(t, "/", "GET", struct {
 		Q []*int `query:"q"`
 	}{[]*int{nil, new(3)}})
-	requireEq(t, p.Query["q"], []string{"3"})
+	requireEq(t, p.Query, "q=3")
 	p = compileAndBuild(t, "/", "POST", struct {
 		*JSONFields
 	}{})
@@ -511,7 +515,7 @@ func TestBodiesAndProjection(t *testing.T) {
 	p = compileAndBuild(t, "/", "POST", struct {
 		B recursiveJSON `body:"json"`
 	}{})
-	requireEq(t, p.Body, any(recursiveJSON{}))
+	requireEq(t, p.Body, any(&recursiveJSON{}))
 
 	type projectedInput struct {
 		PathFields
@@ -534,7 +538,7 @@ func TestBodiesAndProjection(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireEq(t, string(encoded), `{"title":"title","count":0,"name":"","Default":"value"}`)
-	requireEq(t, p.Query.Get("secret"), "query-only")
+	requireEq(t, p.Query, "secret=query-only")
 
 	for _, tag := range []string{"x,string", "x,nocase", ",inline", ",unknown", "-,", "x,", "x,,string"} {
 		t.Run(tag, func(t *testing.T) {
@@ -771,7 +775,7 @@ func TestFormAndMultipartBodies(t *testing.T) {
 	}](t, "/", "POST", "unsupported parameter type")
 
 	// MakeMultipart == nil rejected for map/struct
-	if _, err := Compile[struct {
+	if _, _, err := Compile[struct {
 		B map[string]string `body:"multipart"`
 	}]("/", "POST", BodyTypes{Multipart: reflect.TypeFor[testMultipart]()}); err == nil || !strings.Contains(err.Error(), "invalid multipart body") {
 		t.Fatalf("expected invalid multipart error without MakeMultipart, got %v", err)
@@ -848,9 +852,9 @@ type OptProjSub struct {
 }
 
 func TestBindCoverageBranches(t *testing.T) {
-	fnZero, noop, err := CompileOp[struct{}]("/", "GET", BodyTypes{})
+	fnZero, noop, err := Compile[struct{}]("/", "GET", BodyTypes{})
 	if err != nil || !noop {
-		t.Fatalf("CompileOp noop = %v, %v", noop, err)
+		t.Fatalf("Compile noop = %v, %v", noop, err)
 	}
 	if _, err := fnZero(struct{}{}); err != nil {
 		t.Fatal(err)
@@ -869,7 +873,7 @@ func TestBindCoverageBranches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p, err := fnNonAddr(reflect.ValueOf(nonAddrIn{ID: "7"})); err != nil || p.Path["id"] != "7" {
+	if p, err := fnNonAddr(reflect.ValueOf(nonAddrIn{ID: "7"})); err != nil || p.Path != "/7" {
 		t.Fatalf("compileType nonAddr = %+v, %v", p, err)
 	}
 	fnPtrType, err := compileType(reflect.TypeFor[*nonAddrIn](), "/{id}", "GET", BodyTypes{})
@@ -879,7 +883,7 @@ func TestBindCoverageBranches(t *testing.T) {
 	if _, err := fnPtrType(reflect.ValueOf((*nonAddrIn)(nil))); err == nil {
 		t.Fatal("expected nil ptr input error")
 	}
-	if p, err := fnPtrType(reflect.ValueOf(&nonAddrIn{ID: "8"})); err != nil || p.Path["id"] != "8" {
+	if p, err := fnPtrType(reflect.ValueOf(&nonAddrIn{ID: "8"})); err != nil || p.Path != "/8" {
 		t.Fatalf("compileType ptr = %+v, %v", p, err)
 	}
 
@@ -906,7 +910,7 @@ func TestBindCoverageBranches(t *testing.T) {
 		A netip.Addr       `query:"a,omitzero"`
 		B *struct{ X int } `body:"json"`
 	}{S: -7})
-	if p.Query.Get("s") != "-7" || len(p.Query) != 1 || p.Body != nil {
+	if p.Query != "s=-7" || p.Body != nil {
 		t.Fatalf("unexpected query/body: %+v", p)
 	}
 
@@ -950,7 +954,41 @@ func TestBindCoverageBranches(t *testing.T) {
 		S string `body:"json"`
 	}{string([]byte{0xff})}, "UTF-8")
 
-	// CompileDirect coverage: repeated slots, >8 segments, query slice + omitted, header single + multi, cookie + control err, %2f rawPath=false, body modes
+	// Compile direct fastScalar & eval coverage: repeated slots, >8 segments, query slice + omitted, header single + multi, cookie + control err, %2f rawPath=false, body modes
+	type fastIn struct {
+		ID  string `path:"id"`
+		N   int    `query:"n"`
+		I64 int64  `query:"i64,omitzero"`
+		Ok  bool   `query:"ok"`
+		H   string `header:"X-One"`
+	}
+	buildFast, _, err := Compile[fastIn]("/a/{id}/b/c/d/e/f/g/{id}", "GET", testBodies)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dp, err := buildFast(fastIn{ID: "x y", N: 5, Ok: true, H: "v"}); err != nil || dp.Path != "/a/x%20y/b/c/d/e/f/g/x%20y" || !dp.RawPath || dp.Query != "n=5&ok=true" || dp.Headers.Get("X-One") != "v" {
+		t.Fatalf("fastIn = %+v, %v", dp, err)
+	}
+	if _, err := buildFast(fastIn{ID: ""}); err == nil {
+		t.Fatal("expected missing fast path error")
+	}
+	if _, err := buildFast(fastIn{ID: "ok", H: "\n"}); err == nil {
+		t.Fatal("expected header control char error")
+	}
+	buildPtrOpt, _, err := Compile[*QueryFields]("/static", "GET", testBodies)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dp, err := buildPtrOpt(nil); err != nil || dp.Path != "/static" || !dp.RawPath {
+		t.Fatalf("nil fastScalar opt = %+v, %v", dp, err)
+	}
+	if p := compileAndBuild(t, "/{id}", "GET", PathFields{ID: "7"}); p.Path != "/7" {
+		t.Fatalf("short fastScalar path = %+v", p)
+	}
+	if _, err := buildFast(fastIn{ID: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+
 	type directIn struct {
 		ID   string   `path:"id"`
 		Q    int      `query:"q"`
@@ -961,9 +999,9 @@ func TestBindCoverageBranches(t *testing.T) {
 			Name string `json:"name"`
 		} `body:"json"`
 	}
-	buildDir, noopDir, err := CompileDirect[directIn]("/a/{id}/b/c/d/e/f/g/{id}", "POST", testBodies)
+	buildDir, noopDir, err := Compile[directIn]("/a/{id}/b/c/d/e/f/g/{id}", "POST", testBodies)
 	if err != nil || noopDir {
-		t.Fatalf("CompileDirect = %v, %v", noopDir, err)
+		t.Fatalf("Compile = %v, %v", noopDir, err)
 	}
 	inDir := directIn{ID: "x y", Tags: []string{"t1", "t2"}, H: []string{"h1", "h2"}, C: "v"}
 	inDir.Body.Name = "ok"
@@ -975,19 +1013,19 @@ func TestBindCoverageBranches(t *testing.T) {
 		t.Fatalf("expected rawPath=false for %%2F: %+v, %v", dpEsc, err)
 	}
 	if _, err := buildDir(directIn{ID: "."}); err == nil {
-		t.Fatal("expected dot path error in CompileDirect")
+		t.Fatal("expected dot path error in Compile")
 	}
 	if _, err := buildDir(directIn{ID: "ok", C: "\n"}); err == nil {
-		t.Fatal("expected cookie control error in CompileDirect")
+		t.Fatal("expected cookie control error in Compile")
 	}
-	buildDirNoop, noopTrue, err := CompileDirect[struct{}]("/ping", "GET", testBodies)
+	buildDirNoop, noopTrue, err := Compile[struct{}]("/ping", "GET", testBodies)
 	if err != nil || !noopTrue {
-		t.Fatalf("CompileDirect noop = %v, %v", noopTrue, err)
+		t.Fatalf("Compile noop = %v, %v", noopTrue, err)
 	}
 	if dpZero, err := buildDirNoop(struct{}{}); err != nil || dpZero.Path != "" {
-		t.Fatalf("CompileDirect noop build = %+v, %v", dpZero, err)
+		t.Fatalf("Compile noop build = %+v, %v", dpZero, err)
 	}
-	buildDirPtrVal, _, err := CompileDirect[struct {
+	buildDirPtrVal, _, err := Compile[struct {
 		Body ptrValBody `body:"json"`
 	}]("/", "POST", testBodies)
 	if err != nil {
@@ -996,9 +1034,9 @@ func TestBindCoverageBranches(t *testing.T) {
 	if dpPV, err := buildDirPtrVal(struct {
 		Body ptrValBody `body:"json"`
 	}{Body: ptrValBody{X: 7}}); err != nil || dpPV.Body != (ptrValBody{X: 7}) {
-		t.Fatalf("CompileDirect ptrValBody = %+v, %v", dpPV, err)
+		t.Fatalf("Compile ptrValBody = %+v, %v", dpPV, err)
 	}
-	buildDirCustom, _, err := CompileDirect[struct {
+	buildDirCustom, _, err := Compile[struct {
 		Body string `body:"json"`
 	}]("/", "POST", testBodies)
 	if err != nil {
@@ -1007,10 +1045,10 @@ func TestBindCoverageBranches(t *testing.T) {
 	if dpCust, err := buildDirCustom(struct {
 		Body string `body:"json"`
 	}{Body: "hi"}); err != nil || string(dpCust.Body.(jsontext.Value)) != `"hi"` {
-		t.Fatalf("CompileDirect custom body = %+v, %v", dpCust, err)
+		t.Fatalf("Compile custom body = %+v, %v", dpCust, err)
 	}
 	badPtrCookie := "\x00"
-	buildDirSmall, _, err := CompileDirect[struct {
+	buildDirSmall, _, err := Compile[struct {
 		ID string  `path:"id"`
 		C  *string `cookie:"sid"`
 	}]("/{id}", "GET", testBodies)

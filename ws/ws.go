@@ -2,12 +2,10 @@
 package ws
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"net/http"
 	"reflect"
@@ -21,18 +19,67 @@ import (
 	"github.com/ecospec/defgo/internal/wire"
 )
 
-// MessageType distinguishes WebSocket text and binary frames.
-type MessageType int
+type (
+	// MessageType distinguishes WebSocket text and binary frames.
+	MessageType int
+	// StatusCode is a WebSocket close status, including locally reported statuses.
+	StatusCode int
+	// CloseError reports the status and reason received from a peer or a protocol failure.
+	CloseError struct {
+		Code   StatusCode
+		Reason string
+	}
+	// Conn represents a single connected WebSocket transport session.
+	Conn interface {
+		Read(context.Context) (MessageType, []byte, error)
+		Write(context.Context, MessageType, []byte) error
+		Close(code int, reason string) error
+		CloseNow() error
+	}
+	// DialOptions configures a single WebSocket dial attempt.
+	DialOptions struct {
+		Headers      http.Header
+		Subprotocols []string
+		HTTPClient   *http.Client
+	}
+	// DialResponse holds an established Conn and handshake metadata.
+	DialResponse struct {
+		Conn        Conn
+		Headers     http.Header
+		Subprotocol string
+		Status      int
+	}
+	// Dialer dials a target WebSocket URL with DialOptions.
+	Dialer interface {
+		Dial(context.Context, string, DialOptions) (DialResponse, error)
+	}
+	// DialerFunc adapts a function into a Dialer.
+	DialerFunc func(context.Context, string, DialOptions) (DialResponse, error)
+	// DialerMiddleware wraps a Dialer, mirroring defgo.Middleware for HTTP.
+	DialerMiddleware func(Dialer) Dialer
+	// ConnectionInfo holds metadata for an established WebSocket connection.
+	ConnectionInfo struct {
+		URL, Endpoint, Subprotocol, CorrelationID string
+		Headers                                   http.Header
+		Attempt                                   int
+	}
+	// ReconnectInfo describes a completed WebSocket reconnect event.
+	ReconnectInfo struct {
+		Attempt                      int
+		Endpoint, URL, CorrelationID string
+		Err                          error
+	}
+	opOptions struct {
+		meta         map[string]any
+		subprotocols []string
+	}
+	// Option configures a typed WebSocketOp descriptor.
+	Option func(*opOptions)
+)
 
 const (
 	MessageText MessageType = iota + 1
 	MessageBinary
-)
-
-// StatusCode is a WebSocket close status, including locally reported statuses.
-type StatusCode int
-
-const (
 	StatusNormalClosure           StatusCode = 1000
 	StatusGoingAway               StatusCode = 1001
 	StatusProtocolError           StatusCode = 1002
@@ -50,15 +97,7 @@ const (
 	StatusTLSHandshake            StatusCode = 1015
 )
 
-// CloseError reports the status and reason received from a peer or a protocol failure.
-type CloseError struct {
-	Code   StatusCode
-	Reason string
-}
-
 func (e CloseError) Error() string { return fmt.Sprintf("websocket closed: %d %s", e.Code, e.Reason) }
-
-// CloseStatus extracts a close status through wrapped errors, or returns -1.
 func CloseStatus(err error) StatusCode {
 	if e, ok := errors.AsType[CloseError](err); ok {
 		return e.Code
@@ -67,68 +106,9 @@ func CloseStatus(err error) StatusCode {
 	}
 	return -1
 }
-
-// Conn represents a single connected WebSocket transport session.
-type Conn interface {
-	Read(context.Context) (MessageType, []byte, error)
-	Write(context.Context, MessageType, []byte) error
-	Close(code int, reason string) error
-	CloseNow() error
-}
-
-// DialOptions configures a single WebSocket dial attempt.
-type DialOptions struct {
-	Headers      http.Header
-	Subprotocols []string
-	HTTPClient   *http.Client
-}
-
-// DialResponse holds an established Conn and handshake metadata.
-type DialResponse struct {
-	Conn        Conn
-	Headers     http.Header
-	Subprotocol string
-	Status      int
-}
-
-// Dialer dials a target WebSocket URL with DialOptions.
-type Dialer interface {
-	Dial(context.Context, string, DialOptions) (DialResponse, error)
-}
-
-// DialerFunc adapts a function into a Dialer.
-type DialerFunc func(context.Context, string, DialOptions) (DialResponse, error)
-
-// Dial invokes f(ctx, u, o).
 func (f DialerFunc) Dial(ctx context.Context, u string, o DialOptions) (DialResponse, error) {
 	return f(ctx, u, o)
 }
-
-// DialerMiddleware wraps a Dialer, mirroring defgo.Middleware for HTTP.
-type DialerMiddleware func(Dialer) Dialer
-
-// ConnectionInfo holds metadata for an established WebSocket connection.
-type ConnectionInfo struct {
-	URL, Endpoint, Subprotocol, CorrelationID string
-	Headers                                   http.Header
-	Attempt                                   int
-}
-
-// ReconnectInfo describes a completed WebSocket reconnect event.
-type ReconnectInfo struct {
-	Attempt                      int
-	Endpoint, URL, CorrelationID string
-	Err                          error
-}
-type opOptions struct {
-	meta         map[string]any
-	subprotocols []string
-}
-
-// Option configures a typed WebSocketOp descriptor.
-type Option func(*opOptions)
-
-// WithMeta merges metadata attached to CallInfo and balancer PickInfo.
 func WithMeta(meta map[string]any) Option {
 	m := maps.Clone(meta)
 	return func(o *opOptions) {
@@ -138,27 +118,19 @@ func WithMeta(meta map[string]any) Option {
 		maps.Copy(o.meta, m)
 	}
 }
-
-// WithDefaultSubprotocols configures default WebSocket subprotocols for an operation.
 func WithDefaultSubprotocols(protocols ...string) Option {
 	p := slices.Clone(protocols)
 	return func(o *opOptions) { o.subprotocols = slices.Clone(p) }
 }
 
 type opCore[In, InMsg, OutMsg any] struct {
-	path           string
-	meta           map[string]any
-	subprotocols   []string
-	template       *wire.PathTemplate
-	build          func(In) (wire.Placement, error)
-	inKind         uint8
-	outKind        uint8
-	inCanValidate  bool
-	outCanValidate bool
+	path                   string
+	meta                   map[string]any
+	subprotocols           []string
+	build                  func(In) (wire.Placement, error)
+	inKind, outKind        uint8
+	inEmpty, inVal, outVal bool
 }
-
-// WebSocketOp describes a typed WebSocket endpoint taking handshake input In
-// and exchanging incoming InMsg and outgoing OutMsg frames.
 type WebSocketOp[In, InMsg, OutMsg any] struct {
 	_    [0]func()
 	_    [0]*In
@@ -183,35 +155,27 @@ func typeMeta[T any]() (uint8, bool) {
 	}
 	return msgJSON, canVal
 }
-
-// New validates and compiles a WebSocket operation descriptor for path.
 func New[In, InMsg, OutMsg any](path string, opts ...Option) (*WebSocketOp[In, InMsg, OutMsg], error) {
-	pt, err := wire.CompilePathTemplate(path)
-	if err != nil {
-		return nil, err
-	}
 	var o opOptions
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&o)
 		}
 	}
-	if err = validateProtocols(o.subprotocols); err != nil {
+	if err := validateProtocols(o.subprotocols); err != nil {
 		return nil, err
 	}
-	build, err := wire.Compile[In](path, "WS", wire.BodyTypes{})
+	build, inEmpty, err := wire.Compile[In](path, "WS", wire.BodyTypes{})
 	if err != nil {
 		return nil, err
 	}
 	inKind, inVal := typeMeta[InMsg]()
 	outKind, outVal := typeMeta[OutMsg]()
 	return &WebSocketOp[In, InMsg, OutMsg]{core: &opCore[In, InMsg, OutMsg]{
-		path: path, meta: maps.Clone(o.meta), subprotocols: slices.Clone(o.subprotocols), template: pt, build: build,
-		inKind: inKind, outKind: outKind, inCanValidate: inVal, outCanValidate: outVal,
+		path: path, meta: maps.Clone(o.meta), subprotocols: slices.Clone(o.subprotocols), build: build,
+		inKind: inKind, outKind: outKind, inEmpty: inEmpty, inVal: inVal, outVal: outVal,
 	}}, nil
 }
-
-// Define compiles a WebSocket operation descriptor and panics on invalid configuration.
 func Define[In, InMsg, OutMsg any](path string, opts ...Option) *WebSocketOp[In, InMsg, OutMsg] {
 	op, err := New[In, InMsg, OutMsg](path, opts...)
 	if err != nil {
@@ -219,100 +183,57 @@ func Define[In, InMsg, OutMsg any](path string, opts ...Option) *WebSocketOp[In,
 	}
 	return op
 }
-
-// Path returns the configured URL path pattern.
-func (o *WebSocketOp[In, InMsg, OutMsg]) Path() string { return o.core.path }
-
-// Meta returns a defensive copy of the operation's metadata map.
+func (o *WebSocketOp[In, InMsg, OutMsg]) Path() string         { return o.core.path }
 func (o *WebSocketOp[In, InMsg, OutMsg]) Meta() map[string]any { return maps.Clone(o.core.meta) }
 
-type connectOptions struct {
-	dialer                    Dialer
-	middleware                []DialerMiddleware
-	headers                   http.Header
-	subprotocols              []string
-	heartbeat                 any
-	pingInterval, pingTimeout time.Duration
-	retry                     *wire.RetryPolicy
-	budget                    *wire.RetryBudget
-	incoming, outgoing        int
-	onReconnect               func(ReconnectInfo)
-}
+type (
+	connectOptions struct {
+		dialer                    Dialer
+		middleware                []DialerMiddleware
+		headers                   http.Header
+		subprotocols              []string
+		heartbeat                 any
+		pingInterval, pingTimeout time.Duration
+		retry                     *wire.RetryPolicy
+		budget                    *wire.RetryBudget
+		incoming, outgoing        int
+		onReconnect               func(ReconnectInfo)
+	}
+	ConnectOption func(*connectOptions)
+)
 
-// ConnectOption configures an individual WebSocket Session connect call.
-type ConnectOption func(*connectOptions)
-
-// WithDialer overrides the Dialer used for handshake and reconnects.
 func WithDialer(d Dialer) ConnectOption { return func(o *connectOptions) { o.dialer = d } }
-
-// WithDialerMiddleware appends DialerMiddleware wrappers applied outer-to-inner on each dial attempt.
 func WithDialerMiddleware(mw ...DialerMiddleware) ConnectOption {
 	list := slices.DeleteFunc(slices.Clone(mw), func(m DialerMiddleware) bool { return m == nil })
 	return func(o *connectOptions) { o.middleware = append(o.middleware, list...) }
 }
-
-// WithSubprotocols overrides requested WebSocket subprotocols for this connection.
 func WithSubprotocols(p ...string) ConnectOption {
 	s := slices.Clone(p)
 	return func(o *connectOptions) { o.subprotocols = slices.Clone(s) }
 }
-
-// WithHeaders merges additional handshake headers onto connect and reconnect requests.
 func WithHeaders(h http.Header) ConnectOption {
 	c := h.Clone()
 	return func(o *connectOptions) { wire.MergeHeaders(o.headers, c) }
 }
-
-// WithRetry overrides the client retry policy for opening and reconnecting this Session.
 func WithRetry(opts defgo.RetryOptions) ConnectOption {
-	var fn func(wire.RetryDecisionInput) (bool, error)
-	if sr := opts.ShouldRetry; sr != nil {
-		fn = func(in wire.RetryDecisionInput) (yes bool, err error) {
-			defer recoverError(&err)
-			return sr(defgo.RetryContext{Kind: in.Kind, Attempt: in.Attempt, Cause: in.Cause, Retryable: in.Retryable, Method: in.Method, Endpoint: in.Endpoint, Status: in.Status, Headers: in.Headers, RetryAfter: in.RetryAfter, HasRetryAfter: in.HasRetryAfter})
-		}
-	}
-	var bc *wire.RetryBudgetConfig
-	if b := opts.Budget; b != nil {
-		bc = &wire.RetryBudgetConfig{Disabled: b.Disabled, PercentCanRetry: b.PercentCanRetry, MinRetriesPerSecond: b.MinRetriesPerSecond, TTL: b.TTL}
-	}
-	p := wire.NormalizeRetryPolicy(wire.RetryPolicy{
-		MaxRetries: opts.MaxRetries, NoRetries: opts.NoRetries, BaseDelay: opts.BaseDelay, MaxDelay: opts.MaxDelay,
-		Factor: opts.Factor, Jitter: opts.Jitter, MaxRetryAfter: opts.MaxRetryAfter, AttemptTimeout: opts.AttemptTimeout,
-		Methods: opts.Methods, StatusCodes: opts.StatusCodes, IgnoreRetryAfter: opts.IgnoreRetryAfter, ShouldRetry: fn, Budget: bc,
-	})
-	var budget *wire.RetryBudget
-	if bc != nil {
-		budget = wire.NewRetryBudget(p.Budget)
-	}
+	p, budget := wire.BuildRetryPolicy(wire.RetryPolicy{
+		MaxRetries: opts.MaxRetries, NoRetries: opts.NoRetries, IgnoreRetryAfter: opts.IgnoreRetryAfter,
+		BaseDelay: opts.BaseDelay, MaxDelay: opts.MaxDelay, MaxRetryAfter: opts.MaxRetryAfter, AttemptTimeout: opts.AttemptTimeout,
+		Factor: opts.Factor, Jitter: opts.Jitter, Methods: opts.Methods, StatusCodes: opts.StatusCodes,
+		ShouldRetry: opts.ShouldRetry, Budget: opts.Budget,
+	}, "ws: retry hook panic")
 	return func(o *connectOptions) { o.retry, o.budget = p, budget }
 }
-
-// WithHeartbeat enables application-level keepalive frames using h.
 func WithHeartbeat[InMsg, OutMsg any](h HeartbeatConfig[InMsg, OutMsg]) ConnectOption {
 	return func(o *connectOptions) { o.heartbeat = h }
 }
-
-// WithPingKeepalive enables RFC 6455 Ping/Pong control-frame keepalive on the session.
-// Zero interval or timeout defaults to 30s and 10s respectively.
 func WithPingKeepalive(interval, timeout time.Duration) ConnectOption {
 	return func(o *connectOptions) {
-		o.pingInterval = cmp.Or(interval, 30*time.Second)
-		o.pingTimeout = cmp.Or(timeout, 10*time.Second)
+		o.pingInterval, o.pingTimeout = cmp.Or(interval, 30*time.Second), cmp.Or(timeout, 10*time.Second)
 	}
 }
-
-// WithMaxIncomingQueueSize sets the buffered incoming message queue capacity.
-func WithMaxIncomingQueueSize(n int) ConnectOption {
-	return func(o *connectOptions) { o.incoming = n }
-}
-
-// WithMaxOutgoingQueueSize sets the offline outgoing queue capacity while reconnecting.
-func WithMaxOutgoingQueueSize(n int) ConnectOption {
-	return func(o *connectOptions) { o.outgoing = n }
-}
-
-// WithOnReconnect registers a callback invoked after a successful reconnect handshake.
+func WithMaxIncomingQueueSize(n int) ConnectOption { return func(o *connectOptions) { o.incoming = n } }
+func WithMaxOutgoingQueueSize(n int) ConnectOption { return func(o *connectOptions) { o.outgoing = n } }
 func WithOnReconnect(fn func(ReconnectInfo)) ConnectOption {
 	return func(o *connectOptions) { o.onReconnect = fn }
 }
@@ -328,10 +249,6 @@ func validateProtocols(protocols []string) error {
 	return nil
 }
 
-// Connect establishes a typed, auto-reconnecting WebSocket Session using client.
-// Upgrade rejections return *defgo.HTTPError.
-// Note: defaultDialer clones *http.Transport to force HTTP/1.1 ALPN; custom RoundTripper
-// wrappers around *http.Transport must disable HTTP/2 themselves or compose via defgo.WithAttemptMiddleware.
 func (o *WebSocketOp[In, InMsg, OutMsg]) Connect(ctx context.Context, client *defgo.Client, in In, opts ...ConnectOption) (result *Session[InMsg, OutMsg], err error) {
 	defer recoverError(&err)
 	if o == nil || o.core == nil || client == nil || ctx == nil {
@@ -341,16 +258,18 @@ func (o *WebSocketOp[In, InMsg, OutMsg]) Connect(ctx context.Context, client *de
 		return nil, context.Cause(ctx)
 	}
 	cr := wire.ExtractClient(client)
-	p, err := o.core.build(in)
-	if err != nil {
-		return nil, fmt.Errorf("ws: input build failed: %w", err)
+	var p wire.Placement
+	if !o.core.inEmpty {
+		if p, err = o.core.build(in); err != nil {
+			return nil, fmt.Errorf("ws: input build failed: %w", err)
+		}
 	}
 	if err = validate(in); err != nil {
 		return nil, err
 	}
-	relPath, err := o.core.template.Expand(p.Path)
-	if err != nil {
-		return nil, err
+	relPath := p.Path
+	if o.core.inEmpty {
+		relPath = o.core.path
 	}
 	cfg := connectOptions{
 		dialer: defaultDialer{cr: cr}, headers: make(http.Header, len(cr.BaseHeaders)+len(p.Headers)),
@@ -369,10 +288,10 @@ func (o *WebSocketOp[In, InMsg, OutMsg]) Connect(ctx context.Context, client *de
 	if err = validateProtocols(cfg.subprotocols); err != nil {
 		return nil, err
 	}
-	if cfg.incoming < 0 || cfg.outgoing < 0 {
+	switch {
+	case cfg.incoming < 0 || cfg.outgoing < 0:
 		return nil, errors.New("ws: negative websocket queue size")
-	}
-	if cfg.pingInterval < 0 || cfg.pingTimeout < 0 {
+	case cfg.pingInterval < 0 || cfg.pingTimeout < 0:
 		return nil, errors.New("ws: negative websocket ping keepalive duration")
 	}
 	cfg.incoming = cmp.Or(cfg.incoming, 1024)
@@ -387,7 +306,8 @@ func (o *WebSocketOp[In, InMsg, OutMsg]) Connect(ctx context.Context, client *de
 		heartbeat = &h
 	}
 	meta, corr := o.Meta(), wire.NewCorrelationID()
-	logicalURL := wire.LogicalBaseURL(cr.Endpoints, cr.ResolveEndpointURL, relPath, p.Query, true)
+	logicalURL := wire.LogicalBaseURL(cr.Endpoints, cr.ResolveEndpointURL, relPath, nil, true)
+	logicalURL.RawQuery = p.Query
 	logicalReq := (&http.Request{Method: http.MethodGet, URL: logicalURL, Header: cfg.headers.Clone()}).
 		WithContext(defgo.WithCallInfo(ctx, defgo.CallInfo{Kind: "ws", Method: http.MethodGet, Path: o.core.path, CorrelationID: corr, Meta: meta}))
 	cfg.subprotocols = slices.Clone(cfg.subprotocols)
@@ -398,11 +318,9 @@ func (o *WebSocketOp[In, InMsg, OutMsg]) Connect(ctx context.Context, client *de
 	sCtx, cancel := context.WithCancel(ctx)
 	s := &Session[InMsg, OutMsg]{
 		ctx: sCtx, parentCtx: parentCtx, cancel: cancel, cr: cr, jsonOpts: cr.JSONOptions, options: cfg, heartbeat: heartbeat,
-		pingInterval: cfg.pingInterval, pingTimeout: cfg.pingTimeout,
-		opPath: o.core.path, relPath: relPath, query: p.Query.Clone(),
-		meta: meta, correlationID: corr, policy: cfg.retry,
-		inKind: o.core.inKind, outKind: o.core.outKind, noInValidate: !o.core.inCanValidate, noOutValidate: !o.core.outCanValidate,
-		incoming: make(chan incomingMessage[InMsg], cfg.incoming), done: make(chan struct{}),
+		pingInterval: cfg.pingInterval, pingTimeout: cfg.pingTimeout, opPath: o.core.path, relPath: relPath, query: p.Query,
+		meta: meta, correlationID: corr, policy: cfg.retry, inKind: o.core.inKind, outKind: o.core.outKind,
+		noInValidate: !o.core.inVal, noOutValidate: !o.core.outVal, incoming: make(chan incomingMessage[InMsg], cfg.incoming), done: make(chan struct{}),
 	}
 	if wire.EligibleForRetry(s.policy, "") {
 		s.options.budget.RecordRequest()
@@ -411,8 +329,7 @@ func (o *WebSocketOp[In, InMsg, OutMsg]) Connect(ctx context.Context, client *de
 		return s.open(c, nil)
 	}, nil)
 	if finalErr = cmp.Or(finalErr, context.Cause(ctx)); finalErr != nil {
-		s.cancel()
-		if conn != nil {
+		if s.cancel(); conn != nil {
 			_ = conn.conn.CloseNow()
 			conn.finish(finalErr)
 		}
@@ -425,7 +342,6 @@ func (o *WebSocketOp[In, InMsg, OutMsg]) Connect(ctx context.Context, client *de
 	go s.loop(conn)
 	return s, nil
 }
-
 func recoverError(err *error) {
 	if p := recover(); p != nil {
 		*err = fmt.Errorf("ws: panic: %v", p)
@@ -454,12 +370,7 @@ func validate(v any) (err error) {
 var errCleanClose = errors.New("ws: websocket closed normally")
 
 func isPermanentCloseCode(code StatusCode) bool {
-	switch code {
-	case StatusProtocolError, StatusUnsupportedData, StatusInvalidFramePayloadData,
-		StatusPolicyViolation, StatusMessageTooBig, StatusMandatoryExtension:
-		return true
-	}
-	return false
+	return code == StatusProtocolError || code == StatusUnsupportedData || (code >= StatusInvalidFramePayloadData && code <= StatusMandatoryExtension)
 }
 
 func connectionErr(err error) error {
@@ -521,27 +432,12 @@ func (p *activeConn) ping(ctx context.Context, payload []byte) (err error) {
 	}
 	return terminalError{cause: errors.New("ws: connection does not support RFC 6455 ping")}
 }
-func httpErrResponse(he *defgo.HTTPError, req *http.Request) *http.Response {
-	return &http.Response{
-		StatusCode: he.StatusCode, Header: he.Header.Clone(),
-		Body: io.NopCloser(bytes.NewReader(he.Body)), ContentLength: int64(len(he.Body)), Request: req,
-	}
-}
 func (p *activeConn) finish(err error) {
 	p.doneOnce.Do(func() {
 		if p.done != nil {
 			p.done(balancer.DoneInfo{Attempted: true, Code: pickCode(err, p.policy, p.status), Status: p.status, Duration: time.Since(p.started), Err: err})
 		}
 	})
-}
-func enrichHTTPError(err error, status int, headers http.Header, targetURL, endpoint, correlationID string, attempt int) *defgo.HTTPError {
-	if httpErr, ok := errors.AsType[*defgo.HTTPError](err); ok {
-		cp := *httpErr
-		cp.Method, cp.URL = cmp.Or(cp.Method, http.MethodGet), cmp.Or(cp.URL, targetURL)
-		cp.Endpoint, cp.CorrelationID, cp.Attempt = cmp.Or(cp.Endpoint, endpoint), cmp.Or(cp.CorrelationID, correlationID), cmp.Or(cp.Attempt, attempt)
-		return &cp
-	}
-	return &defgo.HTTPError{StatusCode: status, Header: headers.Clone(), Method: http.MethodGet, URL: targetURL, Endpoint: endpoint, CorrelationID: correlationID, Attempt: attempt}
 }
 func (s *Session[InMsg, OutMsg]) attempt(parentCtx context.Context) (physical *activeConn, err error) {
 	if err = cmp.Or(context.Cause(s.ctx), context.Cause(parentCtx)); err != nil {
@@ -553,17 +449,12 @@ func (s *Session[InMsg, OutMsg]) attempt(parentCtx context.Context) (physical *a
 	if err != nil {
 		return nil, err
 	}
-	u, err := s.cr.ResolveEndpointURL(baseURL.String(), s.relPath, s.query, true)
+	u, err := s.cr.ResolveEndpointURL(baseURL.String(), s.relPath, nil, true)
 	if err != nil {
-		d := balancer.DoneInfo{Attempted: false, Code: balancer.PickFaultOK, Err: err}
-		if pick.End != nil {
-			pick.End(d)
-		}
-		if pick.Done != nil {
-			pick.Done(d)
-		}
+		wire.FinishPick(pick, balancer.DoneInfo{Attempted: false, Code: balancer.PickFaultOK, Err: err})
 		return nil, err
 	}
+	u.RawQuery = s.query
 	targetURL, started := u.String(), time.Now()
 	dialCtx, cancelDial := parentCtx, func() {}
 	if s.policy != nil && s.policy.AttemptTimeout > 0 {
@@ -605,19 +496,23 @@ func (s *Session[InMsg, OutMsg]) attempt(parentCtx context.Context) (physical *a
 		Headers: s.headers.Clone(), Subprotocols: slices.Clone(s.options.subprotocols), HTTPClient: hc,
 	})
 	if opened, status = resp.Conn, resp.Status; dialErr != nil {
-		if status >= 400 {
-			return nil, enrichHTTPError(dialErr, status, resp.Headers, targetURL, pick.Endpoint, s.correlationID, n)
+		if status < 400 {
+			return nil, dialErr
 		}
-		return nil, dialErr
+		if httpErr, ok := errors.AsType[*defgo.HTTPError](dialErr); ok {
+			cp := *httpErr
+			cp.Method, cp.URL, cp.Endpoint, cp.CorrelationID, cp.Attempt = cmp.Or(cp.Method, http.MethodGet), cmp.Or(cp.URL, targetURL), cmp.Or(cp.Endpoint, pick.Endpoint), cmp.Or(cp.CorrelationID, s.correlationID), cmp.Or(cp.Attempt, n)
+			return nil, &cp
+		}
+		return nil, &defgo.HTTPError{StatusCode: status, Header: resp.Headers.Clone(), Method: http.MethodGet, URL: targetURL, Endpoint: pick.Endpoint, CorrelationID: s.correlationID, Attempt: n}
 	}
 	if isNil(resp.Conn) {
 		return nil, errors.New("ws: dialer returned nil connection")
 	}
 	connCtx, connCancel := context.WithCancelCause(s.ctx)
 	return &activeConn{
-		conn: resp.Conn, ctx: connCtx, cancel: connCancel, done: pick.Done, started: started, status: status, policy: s.policy,
-		gracefulDone: make(chan struct{}),
-		info:         ConnectionInfo{URL: targetURL, Endpoint: pick.Endpoint, Headers: resp.Headers.Clone(), Subprotocol: resp.Subprotocol, Attempt: n, CorrelationID: s.correlationID},
+		conn: resp.Conn, ctx: connCtx, cancel: connCancel, done: pick.Done, started: started, status: status, policy: s.policy, gracefulDone: make(chan struct{}),
+		info: ConnectionInfo{URL: targetURL, Endpoint: pick.Endpoint, Headers: resp.Headers.Clone(), Subprotocol: resp.Subprotocol, Attempt: n, CorrelationID: s.correlationID},
 	}, nil
 }
 func (s *Session[InMsg, OutMsg]) open(parentCtx context.Context, cause error) (*activeConn, error) {
@@ -636,7 +531,11 @@ func (s *Session[InMsg, OutMsg]) open(parentCtx context.Context, cause error) (*
 		if inReconnect && !refreshed && len(s.cr.Middleware) > 0 {
 			if he, ok := errors.AsType[*defgo.HTTPError](err); ok && (he.StatusCode == http.StatusUnauthorized || he.StatusCode == http.StatusForbidden) {
 				refreshed = true
-				if conn, err = s.refreshViaMiddleware(parentCtx, he); err == nil {
+				replayURL := wire.LogicalBaseURL(s.cr.Endpoints, s.cr.ResolveEndpointURL, s.relPath, nil, true)
+				replayURL.RawQuery = s.query
+				replayReq := (&http.Request{Method: http.MethodGet, URL: replayURL, Header: s.headers.Clone()}).
+					WithContext(defgo.WithCallInfo(parentCtx, defgo.CallInfo{Kind: "ws", Method: http.MethodGet, Path: s.opPath, CorrelationID: s.correlationID, Meta: s.meta}))
+				if conn, err = s.runMiddlewareDial(replayReq, s.attempt, he); err == nil {
 					return conn, nil
 				}
 			}
@@ -644,22 +543,19 @@ func (s *Session[InMsg, OutMsg]) open(parentCtx context.Context, cause error) (*
 		cause = err
 	}
 }
-
-func (s *Session[InMsg, OutMsg]) runMiddlewareDial(
-	req *http.Request,
-	dial func(context.Context) (*activeConn, error),
-	cached *defgo.HTTPError,
-) (*activeConn, error) {
-	var cachedUsed atomic.Bool
-	var outConn atomic.Pointer[activeConn]
-	var lastHTTP atomic.Pointer[defgo.HTTPError]
-	var lastErr error
+func (s *Session[InMsg, OutMsg]) runMiddlewareDial(req *http.Request, dial func(context.Context) (*activeConn, error), cached *defgo.HTTPError) (*activeConn, error) {
+	var (
+		cachedUsed atomic.Bool
+		outConn    atomic.Pointer[activeConn]
+		lastHTTP   atomic.Pointer[defgo.HTTPError]
+		lastErr    error
+	)
 	rt := defgo.RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
 		if r == nil || outConn.Load() != nil {
 			return nil, errors.New("ws: middleware called continuation invalidly")
 		}
 		if cached != nil && !cachedUsed.Swap(true) {
-			return httpErrResponse(cached, r), nil
+			return wire.HTTPErrorResponse(cached.StatusCode, cached.Header, cached.Body, r), nil
 		}
 		s.headers = r.Header.Clone()
 		c, err := dial(r.Context())
@@ -667,7 +563,7 @@ func (s *Session[InMsg, OutMsg]) runMiddlewareDial(
 			lastErr = err
 			if he, ok := errors.AsType[*defgo.HTTPError](err); ok {
 				lastHTTP.Store(he)
-				return httpErrResponse(he, r), nil
+				return wire.HTTPErrorResponse(he.StatusCode, he.Header, he.Body, r), nil
 			}
 			return nil, err
 		}
@@ -700,13 +596,6 @@ func (s *Session[InMsg, OutMsg]) runMiddlewareDial(
 	}
 	return c, nil
 }
-
-func (s *Session[InMsg, OutMsg]) refreshViaMiddleware(parentCtx context.Context, httpErr *defgo.HTTPError) (*activeConn, error) {
-	replayURL := wire.LogicalBaseURL(s.cr.Endpoints, s.cr.ResolveEndpointURL, s.relPath, s.query, true)
-	replayReq := (&http.Request{Method: http.MethodGet, URL: replayURL, Header: s.headers.Clone()}).
-		WithContext(defgo.WithCallInfo(parentCtx, defgo.CallInfo{Kind: "ws", Method: http.MethodGet, Path: s.opPath, CorrelationID: s.correlationID, Meta: s.meta}))
-	return s.runMiddlewareDial(replayReq, s.attempt, httpErr)
-}
 func (s *Session[InMsg, OutMsg]) retry(parentCtx context.Context, cause error, retries int) error {
 	if err := cmp.Or(context.Cause(s.ctx), context.Cause(parentCtx)); err != nil {
 		return err
@@ -717,8 +606,7 @@ func (s *Session[InMsg, OutMsg]) retry(parentCtx context.Context, cause error, r
 	}
 	rc := wire.RetryDecisionInput{Kind: "ws", Method: http.MethodGet, Attempt: retries + 1, Cause: cause, Retryable: true}
 	if httpErr, ok := errors.AsType[*defgo.HTTPError](cause); ok {
-		rc.Endpoint, rc.Status, rc.Headers = httpErr.Endpoint, httpErr.StatusCode, httpErr.Header.Clone()
-		rc.Retryable = slices.Contains(p.StatusCodes, httpErr.StatusCode)
+		rc.Endpoint, rc.Status, rc.Headers, rc.Retryable = httpErr.Endpoint, httpErr.StatusCode, httpErr.Header.Clone(), slices.Contains(p.StatusCodes, httpErr.StatusCode)
 	}
 	delay, ra, hasRA, exceeds := wire.EvalRetryDelay(p, retries, rc.Status, rc.Headers)
 	if exceeds {

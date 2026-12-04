@@ -26,41 +26,53 @@ const (
 	PickFaultHTTP        PickFaultCode = "HTTP_STATUS"
 )
 
-type EndpointMember struct {
-	URL    string
-	Weight int
-}
-type PickInfo struct {
-	Members      []EndpointMember
-	Method, Path string
-	Attempt      int
-	Meta         map[string]any
-}
-type DoneInfo struct {
-	Attempted bool
-	Code      PickFaultCode
-	Status    int
-	Duration  time.Duration
-	Err       error
-}
-type PickResult struct {
-	Endpoint  string
-	Start     func()
-	End, Done func(DoneInfo)
-}
-type Balancer interface {
-	Pick(PickInfo) (PickResult, error)
-}
-type BalancerFunc func(info PickInfo) (PickResult, error)
+type (
+	EndpointMember struct {
+		URL    string
+		Weight int
+	}
+	PickInfo struct {
+		Members      []EndpointMember
+		Method, Path string
+		Attempt      int
+		Meta         map[string]any
+	}
+	DoneInfo struct {
+		Attempted bool
+		Code      PickFaultCode
+		Status    int
+		Duration  time.Duration
+		Err       error
+	}
+	PickResult struct {
+		Endpoint  string
+		Start     func()
+		End, Done func(DoneInfo)
+	}
+	Balancer interface {
+		Pick(PickInfo) (PickResult, error)
+	}
+	BalancerFunc    func(info PickInfo) (PickResult, error)
+	candidatePicker interface {
+		pickCandidates(PickInfo, []EndpointMember) (PickResult, error)
+	}
+	lruEntry[V any] struct {
+		key string
+		seq uint64
+		val V
+	}
+	lruCache[V any] struct {
+		seq     uint64
+		m       map[string]*lruEntry[V]
+		rawFull []string
+		nodes   []*lruEntry[V]
+	}
+)
 
 func (f BalancerFunc) Pick(info PickInfo) (PickResult, error) { return f(info) }
+func noopStart()                                              {}
+func noopDone(DoneInfo)                                       {}
 
-type candidatePicker interface {
-	pickCandidates(PickInfo, []EndpointMember) (PickResult, error)
-}
-
-func noopStart()        {}
-func noopDone(DoneInfo) {}
 func validMembers(m []EndpointMember) []EndpointMember {
 	if !slices.ContainsFunc(m, func(e EndpointMember) bool { return e.URL == "" }) {
 		return m
@@ -72,23 +84,22 @@ func sameURLs(urls []string, m []EndpointMember) bool {
 		return false
 	}
 	for i, u := range urls {
-		if m[i].URL != u {
+		if mu := m[i].URL; len(u) != len(mu) || (unsafe.StringData(u) != unsafe.StringData(mu) && u != mu) {
 			return false
 		}
 	}
 	return true
 }
-
-type lruEntry[V any] struct {
-	key string
-	seq uint64
-	val V
-}
-type lruCache[V any] struct {
-	seq     uint64
-	m       map[string]*lruEntry[V]
-	rawFull []string
-	nodes   []*lruEntry[V]
+func findNode[V any](nodes []*lruEntry[V], m map[string]*lruEntry[V], key string) *lruEntry[V] {
+	if len(nodes) > 16 {
+		return m[key]
+	}
+	for _, n := range nodes {
+		if n.key == key {
+			return n
+		}
+	}
+	return nil
 }
 
 func (c *lruCache[V]) sync(full []EndpointMember, init func() V) bool {
@@ -113,11 +124,11 @@ func (c *lruCache[V]) sync(full []EndpointMember, init func() V) bool {
 			c.m[m.URL] = e
 		}
 		c.seq++
-		e.seq = c.seq
-		c.nodes = append(c.nodes, e)
+		e.seq, c.nodes = c.seq, append(c.nodes, e)
 	}
 	return true
 }
+
 func (c *lruCache[V]) trim(limit int, prio func(*V) int) {
 	for len(c.m) > limit {
 		victim, bestP, bestSeq := "", math.MaxInt, uint64(math.MaxUint64)
@@ -134,30 +145,32 @@ func (c *lruCache[V]) trim(limit int, prio func(*V) int) {
 	}
 }
 
-type PickFirstOptions struct {
-	Failback time.Duration
-	Shuffle  bool
-	Outlier  *OutlierOptions
-}
-type pfSnap struct {
-	rawFull []string
-	primary string
-	done    func(DoneInfo)
-}
-type pickFirst struct {
-	mu                  sync.Mutex
-	opts                PickFirstOptions
-	now                 func() time.Time
-	keys                lruCache[uint64]
-	order               []string
-	sticky              string
-	generation, doneGen uint64
-	leftPrimaryAt       time.Time
-	away                bool
-	stateful            atomic.Bool
-	fast                atomic.Pointer[pfSnap]
-	doneFn              func(DoneInfo)
-}
+type (
+	PickFirstOptions struct {
+		Failback time.Duration
+		Shuffle  bool
+		Outlier  *OutlierOptions
+	}
+	pfSnap struct {
+		rawFull []string
+		primary string
+		done    func(DoneInfo)
+	}
+	pickFirst struct {
+		mu                  sync.Mutex
+		opts                PickFirstOptions
+		now                 func() time.Time
+		keys                lruCache[uint64]
+		order               []string
+		sticky              string
+		generation, doneGen uint64
+		leftPrimaryAt       time.Time
+		away                bool
+		stateful            atomic.Bool
+		fast                atomic.Pointer[pfSnap]
+		doneFn              func(DoneInfo)
+	}
+)
 
 func NewPickFirst(opts *PickFirstOptions) Balancer {
 	p := &pickFirst{now: time.Now}
@@ -172,6 +185,7 @@ func NewPickFirst(opts *PickFirstOptions) Balancer {
 func (p *pickFirst) Pick(info PickInfo) (PickResult, error) {
 	return p.pickCandidates(info, info.Members)
 }
+
 func (p *pickFirst) pickCandidates(info PickInfo, full []EndpointMember) (PickResult, error) {
 	samePtr := len(info.Members) == len(full) && unsafe.SliceData(info.Members) == unsafe.SliceData(full)
 	if !p.opts.Shuffle && !p.stateful.Load() && samePtr && len(full) == 1 && full[0].URL != "" {
@@ -182,9 +196,7 @@ func (p *pickFirst) pickCandidates(info PickInfo, full []EndpointMember) (PickRe
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.stateful.Load() {
-		p.stateful.Store(true)
-	}
+	p.stateful.Store(true)
 	if p.keys.sync(full, rand.Uint64) {
 		p.fast.Store(nil)
 		p.keys.trim(max(256, len(full)), nil)
@@ -219,10 +231,9 @@ func (p *pickFirst) pickCandidates(info PickInfo, full []EndpointMember) (PickRe
 	chosen := p.sticky
 	if !allAvail {
 		chosen = ""
-		for off, start := 0, slices.Index(p.order, p.sticky); off < len(p.order); off++ {
+		for off, start := 0, slices.Index(p.order, p.sticky); off < len(p.order) && chosen == ""; off++ {
 			if c := p.order[(start+off)%len(p.order)]; slices.ContainsFunc(info.Members, func(m EndpointMember) bool { return m.URL == c }) {
 				chosen = c
-				break
 			}
 		}
 		if chosen == "" {
@@ -257,23 +268,26 @@ func (p *pickFirst) pickCandidates(info PickInfo, full []EndpointMember) (PickRe
 	return PickResult{Endpoint: chosen, Done: done}, nil
 }
 
-type rrSlot struct {
-	url           string
-	weight, curLo uint64
-	curHi         int64
-}
-type roundRobin struct {
-	next       atomic.Uint64
-	hasCredits atomic.Bool
-	mu         sync.Mutex
-	rawFull    []EndpointMember
-	slots      []rrSlot
-}
+type (
+	rrSlot struct {
+		url           string
+		weight, curLo uint64
+		curHi         int64
+	}
+	roundRobin struct {
+		next       atomic.Uint64
+		hasCredits atomic.Bool
+		mu         sync.Mutex
+		rawFull    []EndpointMember
+		slots      []rrSlot
+	}
+)
 
 func NewRoundRobin() Balancer { r := &roundRobin{}; r.next.Store(rand.Uint64()); return r }
 func (r *roundRobin) Pick(info PickInfo) (PickResult, error) {
 	return r.pickCandidates(info, info.Members)
 }
+
 func (r *roundRobin) pickCandidates(info PickInfo, full []EndpointMember) (PickResult, error) {
 	if slices.ContainsFunc(full, func(m EndpointMember) bool { return m.URL != "" && m.Weight > 1 }) {
 		return r.pickWeighted(info.Members, full)
@@ -306,6 +320,7 @@ func (r *roundRobin) pickCandidates(info PickInfo, full []EndpointMember) (PickR
 		}
 	}
 }
+
 func (r *roundRobin) pickWeighted(candidates, full []EndpointMember) (PickResult, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -322,18 +337,15 @@ func (r *roundRobin) pickWeighted(candidates, full []EndpointMember) (PickResult
 				slots[idx].weight = uint64(w)
 				continue
 			}
-			var prev rrSlot
+			slots = append(slots, rrSlot{url: m.URL, weight: uint64(w)})
 			if j := slices.IndexFunc(r.slots, func(s rrSlot) bool { return s.url == m.URL }); j >= 0 {
-				prev = r.slots[j]
+				slots[len(slots)-1].curLo, slots[len(slots)-1].curHi = r.slots[j].curLo, r.slots[j].curHi
 			}
-			slots = append(slots, rrSlot{url: m.URL, weight: uint64(w), curLo: prev.curLo, curHi: prev.curHi})
 		}
 		r.slots = slots
 	}
 	same := len(candidates) == len(r.slots) && slices.EqualFunc(candidates, r.slots, func(m EndpointMember, s rrSlot) bool { return m.URL == s.url })
-	var totLo uint64
-	var totHi int64
-	best := -1
+	best, totLo, totHi := -1, uint64(0), int64(0)
 	for i, m := range candidates {
 		idx := i
 		if !same {
@@ -359,25 +371,34 @@ func (r *roundRobin) pickWeighted(candidates, full []EndpointMember) (PickResult
 	return PickResult{Endpoint: r.slots[best].url}, nil
 }
 
-type P2COptions struct {
-	Choices           int
-	PendingOnly       bool
-	DefaultRTT, Decay time.Duration
-	Outlier           *OutlierOptions
-}
-type p2cState struct {
-	pending atomic.Int64
-	rtt     float64
-	updated time.Time
-}
-type p2c struct {
-	mu       sync.Mutex
-	opts     P2COptions
-	invDecay float64
-	epoch    time.Time
-	now      func() time.Time
-	states   lruCache[p2cState]
-}
+type (
+	P2COptions struct {
+		Choices           int
+		PendingOnly       bool
+		DefaultRTT, Decay time.Duration
+		Outlier           *OutlierOptions
+	}
+	p2cState struct {
+		pending atomic.Int64
+		rtt     float64
+		updated time.Time
+	}
+	p2c struct {
+		mu       sync.Mutex
+		opts     P2COptions
+		invDecay float64
+		epoch    time.Time
+		now      func() time.Time
+		states   lruCache[p2cState]
+	}
+	p2cAttempt struct {
+		p          *p2c
+		st         *p2cState
+		released   atomic.Bool
+		started    time.Time
+		hasStarted bool
+	}
+)
 
 func NewP2C(opts *P2COptions) Balancer {
 	p := &p2c{epoch: time.Now()}
@@ -393,13 +414,26 @@ func NewP2C(opts *P2COptions) Balancer {
 	}
 	return p
 }
+
+func (p *p2c) nowTime() time.Time {
+	if p.now != nil {
+		return p.now()
+	}
+	return p.epoch.Add(time.Since(p.epoch))
+}
 func (p *p2c) Pick(info PickInfo) (PickResult, error) { return p.pickCandidates(info, info.Members) }
+func fastExpNeg(negX float64) float64 {
+	if negX > -0.01 {
+		return 1 + negX*(1+0.5*negX*(1+negX/3))
+	}
+	return math.Exp(negX)
+}
+
 func drawChoices(n, choices int, indices *[10]int) int {
 	k := min(n, choices)
 	if k == 2 && n <= math.MaxInt32 {
 		r := rand.Uint64()
-		a := int((uint64(uint32(r)) * uint64(n)) >> 32)
-		b := int((uint64(uint32(r>>32)) * uint64(n-1)) >> 32)
+		a, b := int((uint64(uint32(r))*uint64(n))>>32), int((uint64(uint32(r>>32))*uint64(n-1))>>32)
 		if b >= a {
 			indices[0], indices[1] = a, b+1
 		} else {
@@ -417,30 +451,29 @@ func drawChoices(n, choices int, indices *[10]int) int {
 	}
 	return k
 }
+
 func (p *p2c) cost(st *p2cState, now time.Time) float64 {
+	pend := float64(st.pending.Load())
 	if p.opts.PendingOnly {
-		return float64(st.pending.Load())
+		return pend
 	}
 	rtt := st.rtt
 	if dt := now.Sub(st.updated); dt > 0 {
-		rtt = max(math.SmallestNonzeroFloat64, rtt*math.Exp(-float64(dt)*p.invDecay))
+		rtt = max(math.SmallestNonzeroFloat64, rtt*fastExpNeg(-float64(dt)*p.invDecay))
 	}
-	return rtt * (float64(st.pending.Load()) + 1)
+	return rtt * (pend + 1)
 }
 func (p *p2c) pickCandidates(info PickInfo, full []EndpointMember) (PickResult, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	var now time.Time
-	if p.now != nil {
-		now = p.now()
-	} else {
-		now = time.Now()
+	if !p.opts.PendingOnly || !sameURLs(p.states.rawFull, full) {
+		now = p.nowTime()
 	}
 	if p.states.sync(full, func() p2cState { return p2cState{rtt: float64(p.opts.DefaultRTT), updated: now} }) {
 		defer p.states.trim(max(256, len(full)), func(st *p2cState) int { return cmp.Compare(st.pending.Load(), 0) })
 	}
-	samePtr := len(info.Members) == len(full) && unsafe.SliceData(info.Members) == unsafe.SliceData(full)
-	same := len(p.states.nodes) == len(info.Members) && (samePtr || sameURLs(p.states.rawFull, info.Members))
+	same := len(p.states.nodes) == len(info.Members) && (unsafe.SliceData(info.Members) == unsafe.SliceData(full) || sameURLs(p.states.rawFull, info.Members))
 	members, n := info.Members, len(p.states.nodes)
 	if !same {
 		members = validMembers(info.Members)
@@ -473,26 +506,10 @@ func (p *p2c) pickCandidates(info PickInfo, full []EndpointMember) (PickResult, 
 	endFn := a.end
 	return PickResult{Endpoint: chosen.key, Start: startFn, End: endFn, Done: endFn}, nil
 }
-
-type p2cAttempt struct {
-	p           *p2c
-	st          *p2cState
-	released    atomic.Bool
-	startedNano atomic.Int64
-	started     time.Time
-	hasStarted  bool
-}
-
 func (a *p2cAttempt) start() {
-	if a.p.now == nil {
-		if !a.released.Load() && a.startedNano.Load() == 0 {
-			a.startedNano.CompareAndSwap(0, max(0, int64(time.Since(a.p.epoch)))+1)
-		}
-		return
-	}
 	a.p.mu.Lock()
 	if !a.released.Load() && !a.hasStarted {
-		a.started, a.hasStarted = a.p.now(), true
+		a.started, a.hasStarted = a.p.nowTime(), true
 	}
 	a.p.mu.Unlock()
 }
@@ -503,67 +520,61 @@ func (a *p2cAttempt) end(report DoneInfo) {
 	if a.st.pending.Add(-1); a.p == nil || !report.Attempted {
 		return
 	}
-	var startedNano int64
-	if a.p.now == nil && report.Duration <= 0 {
-		startedNano = a.startedNano.Load()
-	}
 	a.p.mu.Lock()
 	defer a.p.mu.Unlock()
-	var now time.Time
-	sample := float64(report.Duration)
-	if a.p.now == nil {
-		now = time.Now()
-		if report.Duration <= 0 && startedNano > 0 {
-			sample = float64(max(0, now.Sub(a.p.epoch)-time.Duration(startedNano-1)))
-		}
-	} else {
-		now = a.p.now()
-		if report.Duration <= 0 && a.hasStarted {
-			sample = float64(max(0, now.Sub(a.started)))
-		}
+	now, sample := a.p.nowTime(), float64(report.Duration)
+	if report.Duration <= 0 && a.hasStarted {
+		sample = float64(max(0, now.Sub(a.started)))
 	}
 	if report.Code != PickFaultOK {
 		penalty := max(float64(a.p.opts.DefaultRTT)*2, a.st.rtt*2)
-		if capPenalty := float64(a.p.opts.Decay); capPenalty > 0 && penalty > capPenalty {
-			penalty = capPenalty
+		if capPenalty := float64(a.p.opts.Decay); capPenalty > 0 {
+			penalty = min(penalty, capPenalty)
 		}
-		if penalty > sample {
-			sample = penalty
-		}
+		sample = max(sample, penalty)
 	}
 	if sample = max(math.SmallestNonzeroFloat64, sample); sample > a.st.rtt {
 		a.st.rtt = sample
 	} else if dt := now.Sub(a.st.updated); dt > 0 {
-		d := math.Exp(-float64(dt) * a.p.invDecay)
+		d := fastExpNeg(-float64(dt) * a.p.invDecay)
 		a.st.rtt = max(math.SmallestNonzeroFloat64, a.st.rtt*d+sample*(1-d))
 	}
 	a.st.updated = now
 }
 
-type OutlierOptions struct {
-	ConsecutiveFailures, MaxEjectionPercent int
-	BaseEjectionTime, MaxPenalty            time.Duration
-	JitterRatio                             float64
-	HalfOpen                                bool
-	IsFailure                               func(DoneInfo) bool
-	IsHealthy                               func(string) bool
-}
-type outlierState struct {
-	consecutive      int
-	level            int64
-	until, decayedAt time.Time
-	awaitingProbe    bool
-	probing          atomic.Bool
-	ejections        uint64
-}
-type outlierDetection struct {
-	mu        sync.Mutex
-	child     Balancer
-	opts      OutlierOptions
-	now       func() time.Time
-	randFloat func() float64
-	states    lruCache[outlierState]
-}
+type (
+	OutlierOptions struct {
+		ConsecutiveFailures, MaxEjectionPercent int
+		BaseEjectionTime, MaxPenalty            time.Duration
+		JitterRatio                             float64
+		HalfOpen                                bool
+		IsFailure                               func(DoneInfo) bool
+		IsHealthy                               func(string) bool
+	}
+	outlierState struct {
+		consecutive      int
+		level            int64
+		until, decayedAt time.Time
+		awaitingProbe    bool
+		probing          atomic.Bool
+		ejections        uint64
+	}
+	outlierSnap struct {
+		rawFull []string
+		nodes   []*lruEntry[outlierState]
+		byURL   map[string]*lruEntry[outlierState]
+	}
+	outlierDetection struct {
+		mu        sync.Mutex
+		child     Balancer
+		opts      OutlierOptions
+		now       func() time.Time
+		randFloat func() float64
+		states    lruCache[outlierState]
+		clean     atomic.Bool
+		fast      atomic.Pointer[outlierSnap]
+	}
+)
 
 func OutlierDetection(child Balancer, opts OutlierOptions) Balancer {
 	opts.ConsecutiveFailures = cmp.Or(opts.ConsecutiveFailures, 5)
@@ -576,23 +587,62 @@ func OutlierDetection(child Balancer, opts OutlierOptions) Balancer {
 	if opts.IsFailure == nil {
 		opts.IsFailure = func(d DoneInfo) bool { return d.Code != PickFaultOK }
 	}
-	return &outlierDetection{child: child, opts: opts, now: time.Now, randFloat: rand.Float64}
+	o := &outlierDetection{child: child, opts: opts, now: time.Now, randFloat: rand.Float64}
+	o.clean.Store(true)
+	return o
 }
 func decayOutlier(st *outlierState, now time.Time) {
-	if st.level > 0 && !now.Before(st.until) {
-		if steps := int64(now.Sub(st.decayedAt) / (10 * time.Second)); steps > 0 {
-			st.level, st.decayedAt = max(0, st.level-steps), st.decayedAt.Add(time.Duration(steps)*10*time.Second)
-		}
+	if steps := int64(now.Sub(st.decayedAt) / (10 * time.Second)); st.level > 0 && !now.Before(st.until) && steps > 0 {
+		st.level, st.decayedAt = max(0, st.level-steps), st.decayedAt.Add(time.Duration(steps)*10*time.Second)
 	}
 }
 func (o *outlierDetection) Pick(info PickInfo) (PickResult, error) {
 	return o.pickCandidates(info, info.Members)
 }
+func (o *outlierDetection) pickChild(info PickInfo, full []EndpointMember) (PickResult, error) {
+	if child, ok := o.child.(candidatePicker); ok {
+		return child.pickCandidates(info, full)
+	}
+	return o.child.Pick(info)
+}
+func (o *outlierDetection) wrapDone(res PickResult, entry *lruEntry[outlierState], startGen uint64, probe, counted bool) PickResult {
+	childDone := res.Done
+	var done atomic.Bool
+	res.Done = func(report DoneInfo) {
+		if !done.CompareAndSwap(false, true) {
+			return
+		}
+		if probe {
+			defer entry.val.probing.Store(false)
+		}
+		if childDone != nil {
+			childDone(report)
+		}
+		if report.Attempted && counted && (probe || !o.clean.Load() || o.opts.IsFailure(report)) {
+			o.finish(entry, startGen, probe, report)
+		}
+	}
+	return res
+}
 func (o *outlierDetection) pickCandidates(info PickInfo, full []EndpointMember) (PickResult, error) {
+	samePtr := len(info.Members) == len(full) && unsafe.SliceData(info.Members) == unsafe.SliceData(full)
+	if o.clean.Load() && o.opts.IsHealthy == nil && samePtr {
+		if snap := o.fast.Load(); snap != nil && sameURLs(snap.rawFull, full) {
+			res, err := o.pickChild(info, full)
+			if err != nil {
+				return res, err
+			}
+			if entry := findNode(snap.nodes, snap.byURL, res.Endpoint); entry != nil {
+				return o.wrapDone(res, entry, entry.val.ejections, false, true), nil
+			}
+			return res, nil
+		}
+	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	now := o.now()
 	if o.states.sync(full, func() outlierState { return outlierState{decayedAt: now} }) {
+		o.fast.Store(nil)
 		defer o.states.trim(max(256, len(full)), func(st *outlierState) int {
 			if now.Before(st.until) || st.probing.Load() {
 				return 2
@@ -600,17 +650,26 @@ func (o *outlierDetection) pickCandidates(info PickInfo, full []EndpointMember) 
 			return min(1, st.consecutive)
 		})
 	}
-	quota, ejected, anyProbing := len(o.states.nodes)*max(0, o.opts.MaxEjectionPercent)/100, 0, false
+	quota, ejected, anyProbing, clean := len(o.states.nodes)*max(0, o.opts.MaxEjectionPercent)/100, 0, false, true
 	for _, n := range o.states.nodes {
 		st := &n.val
 		decayOutlier(st, now)
 		if now.Before(st.until) {
 			if ejected++; ejected > quota {
 				st.until, st.decayedAt, st.awaitingProbe, st.consecutive = now, now, false, 0
+			} else {
+				clean = false
 			}
 		} else if st.awaitingProbe && st.probing.Load() {
-			anyProbing = true
+			anyProbing, clean = true, false
 		}
+		if st.consecutive != 0 || st.level != 0 || st.awaitingProbe {
+			clean = false
+		}
+	}
+	o.clean.Store(clean)
+	if clean && o.opts.IsHealthy == nil && samePtr && len(o.states.nodes) == len(full) && len(o.states.nodes) > 0 && o.fast.Load() == nil {
+		o.fast.Store(&outlierSnap{rawFull: o.states.rawFull, nodes: slices.Clone(o.states.nodes), byURL: o.states.m})
 	}
 	eligible := info.Members
 	if o.opts.IsHealthy != nil || ejected > 0 || anyProbing || len(o.states.nodes) != len(info.Members) || !sameURLs(o.states.rawFull, info.Members) {
@@ -629,20 +688,13 @@ func (o *outlierDetection) pickCandidates(info PickInfo, full []EndpointMember) 
 	}
 	panicMode := len(eligible) == 0
 	if panicMode {
-		eligible = validMembers(info.Members)
-	}
-	if len(eligible) == 0 {
-		return PickResult{}, ErrNoCandidate
+		if eligible = validMembers(info.Members); len(eligible) == 0 {
+			return PickResult{}, ErrNoCandidate
+		}
 	}
 	filtered := info
 	filtered.Members = eligible
-	var res PickResult
-	var err error
-	if child, ok := o.child.(candidatePicker); ok {
-		res, err = child.pickCandidates(filtered, full)
-	} else {
-		res, err = o.child.Pick(filtered)
-	}
+	res, err := o.pickChild(filtered, full)
 	if err != nil {
 		return res, err
 	}
@@ -655,23 +707,7 @@ func (o *outlierDetection) pickCandidates(info PickInfo, full []EndpointMember) 
 		probe = counted && !panicMode && st.probing.CompareAndSwap(false, true)
 		counted = probe
 	}
-	childDone := res.Done
-	var done atomic.Bool
-	res.Done = func(report DoneInfo) {
-		if !done.CompareAndSwap(false, true) {
-			return
-		}
-		if probe {
-			defer st.probing.Store(false)
-		}
-		if childDone != nil {
-			childDone(report)
-		}
-		if report.Attempted && counted {
-			o.finish(entry, startGen, probe, report)
-		}
-	}
-	return res, nil
+	return o.wrapDone(res, entry, startGen, probe, counted), nil
 }
 func (o *outlierDetection) finish(entry *lruEntry[outlierState], startGen uint64, probe bool, report DoneInfo) {
 	o.mu.Lock()
@@ -681,8 +717,7 @@ func (o *outlierDetection) finish(entry *lruEntry[outlierState], startGen uint64
 		return
 	}
 	now := o.now()
-	decayOutlier(st, now)
-	if !o.opts.IsFailure(report) {
+	if decayOutlier(st, now); !o.opts.IsFailure(report) {
 		st.consecutive = 0
 		if probe {
 			st.awaitingProbe = false
@@ -691,6 +726,9 @@ func (o *outlierDetection) finish(entry *lruEntry[outlierState], startGen uint64
 	}
 	if !probe {
 		if st.consecutive++; o.opts.ConsecutiveFailures <= 0 || st.consecutive < o.opts.ConsecutiveFailures {
+			if o.opts.ConsecutiveFailures > 0 {
+				o.clean.Store(false)
+			}
 			return
 		}
 	}
@@ -703,23 +741,20 @@ func (o *outlierDetection) finish(entry *lruEntry[outlierState], startGen uint64
 	if !slices.Contains(o.states.nodes, entry) || ejected >= len(o.states.nodes)*max(0, o.opts.MaxEjectionPercent)/100 {
 		return
 	}
-	if st.level < math.MaxInt64 {
-		st.level++
-	}
+	st.level = min(math.MaxInt64-1, st.level) + 1
 	penalty := o.opts.MaxPenalty
 	if st.level <= int64(o.opts.MaxPenalty/o.opts.BaseEjectionTime) {
 		penalty = o.opts.BaseEjectionTime * time.Duration(st.level)
 	}
 	if o.opts.JitterRatio > 0 && penalty < o.opts.MaxPenalty {
-		r := min(1, max(0, o.randFloat()))
-		if math.IsNaN(r) {
-			r = 0
-		}
-		if j := float64(penalty) * o.opts.JitterRatio * r; j >= float64(o.opts.MaxPenalty-penalty) {
-			penalty = o.opts.MaxPenalty
-		} else {
-			penalty += time.Duration(j)
+		if r := min(1, max(0, o.randFloat())); !math.IsNaN(r) {
+			if j := float64(penalty) * o.opts.JitterRatio * r; j >= float64(o.opts.MaxPenalty-penalty) {
+				penalty = o.opts.MaxPenalty
+			} else {
+				penalty += time.Duration(j)
+			}
 		}
 	}
+	o.clean.Store(false)
 	st.until, st.decayedAt, st.awaitingProbe, st.consecutive, st.ejections = now.Add(penalty), now.Add(penalty), o.opts.HalfOpen, 0, st.ejections+1
 }

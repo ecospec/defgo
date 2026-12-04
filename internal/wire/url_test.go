@@ -297,3 +297,63 @@ func TestURLFastHelpers(t *testing.T) {
 		t.Fatal("expected invalid path error")
 	}
 }
+
+func TestRedact(t *testing.T) {
+	extraA := map[string]struct{}{"custom": {}, "x-amz-meta": {}}
+	extraB := map[string]struct{}{"secondary": {}}
+	longSafe := strings.Repeat("safe_segment_", 6)
+	for _, tc := range []struct {
+		key  string
+		want bool
+	}{
+		{"token", true},
+		{"secretField", true},
+		{"foo[x-amz-meta]", true},
+		{"accessToken", true},
+		{"%73ig", true},
+		{"%zz", false},
+		{"x-custom-id", true},
+		{"custom", true},
+		{"my_secondary_param", true},
+		{"x-amz-meta", true},
+		{longSafe, false},
+		{"safe", false},
+	} {
+		if got := SensitiveKey(tc.key, extraA, extraB); got != tc.want {
+			t.Fatalf("SensitiveKey(%q) = %v, want %v", tc.key, got, tc.want)
+		}
+	}
+	for _, tc := range []struct{ raw, want string }{
+		{"https://api.test/v1/items", "https://api.test/v1/items"},
+		{"https://user:pass@api.test/v1?token=abc;empty=&safe=1&next=https://a:b@h.test/?key=k#secret=v&", "https://REDACTED:REDACTED@api.test/v1?token=REDACTED;empty=&safe=1&next=https://REDACTED:REDACTED@h.test/?key=REDACTED#secret=REDACTED&"},
+		{"https://api.test/@alice?safe=1&next=" + url.QueryEscape("https://api.test/cb?token=secret") + "#frag=https://api.test/?secret=x", "https://api.test/@alice?safe=1&next=" + url.QueryEscape("https://api.test/cb?token=REDACTED") + "#frag=https://api.test/?secret=REDACTED"},
+		{"https://api.test/@alice?safe=1#https://user:pass@api.test/x", "https://api.test/@alice?safe=1#https://REDACTED:REDACTED@api.test/x"},
+		{"https://api.test/@alice?safe=1#plain", "https://api.test/@alice?safe=1#plain"},
+		{"https://api.test/@alice@bob", "https://api.test/@alice@bob"},
+	} {
+		if got := RedactURL(tc.raw, extraA); got != tc.want {
+			t.Fatalf("RedactURL(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+	if RedactNetURL(nil, nil) != "" {
+		t.Fatal("RedactNetURL(nil) non-empty")
+	}
+	if got := RedactNetURL(&url.URL{Scheme: "mailto", Opaque: "u@example.com", RawQuery: "token=s"}, nil); got != "mailto:u@example.com?token=REDACTED" {
+		t.Fatalf("RedactNetURL opaque = %q", got)
+	}
+	if got := RedactNetURL(&url.URL{Scheme: "https", User: url.UserPassword("u", "p"), Host: "api.test", Path: "/p", RawQuery: "token=s&k=v#frag=secret"}, nil); got != "https://REDACTED:REDACTED@api.test/p?token=REDACTED&k=v#frag=secret" {
+		t.Fatalf("RedactNetURL = %q", got)
+	}
+	for _, tc := range []struct{ in, want string }{
+		{"plain message", "plain message"},
+		{"no eq ?justfrag#only", "no eq ?justfrag#only"},
+		{"https://u:p@api.test/x?token=s", "https://REDACTED:REDACTED@api.test/x?token=REDACTED"},
+		{"get https://api.test/x?token=s and /bare?secret=1!", "get https://api.test/x?token=REDACTED and /bare?secret=REDACTED"},
+		{"get /bare?secret=1 done", "get /bare?secret=REDACTED done"},
+		{"err user@host on https://api.test/safe", "err user@host on https://api.test/safe"},
+	} {
+		if got := RedactText(tc.in, nil); got != tc.want {
+			t.Fatalf("RedactText(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

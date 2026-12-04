@@ -33,15 +33,35 @@ func NewClient(handler http.RoundTripper, opts ...defgo.ClientOption) *defgo.Cli
 	return c
 }
 
-type RecordedRequest struct {
-	Method, Path, RawQuery string
-	URL                    *url.URL
-	Query                  url.Values
-	Headers                http.Header
-	Body                   []byte
-	ContentLength          int64
-	Truncated              bool
-}
+type (
+	RecordedRequest struct {
+		Method, Path, RawQuery string
+		URL                    *url.URL
+		Query                  url.Values
+		Headers                http.Header
+		Body                   []byte
+		ContentLength          int64
+		Truncated              bool
+	}
+	MockTransport struct {
+		mu           sync.RWMutex
+		requests     []RecordedRequest
+		maxBodyBytes int64
+		handler      http.RoundTripper
+	}
+	ResponseOption func(http.Header)
+	SSEFrame       struct {
+		ID, Event, Data, Raw string
+		Retry                int
+		Comments             []string
+	}
+	chunkBody struct {
+		mu       sync.Mutex
+		chunks   []string
+		terminal error
+		closed   bool
+	}
+)
 
 func (r RecordedRequest) DecodeJSON(dst any, opts ...jsonv2.Options) error {
 	return jsonv2.Unmarshal(r.Body, dst, opts...)
@@ -53,14 +73,6 @@ func (r RecordedRequest) clone() RecordedRequest {
 	r.Query, r.Headers, r.Body = r.Query.Clone(), r.Headers.Clone(), bytes.Clone(r.Body)
 	return r
 }
-
-type MockTransport struct {
-	mu           sync.RWMutex
-	requests     []RecordedRequest
-	maxBodyBytes int64
-	handler      http.RoundTripper
-}
-
 func NewMockTransport(handler http.RoundTripper) *MockTransport {
 	if handler == nil {
 		handler = TextResponse(http.StatusNotFound, "defgotest: no handler configured")
@@ -76,8 +88,7 @@ func (m *MockTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if orig := req.Body; orig != nil {
 		buf, err := io.ReadAll(io.LimitReader(orig, min(m.maxBodyBytes, 1<<63-2)+1))
 		snap.Truncated = int64(len(buf)) > m.maxBodyBytes
-		snap.Body = buf[:min(int64(len(buf)), m.maxBodyBytes)]
-		if snap.Truncated && err == nil {
+		if snap.Body = buf[:min(int64(len(buf)), m.maxBodyBytes)]; snap.Truncated && err == nil {
 			req.Body = struct {
 				io.Reader
 				io.Closer
@@ -118,9 +129,6 @@ func (m *MockTransport) Last() (RecordedRequest, bool) {
 	}
 	return m.requests[len(m.requests)-1].clone(), true
 }
-
-type ResponseOption func(http.Header)
-
 func WithHeader(key, val string) ResponseOption { return func(h http.Header) { h.Set(key, val) } }
 func WithContentType(ct string) ResponseOption  { return WithHeader("Content-Type", ct) }
 func JSONResponse(status int, body any, opts ...ResponseOption) defgo.RoundTripperFunc {
@@ -159,13 +167,6 @@ func newResp(req *http.Request, status int, h http.Header, body io.ReadCloser, n
 	}
 	return &http.Response{StatusCode: status, Status: fmt.Sprintf("%d %s", status, http.StatusText(status)), Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1, Header: h.Clone(), Body: body, ContentLength: n, Request: req}
 }
-
-type SSEFrame struct {
-	ID, Event, Data, Raw string
-	Retry                int
-	Comments             []string
-}
-
 func formatSSEStream(frames ...SSEFrame) []byte {
 	var b strings.Builder
 	writeLines := func(p, s string) {
@@ -181,11 +182,10 @@ func formatSSEStream(frames ...SSEFrame) []byte {
 		for _, c := range f.Comments {
 			writeLines(": ", c)
 		}
-		if f.ID != "" {
-			b.WriteString("id: " + f.ID + "\n")
-		}
-		if f.Event != "" {
-			b.WriteString("event: " + f.Event + "\n")
+		for _, kv := range [2][2]string{{"id: ", f.ID}, {"event: ", f.Event}} {
+			if kv[1] != "" {
+				b.WriteString(kv[0] + kv[1] + "\n")
+			}
 		}
 		if f.Data != "" {
 			writeLines("data: ", f.Data)
@@ -210,14 +210,6 @@ func sseResponse(chunks []string, terminal error) defgo.RoundTripperFunc {
 		return newResp(req, http.StatusOK, h, &chunkBody{chunks: slices.Clone(chunks), terminal: terminal}, -1), nil
 	}
 }
-
-type chunkBody struct {
-	mu       sync.Mutex
-	chunks   []string
-	terminal error
-	closed   bool
-}
-
 func (b *chunkBody) Read(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -255,11 +247,9 @@ func Sequence(handlers ...http.RoundTripper) http.RoundTripper {
 func AssertNoGoroutineLeaks(t testing.TB) {
 	t.Helper()
 	for deadline := time.Now().Add(200 * time.Millisecond); ; time.Sleep(10 * time.Millisecond) {
-		leaks := leakedGoroutines()
-		if len(leaks) == 0 {
+		if leaks := leakedGoroutines(); len(leaks) == 0 {
 			return
-		}
-		if !time.Now().Before(deadline) {
+		} else if !time.Now().Before(deadline) {
 			t.Errorf("leaked goroutines:\n%s", strings.Join(leaks, "\n\n"))
 			return
 		}

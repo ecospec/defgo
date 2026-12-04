@@ -139,6 +139,11 @@ func TestParserLimitsAndErrors(t *testing.T) {
 	if ev, err := r.next(); err != nil || ev.Data != "recovered" {
 		t.Fatalf("got %+v %v", ev, err)
 	}
+	rLarge := newReader(strings.NewReader("data: "+strings.Repeat("x", 9000)+"\n\n"), 16384)
+	if ev, err := rLarge.next(); err != nil || len(ev.Data) != 9000 {
+		t.Fatalf("large line got len=%d err=%v", len(ev.Data), err)
+	}
+	releaseReader(rLarge)
 }
 
 type dataWithErrReader struct {

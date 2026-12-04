@@ -768,12 +768,7 @@ var scalarMap = map[string]string{
 
 func scalarHint(types []string, format string) string {
 	if len(types) > 0 {
-		if t := scalarMap[types[0]+":"+format]; t != "" {
-			return t
-		}
-		if t := scalarMap[types[0]]; t != "" {
-			return t
-		}
+		return cmp.Or(scalarMap[types[0]+":"+format], scalarMap[types[0]], "jsontext.Value")
 	}
 	return "jsontext.Value"
 }
@@ -1074,16 +1069,18 @@ func (l *lowerer) lowerOp(path, method, opID, desc string, tags []string, pos so
 		fields = append(fields, objectField{GoName: goN, WireName: wire, BindingTag: loc + ":" + strconv.Quote(tagN+opt), Schema: d, Required: req, Nullable: loc != "path" && nullable, Description: fdesc})
 	}
 	for _, p := range params {
-		shape, style, fb := shapeOfParam(p), p.style, false
-		if style == "" && p.in == "query" {
-			style = "form"
-		} else if style == "" {
+		style := p.style
+		if style == "" {
 			style = "simple"
+			if p.in == "query" {
+				style = "form"
+			}
 		}
-		explode := style == "form"
+		fb, explode := false, style == "form"
 		if p.explode != nil {
 			explode = *p.explode
 		}
+		shape := shapeOfParam(p)
 		switch p.in {
 		case "cookie":
 			l.warn(CLI_UNSUPPORTED_COOKIE_PARAM, "cookie parameter omitted", p.in+" "+p.name, p.pos)

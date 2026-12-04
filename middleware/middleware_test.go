@@ -68,6 +68,18 @@ func TestBasicAuth(t *testing.T) {
 	if _, err := rt.RoundTrip(reqNilHeader); err != nil {
 		t.Fatal(err)
 	}
+	reqWithHdr := newHTTPReq(t.Context(), http.MethodGet, "https://example.test/", nil)
+	reqWithHdr.Header.Set("X-Trace", "1")
+	_, _ = BasicAuth("u", "p")(defgo.RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		r.Header.Add("X-Trace", "2")
+		if r.Header.Get("Authorization") == "" || len(r.Header["X-Trace"]) != 2 {
+			t.Fatal(r.Header)
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: http.NoBody}, nil
+	})).RoundTrip(reqWithHdr)
+	if len(reqWithHdr.Header["X-Trace"]) != 1 || reqWithHdr.Header.Get("Authorization") != "" {
+		t.Fatalf("mutated request headers: %v", reqWithHdr.Header)
+	}
 }
 
 func TestIdempotencyKeyDefaultsAndCustom(t *testing.T) {

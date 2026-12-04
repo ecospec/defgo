@@ -2,7 +2,9 @@ package wire
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"encoding/binary"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
@@ -23,10 +25,224 @@ import (
 	"github.com/ecospec/defgo/balancer"
 )
 
+const budgetCost int64 = 1_000_000
+
 var (
 	ErrBufferExceeded = errors.New("defgo: buffer limit exceeded")
 	chunkPool         = sync.Pool{New: func() any { return new([32 << 10]byte) }}
+	ExtractClient     func(client any) *ClientRuntime
+	PeekCallInfo      func(context.Context) (CallInfoView, bool)
 )
+
+type (
+	Placement struct {
+		Path, Query string
+		RawPath     bool
+		Headers     http.Header
+		Body        any
+	}
+	RetryDecisionInput struct {
+		Kind, Method, Endpoint string
+		Attempt, Status        int
+		Cause                  error
+		Retryable              bool
+		Headers                http.Header
+		RetryAfter             time.Duration
+		HasRetryAfter          bool
+	}
+	RetryPolicy struct {
+		MaxRetries                                         int
+		NoRetries, IgnoreRetryAfter                        bool
+		BaseDelay, MaxDelay, MaxRetryAfter, AttemptTimeout time.Duration
+		Factor, Jitter                                     float64
+		Methods                                            []string
+		StatusCodes                                        []int
+		ShouldRetry                                        func(RetryDecisionInput) (bool, error)
+		Budget                                             *RetryBudgetConfig
+	}
+	ClientRuntime struct {
+		Transport                       http.RoundTripper
+		BaseHeaders                     http.Header
+		JSONOptions                     jsonv2.Options
+		Retry                           *RetryPolicy
+		RetryBudget                     *RetryBudget
+		MaxResponseBytes, MaxDrainBytes int64
+		Middleware, AttemptMiddleware   []func(http.RoundTripper) http.RoundTripper
+		Endpoints                       []string
+		PickEndpoint                    func(meta map[string]any, method, path string, attempt int) (balancer.PickResult, *url.URL, error)
+		ResolveEndpointURL              func(baseEndpoint, path string, query url.Values, websocket bool) (*url.URL, error)
+	}
+	CallInfoView struct {
+		Kind, Method, Path, Endpoint, CorrelationID string
+		Attempt                                     int
+		Meta                                        map[string]any
+	}
+	RetryBudgetConfig struct {
+		Disabled            bool
+		PercentCanRetry     float64
+		MinRetriesPerSecond int64
+		TTL                 time.Duration
+		Now                 func() time.Duration
+	}
+	retryBucket struct {
+		sliceID, delta int64
+		used           bool
+	}
+	RetryBudget struct {
+		mu               sync.Mutex
+		disabled         bool
+		now              func() time.Duration
+		slice            time.Duration
+		reserve, deposit int64
+		depositFraction  float64
+		buckets          [10]retryBucket
+		fractions        [10]float64
+	}
+	StreamBody struct {
+		Reader        io.ReadCloser
+		ContentType   string
+		ContentLength int64
+		Rewind        func() (io.ReadCloser, error)
+	}
+	MultipartBody struct{ Build func(*multipart.Writer) error }
+	PreparedBody  struct {
+		ContentType   string
+		ContentLength int64
+		First         io.ReadCloser
+		GetBody       func() (io.ReadCloser, error)
+	}
+	ByteCountReader struct {
+		R             io.ReadCloser
+		MaxBytes, N   int64
+		Err           error
+		EOF, exceeded bool
+	}
+	CleanupClosers struct {
+		mu      sync.Mutex
+		closers []io.Closer
+	}
+	OnceCloseTracker struct {
+		io.ReadCloser
+		closed atomic.Bool
+	}
+	nopBytesReader     struct{ bytes.Reader }
+	ProgressPanicError struct{ Err error }
+	ProgressReader     struct {
+		io.ReadCloser
+		Fn          func(int64, int64)
+		Total, read int64
+	}
+	redirectHopCtxKey         struct{}
+	crossOriginRedirectCtxKey struct{}
+)
+
+func NewCorrelationID() string {
+	const hex = "0123456789abcdef"
+	var b [16]byte
+	binary.LittleEndian.PutUint64(b[:8], rand.Uint64())
+	binary.LittleEndian.PutUint64(b[8:], rand.Uint64())
+	b[6], b[8] = (b[6]&0x0f)|0x40, (b[8]&0x3f)|0x80
+	out := [36]byte{
+		hex[b[0]>>4], hex[b[0]&15], hex[b[1]>>4], hex[b[1]&15], hex[b[2]>>4], hex[b[2]&15], hex[b[3]>>4], hex[b[3]&15], '-',
+		hex[b[4]>>4], hex[b[4]&15], hex[b[5]>>4], hex[b[5]&15], '-',
+		hex[b[6]>>4], hex[b[6]&15], hex[b[7]>>4], hex[b[7]&15], '-',
+		hex[b[8]>>4], hex[b[8]&15], hex[b[9]>>4], hex[b[9]&15], '-',
+		hex[b[10]>>4], hex[b[10]&15], hex[b[11]>>4], hex[b[11]&15], hex[b[12]>>4], hex[b[12]&15],
+		hex[b[13]>>4], hex[b[13]&15], hex[b[14]>>4], hex[b[14]&15], hex[b[15]>>4], hex[b[15]&15],
+	}
+	return string(out[:])
+}
+
+func CloneRetryPolicy(r *RetryPolicy) *RetryPolicy {
+	if r == nil {
+		return nil
+	}
+	c := *r
+	c.Methods, c.StatusCodes = slices.Clone(r.Methods), slices.Clone(r.StatusCodes)
+	if r.Budget != nil {
+		c.Budget = new(*r.Budget)
+	}
+	return &c
+}
+
+func NormalizeRetryPolicy(r RetryPolicy) *RetryPolicy {
+	p := CloneRetryPolicy(&r)
+	if p.NoRetries || p.MaxRetries < 0 {
+		p.MaxRetries = 0
+	} else {
+		p.MaxRetries = cmp.Or(p.MaxRetries, 3)
+	}
+	p.BaseDelay, p.MaxDelay, p.MaxRetryAfter = cmp.Or(max(0, p.BaseDelay), time.Second), cmp.Or(max(0, p.MaxDelay), 30*time.Second), cmp.Or(max(0, p.MaxRetryAfter), time.Minute)
+	if p.Factor <= 0 {
+		p.Factor = 2
+	}
+	if p.Jitter == 0 {
+		p.Jitter = .2
+	} else if p.Jitter < 0 {
+		p.Jitter = 0
+	}
+	if p.Methods == nil {
+		p.Methods = []string{http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace, http.MethodPut, http.MethodDelete}
+	}
+	for i := range p.Methods {
+		p.Methods[i] = strings.ToUpper(p.Methods[i])
+	}
+	if p.StatusCodes == nil {
+		p.StatusCodes = []int{429, 502, 503, 504}
+	}
+	p.Budget = cmp.Or(p.Budget, &RetryBudgetConfig{PercentCanRetry: .2, MinRetriesPerSecond: 10, TTL: 10 * time.Second})
+	return p
+}
+
+func BuildRetryPolicy(r RetryPolicy, panicPrefix string) (*RetryPolicy, *RetryBudget) {
+	if fn := r.ShouldRetry; fn != nil {
+		r.ShouldRetry = func(in RetryDecisionInput) (ok bool, err error) {
+			defer func() {
+				if p := recover(); p != nil {
+					ok, err = false, fmt.Errorf("%s: %v", panicPrefix, p)
+				}
+			}()
+			return fn(in)
+		}
+	}
+	hasBudget := r.Budget != nil
+	p := NormalizeRetryPolicy(r)
+	var b *RetryBudget
+	if hasBudget {
+		b = NewRetryBudget(p.Budget)
+	}
+	return p, b
+}
+
+func EligibleForRetry(p *RetryPolicy, method string) bool {
+	return p != nil && !p.NoRetries && p.MaxRetries > 0 && (method == "" || slices.Contains(p.Methods, method))
+}
+
+func ApplyMiddlewares[H any, MW ~func(H) H](base H, list []MW) H {
+	for _, mw := range slices.Backward(list) {
+		base = mw(base)
+	}
+	return base
+}
+
+func MergeHeaders(dst, src http.Header) {
+	for k, v := range src {
+		dst[http.CanonicalHeaderKey(k)] = slices.Clone(v)
+	}
+}
+
+func FinishPick(pick balancer.PickResult, d balancer.DoneInfo) {
+	if pick.End != nil {
+		pick.End(d)
+	}
+	if pick.Done != nil {
+		pick.Done(d)
+	}
+}
+
+func HTTPErrorResponse(status int, header http.Header, body []byte, req *http.Request) *http.Response {
+	return &http.Response{StatusCode: status, Header: header.Clone(), Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(body)), Request: req}
+}
 
 func boundedDur(v float64, limit time.Duration) time.Duration {
 	if math.IsNaN(v) || v <= 0 {
@@ -90,13 +306,9 @@ func ParseRetryAfter(val string, now time.Time, maxRetryAfter time.Duration, jit
 	return delay, true, false
 }
 
-func hasRetryStatusCode(codes []int, status int) bool {
-	return slices.Contains(codes, status)
-}
-
 func EvalRetryDelay(p *RetryPolicy, retries, status int, headers http.Header) (delay, retryAfter time.Duration, hasRA, exceedsRA bool) {
 	delay = BackoffDelay(retries, p.BaseDelay, p.MaxDelay, p.Factor, p.Jitter, rand.Float64)
-	if !p.IgnoreRetryAfter && (status == 429 || status == 503 || hasRetryStatusCode(p.StatusCodes, status)) && headers != nil {
+	if !p.IgnoreRetryAfter && headers != nil && (status == 429 || status == 503 || slices.Contains(p.StatusCodes, status)) {
 		if val := headers.Get("Retry-After"); val != "" {
 			if retryAfter, hasRA, exceedsRA = ParseRetryAfter(val, time.Now(), p.MaxRetryAfter, p.Jitter, rand.Float64); hasRA {
 				delay = retryAfter
@@ -109,6 +321,9 @@ func EvalRetryDelay(p *RetryPolicy, retries, status int, headers http.Header) (d
 func SleepContext(ctx context.Context, delay time.Duration) error {
 	if delay <= 0 {
 		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return context.Cause(ctx)
 	}
 	t := time.NewTimer(delay)
 	defer t.Stop()
@@ -135,6 +350,16 @@ func ClassifyAttempt(parentCtx context.Context, err error) (bool, balancer.PickF
 	return true, balancer.PickFaultUnreachable
 }
 
+func ClassifyHTTPStatus(status int) balancer.PickFaultCode {
+	if status == 429 || status == 502 || status == 503 || status == 504 {
+		return balancer.PickFaultUnavailable
+	}
+	if status >= 500 {
+		return balancer.PickFaultHTTP
+	}
+	return balancer.PickFaultOK
+}
+
 func DrainAndClose(r io.ReadCloser, maxBytes int64) error {
 	if r == nil || r == http.NoBody {
 		return nil
@@ -144,13 +369,6 @@ func DrainAndClose(r io.ReadCloser, maxBytes int64) error {
 	}
 	_, err := io.Copy(io.Discard, io.LimitReader(r, maxBytes))
 	return errors.Join(err, r.Close())
-}
-
-type ByteCountReader struct {
-	R             io.ReadCloser
-	MaxBytes, N   int64
-	Err           error
-	EOF, exceeded bool
 }
 
 func NewByteCountReader(r io.ReadCloser, maxBytes int64) *ByteCountReader {
@@ -194,24 +412,16 @@ func (r *ByteCountReader) Close() error {
 	}
 	return r.R.Close()
 }
-
-type CleanupClosers struct {
-	mu      sync.Mutex
-	closers []io.Closer
-}
-
 func (c *CleanupClosers) Add(cl io.Closer) {
 	c.mu.Lock()
 	c.closers = append(c.closers, cl)
 	c.mu.Unlock()
 }
-
 func (c *CleanupClosers) Track(r io.ReadCloser) io.ReadCloser {
 	t := &OnceCloseTracker{ReadCloser: r}
 	c.Add(t)
 	return t
 }
-
 func (c *CleanupClosers) CloseAll() {
 	c.mu.Lock()
 	list := c.closers
@@ -221,45 +431,18 @@ func (c *CleanupClosers) CloseAll() {
 		_ = cl.Close()
 	}
 }
-
-type OnceCloseTracker struct {
-	io.ReadCloser
-	closed atomic.Bool
-}
-
 func (t *OnceCloseTracker) Close() error {
 	if t.closed.Swap(true) {
 		return nil
 	}
 	return t.ReadCloser.Close()
 }
-
-type StreamBody struct {
-	Reader        io.ReadCloser
-	ContentType   string
-	ContentLength int64
-	Rewind        func() (io.ReadCloser, error)
-}
-
-type MultipartBody struct{ Build func(*multipart.Writer) error }
-
-type PreparedBody struct {
-	ContentType   string
-	ContentLength int64
-	First         io.ReadCloser
-	GetBody       func() (io.ReadCloser, error)
-}
-
-type nopBytesReader struct{ bytes.Reader }
-
 func (nopBytesReader) Close() error { return nil }
-
 func newBytesCloser(data []byte) io.ReadCloser {
 	r := new(nopBytesReader)
 	r.Reset(data)
 	return r
 }
-
 func bytesBody(ct string, data []byte, replay bool) PreparedBody {
 	pb := PreparedBody{ContentType: ct, ContentLength: int64(len(data)), First: newBytesCloser(data)}
 	if replay {
@@ -268,27 +451,16 @@ func bytesBody(ct string, data []byte, replay bool) PreparedBody {
 	return pb
 }
 
-type redirectHopCtxKey struct{}
-
-type crossOriginRedirectCtxKey struct{}
-
-// WithRedirectHop marks ctx as a redirect hop initiated by middleware.Redirects.
 func WithRedirectHop(ctx context.Context) context.Context {
 	return context.WithValue(ctx, redirectHopCtxKey{}, true)
 }
-
-// IsRedirectHop reports whether ctx carries a redirect-hop marker.
 func IsRedirectHop(ctx context.Context) bool {
 	v, _ := ctx.Value(redirectHopCtxKey{}).(bool)
 	return v
 }
-
-// WithCrossOriginRedirect marks ctx as having crossed origins or downgraded schemes during a redirect chain.
 func WithCrossOriginRedirect(ctx context.Context) context.Context {
 	return context.WithValue(ctx, crossOriginRedirectCtxKey{}, true)
 }
-
-// IsCrossOriginRedirect reports whether ctx carries a cross-origin or scheme-downgrade redirect marker.
 func IsCrossOriginRedirect(ctx context.Context) bool {
 	v, _ := ctx.Value(crossOriginRedirectCtxKey{}).(bool)
 	return v
@@ -409,16 +581,8 @@ func prepareStream(v StreamBody, cleanup *CleanupClosers, notSeekableErr error, 
 	return pb, nil
 }
 
-type ProgressPanicError struct{ Err error }
-
 func (e ProgressPanicError) Error() string { return e.Err.Error() }
 func (e ProgressPanicError) Unwrap() error { return e.Err }
-
-type ProgressReader struct {
-	io.ReadCloser
-	Fn          func(int64, int64)
-	Total, read int64
-}
 
 func (r *ProgressReader) Read(p []byte) (int, error) {
 	n, err := r.ReadCloser.Read(p)
@@ -479,4 +643,84 @@ func ReadBoundedBytes(body io.ReadCloser, length, limit int64, progress func(int
 			return nil, io.ErrNoProgress
 		}
 	}
+}
+
+func NewRetryBudget(cfg *RetryBudgetConfig) *RetryBudget {
+	var c RetryBudgetConfig
+	if cfg != nil {
+		c = *cfg
+	}
+	if c.PercentCanRetry == 0 || math.IsNaN(c.PercentCanRetry) || math.IsInf(c.PercentCanRetry, 0) {
+		c.PercentCanRetry = .2
+	}
+	c.MinRetriesPerSecond, c.TTL = cmp.Or(max(0, c.MinRetriesPerSecond), 10), cmp.Or(max(0, c.TTL), 10*time.Second)
+	if c.Now == nil {
+		t0 := time.Now()
+		c.Now = func() time.Duration { return time.Since(t0) }
+	}
+	clamp := func(v float64) int64 {
+		if v >= float64(math.MaxInt64) {
+			return math.MaxInt64
+		}
+		return int64(v)
+	}
+	rb := &RetryBudget{disabled: c.Disabled, now: c.Now, slice: max(time.Nanosecond, c.TTL/10), reserve: clamp(float64(c.MinRetriesPerSecond) * c.TTL.Seconds() * float64(budgetCost))}
+	if c.PercentCanRetry > 0 {
+		tokens := c.PercentCanRetry * float64(budgetCost)
+		if rb.deposit = clamp(tokens); rb.deposit < math.MaxInt64 {
+			rb.depositFraction = tokens - float64(rb.deposit)
+		}
+	}
+	return rb
+}
+
+func addBudgetTokens(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
+}
+
+func (rb *RetryBudget) balance() (*retryBucket, int64) {
+	id, bal, frac := int64(max(0, rb.now())/rb.slice), rb.reserve, 0.0
+	for i := range rb.buckets {
+		if b := &rb.buckets[i]; b.used && (b.sliceID > id || id-b.sliceID >= 10) {
+			*b, rb.fractions[i] = retryBucket{}, 0
+		}
+		bal, frac = addBudgetTokens(bal, rb.buckets[i].delta), frac+rb.fractions[i]
+	}
+	b := &rb.buckets[id%10]
+	if !b.used {
+		*b = retryBucket{sliceID: id, used: true}
+	}
+	return b, addBudgetTokens(bal, int64(frac))
+}
+
+func (rb *RetryBudget) RecordRequest() {
+	if rb == nil || rb.disabled {
+		return
+	}
+	rb.mu.Lock()
+	b, _ := rb.balance()
+	frac := rb.fractions[b.sliceID%10] + rb.depositFraction
+	whole := int64(frac)
+	b.delta, rb.fractions[b.sliceID%10] = addBudgetTokens(addBudgetTokens(b.delta, rb.deposit), whole), frac-float64(whole)
+	rb.mu.Unlock()
+}
+
+func (rb *RetryBudget) AllowRetry() bool {
+	if rb == nil || rb.disabled {
+		return true
+	}
+	rb.mu.Lock()
+	b, bal := rb.balance()
+	ok := bal >= budgetCost
+	if ok {
+		b.delta = addBudgetTokens(b.delta, -budgetCost)
+	}
+	rb.mu.Unlock()
+	return ok
 }

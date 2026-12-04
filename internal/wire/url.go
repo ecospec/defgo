@@ -1,6 +1,7 @@
 package wire
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net/url"
@@ -10,17 +11,18 @@ import (
 	"unicode"
 )
 
-type PathTemplate struct {
-	raw, trimmed         string
-	fastStatic, fastSegs bool
-	segments             []pathSegment
-	params               []string
-}
-
-type pathSegment struct {
-	text  string
-	param bool
-}
+type (
+	PathTemplate struct {
+		raw, trimmed         string
+		fastStatic, fastSegs bool
+		segments             []pathSegment
+		params               []string
+	}
+	pathSegment struct {
+		text  string
+		param bool
+	}
+)
 
 func badBytes(s string, extra bool) bool {
 	for i := range len(s) {
@@ -30,7 +32,6 @@ func badBytes(s string, extra bool) bool {
 	}
 	return false
 }
-
 func hasControl(s string) bool { return badBytes(s, false) }
 
 func hasTraversal(path string) bool {
@@ -50,7 +51,7 @@ func hasTraversal(path string) bool {
 }
 
 func badPath(p string) bool {
-	var dotPct bool
+	dotPct := false
 	for i := range len(p) {
 		c := p[i]
 		if c <= 0x1f || c == 0x7f || c == '\\' || c == '?' || c == '#' ||
@@ -58,9 +59,7 @@ func badPath(p string) bool {
 			(c == ':' && i+2 < len(p) && p[i+1] == '/' && p[i+2] == '/') {
 			return true
 		}
-		if c == '.' || c == '%' {
-			dotPct = true
-		}
+		dotPct = dotPct || c == '.' || c == '%'
 	}
 	return dotPct && hasTraversal(p)
 }
@@ -122,14 +121,12 @@ func (pt *PathTemplate) Params() []string {
 	}
 	return slices.Clone(pt.params)
 }
-
 func (pt *PathTemplate) FastStatic() (raw, trimmed string, ok bool) {
 	if pt == nil || !pt.fastStatic {
 		return "", "", false
 	}
 	return pt.raw, pt.trimmed, true
 }
-
 func (pt *PathTemplate) Expand(params map[string]string) (string, error) {
 	if pt == nil {
 		return "", errors.New("defgo: nil path template")
@@ -194,11 +191,10 @@ func ParseBaseEndpoint(raw string) (*url.URL, error) {
 	if err != nil {
 		return nil, err
 	}
-	rawPath := ""
 	if u.RawPath != "" {
-		rawPath = cleanDirPath(u.RawPath)
+		u.RawPath = cleanDirPath(u.RawPath)
 	}
-	u.Scheme, u.Path, u.RawPath = s, cleanDirPath(u.Path), rawPath
+	u.Scheme, u.Path = s, cleanDirPath(u.Path)
 	return u, nil
 }
 
@@ -209,44 +205,35 @@ func joinFastPath(basePath, relPath string) string {
 		return "/" + rel
 	case !strings.HasSuffix(basePath, "/"):
 		return basePath + "/" + rel
-	case rel != "":
-		if basePath == "/" && strings.HasPrefix(relPath, "/") {
-			return relPath
-		}
-		return basePath + rel
-	default:
+	case rel == "":
 		return basePath
+	case basePath == "/" && strings.HasPrefix(relPath, "/"):
+		return relPath
+	default:
+		return basePath + rel
 	}
 }
 
-func ResolveFast(base *url.URL, prevalidatedRelPath, rawQuery string) *url.URL {
+func ResolveFast(base *url.URL, relPath, rawQuery string) *url.URL {
 	u := *base
-	if u.RawPath == "" && !strings.Contains(prevalidatedRelPath, "%") {
-		u.Path = joinFastPath(u.Path, prevalidatedRelPath)
-		u.RawQuery = rawQuery
-		return &u
-	}
-	baseRaw := u.RawPath
-	if baseRaw == "" {
-		baseRaw = u.EscapedPath()
-	}
-	unescRel, err := url.PathUnescape(prevalidatedRelPath)
-	if err != nil {
-		u.Path = joinFastPath(u.Path, prevalidatedRelPath)
-		u.RawPath = ""
-		u.RawQuery = rawQuery
-		return &u
-	}
-	u.Path = joinFastPath(u.Path, unescRel)
-	u.RawPath = joinFastPath(baseRaw, prevalidatedRelPath)
 	u.RawQuery = rawQuery
+	if u.RawPath == "" && !strings.Contains(relPath, "%") {
+		u.Path = joinFastPath(u.Path, relPath)
+		return &u
+	}
+	baseRaw := cmp.Or(u.RawPath, u.EscapedPath())
+	unescRel, err := url.PathUnescape(relPath)
+	if err != nil {
+		u.Path, u.RawPath = joinFastPath(u.Path, relPath), ""
+		return &u
+	}
+	u.Path, u.RawPath = joinFastPath(u.Path, unescRel), joinFastPath(baseRaw, relPath)
 	return &u
 }
 
 func ResolveRequestURL(base *url.URL, path string, query url.Values) (*url.URL, error) {
 	return resolveURL(base, path, query, false)
 }
-
 func ResolveWSURL(base *url.URL, path string, query url.Values) (*url.URL, error) {
 	return resolveURL(base, path, query, true)
 }
@@ -263,8 +250,7 @@ func encodeQueryFast(query url.Values) string {
 			if len(vs) != 1 {
 				return query.Encode()
 			}
-			k[i], v[i] = key, vs[0]
-			i++
+			k[i], v[i], i = key, vs[0], i+1
 		}
 		if n == 2 && k[0] > k[1] {
 			k[0], k[1], v[0], v[1] = k[1], k[0], v[1], v[0]
@@ -330,5 +316,270 @@ func LogicalBaseURL(endpoints []string, resolve func(string, string, url.Values,
 		}
 	}
 	resolved, _ := resolveURL(&url.URL{Scheme: "https", Host: "defgo.local", Path: "/"}, relPath, query, websocket)
-	return resolved
+	return cmp.Or(resolved, &url.URL{Scheme: "https", Host: "defgo.local", Path: "/"})
+}
+
+var sensitiveKeys = map[string]bool{
+	"token": true, "bearer": true, "jwt": true, "key": true, "apikey": true, "secret": true,
+	"password": true, "passwd": true, "pwd": true, "pass": true, "auth": true, "authorization": true,
+	"sig": true, "signature": true, "cookie": true, "set-cookie": true, "credential": true,
+	"credentials": true, "awsaccesskeyid": true, "x-amz-credential": true, "x-goog-credential": true,
+}
+
+func matchFoldToken(s string, a, b map[string]struct{}) bool {
+	if len(s) <= 64 {
+		var (
+			buf      [64]byte
+			hasUpper bool
+		)
+		for i := range len(s) {
+			c := s[i]
+			if c >= 'A' && c <= 'Z' {
+				c, hasUpper = c+'a'-'A', true
+			}
+			buf[i] = c
+		}
+		if hasUpper {
+			s = string(buf[:len(s)])
+		}
+	} else {
+		s = strings.ToLower(s)
+	}
+	if sensitiveKeys[s] {
+		return true
+	}
+	_, inA := a[s]
+	_, inB := b[s]
+	return inA || inB
+}
+
+func SensitiveKey(key string, a, b map[string]struct{}) bool {
+	if strings.ContainsAny(key, "%+") {
+		if decoded, err := url.QueryUnescape(key); err == nil {
+			key = decoded
+		}
+	}
+	if matchFoldToken(key, a, b) {
+		return true
+	}
+	start, segStart := -1, -1
+	for i := 0; i <= len(key); i++ {
+		split, segSplit := i == len(key), i == len(key)
+		if !split {
+			c := key[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+				split, segSplit = true, c != '-' && c != '_' && c != '.'
+			} else if start >= 0 && i > start && (key[i-1] >= 'a' && key[i-1] <= 'z' || key[i-1] >= '0' && key[i-1] <= '9') && c >= 'A' && c <= 'Z' {
+				if matchFoldToken(key[start:i], a, b) {
+					return true
+				}
+				start = i
+				continue
+			} else {
+				if start < 0 {
+					start = i
+				}
+				if segStart < 0 {
+					segStart = i
+				}
+				continue
+			}
+		}
+		alreadySeg := segSplit && segStart >= 0 && start == segStart
+		if segSplit && segStart >= 0 {
+			if (segStart > 0 || i < len(key)) && matchFoldToken(key[segStart:i], a, b) {
+				return true
+			}
+			segStart = -1
+		}
+		if split && start >= 0 {
+			if (start > 0 || i < len(key)) && !alreadySeg && matchFoldToken(key[start:i], a, b) {
+				return true
+			}
+			start = -1
+		}
+	}
+	return false
+}
+
+func redactURLCore(u *url.URL, raw string, extra map[string]struct{}) string {
+	var (
+		stack                      [256]byte
+		q, frag                    string
+		hasQuery, hasFrag, changed bool
+	)
+	b := stack[:0]
+	if u != nil {
+		if u.Scheme != "" {
+			b = append(append(b, u.Scheme...), ':')
+		}
+		if u.Host != "" || u.User != nil || u.Scheme != "" {
+			b = append(b, "//"...)
+		}
+		if u.User != nil {
+			b = append(b, "REDACTED:REDACTED@"...)
+		}
+		b = append(append(b, u.Host...), u.EscapedPath()...)
+		var qFrag string
+		var hasQFrag bool
+		q, qFrag, hasQFrag = strings.Cut(u.RawQuery, "#")
+		frag = cmp.Or(qFrag, u.EscapedFragment())
+		hasQuery, hasFrag, changed = q != "", hasQFrag || frag != "", true
+	} else {
+		rawNoFrag, f, hf := strings.Cut(raw, "#")
+		head, qs, hq := strings.Cut(rawNoFrag, "?")
+		q, frag, hasQuery, hasFrag = qs, f, hq, hf
+		flushed := 0
+		if strings.IndexByte(head, '@') >= 0 {
+			for off := 0; off < len(head); {
+				rel := strings.Index(head[off:], "//")
+				if rel < 0 {
+					break
+				}
+				authStart, end := off+rel+2, len(head)
+				if i := strings.IndexByte(head[authStart:], '/'); i >= 0 {
+					end = authStart + i
+				}
+				if _, host, ok := strings.CutLast(head[authStart:end], "@"); ok {
+					b = append(append(append(b, head[flushed:authStart]...), "REDACTED:REDACTED@"...), host...)
+					flushed = end
+				}
+				off = end
+			}
+		}
+		b, changed = append(b, head[flushed:]...), flushed > 0
+	}
+	type span struct {
+		prefix byte
+		s      string
+		enable bool
+	}
+	for _, sp := range [2]span{{'?', q, hasQuery}, {'#', frag, hasFrag && strings.Contains(frag, "=")}} {
+		if !sp.enable {
+			continue
+		}
+		b = append(b, sp.prefix)
+		for i := 0; i < len(sp.s); {
+			segEnd := len(sp.s)
+			if sep := strings.IndexAny(sp.s[i:], "&;"); sep >= 0 {
+				segEnd = i + sep
+			}
+			part := sp.s[i:segEnd]
+			if key, val, hasEq := strings.Cut(part, "="); SensitiveKey(key, extra, nil) {
+				b, changed = append(append(b, key...), "=REDACTED"...), true
+			} else if !hasEq || val == "" {
+				b = append(b, part...)
+			} else if rep := redactParamValue(val, extra); rep != val {
+				b, changed = append(append(append(b, key...), '='), rep...), true
+			} else {
+				b = append(b, part...)
+			}
+			if segEnd < len(sp.s) {
+				b = append(b, sp.s[segEnd])
+			}
+			i = segEnd + 1
+		}
+	}
+	if hasFrag && !strings.Contains(frag, "=") {
+		b = append(b, '#')
+		if rep := RedactText(frag, extra); rep != frag {
+			b, changed = append(b, rep...), true
+		} else {
+			b = append(b, frag...)
+		}
+	}
+	if !changed {
+		return raw
+	}
+	return string(b)
+}
+
+func RedactNetURL(u *url.URL, extra map[string]struct{}) string {
+	if u == nil {
+		return ""
+	}
+	if u.Opaque != "" {
+		return RedactURL(u.String(), extra)
+	}
+	return redactURLCore(u, "", extra)
+}
+
+func appendSpan(b []byte, s string, flushed, start, end int, repA, repB string) ([]byte, int) {
+	return append(append(append(b, s[flushed:start]...), repA...), repB...), end
+}
+
+func RedactURL(raw string, extra map[string]struct{}) string {
+	if !strings.ContainsAny(raw, "?#") && (strings.IndexByte(raw, '@') < 0 || !strings.Contains(raw, "//")) {
+		return raw
+	}
+	return redactURLCore(nil, raw, extra)
+}
+
+func isSchemeChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '.' || c == '-'
+}
+
+func redactParamValue(val string, extra map[string]struct{}) string {
+	if rep := RedactText(val, extra); rep != val {
+		return rep
+	}
+	if strings.Contains(val, "%") {
+		if unesc, err := url.QueryUnescape(val); err == nil && unesc != val {
+			if rep := RedactText(unesc, extra); rep != unesc {
+				return url.QueryEscape(rep)
+			}
+		}
+	}
+	return val
+}
+
+func RedactText(text string, extra map[string]struct{}) string {
+	if !strings.ContainsAny(text, "?#@") {
+		return text
+	}
+	for _, scanURL := range [2]bool{true, false} {
+		if scanURL && !strings.Contains(text, "//") {
+			continue
+		}
+		if !scanURL && (!strings.ContainsAny(text, "?#") || strings.IndexByte(text, '=') < 0) {
+			return text
+		}
+		var stack [256]byte
+		b, flushed, off := stack[:0], 0, 0
+		for off < len(text) {
+			var rel, start, body int
+			if scanURL {
+				if rel = strings.Index(text[off:], "//"); rel < 0 {
+					break
+				}
+				if start = off + rel; start > off && text[start-1] == ':' {
+					for start--; start > off && isSchemeChar(text[start-1]); start-- {
+					}
+				}
+				body = off + rel + 2
+			} else {
+				if rel = strings.IndexAny(text[off:], "?#"); rel < 0 {
+					break
+				}
+				start, body = off+rel, off+rel+1
+			}
+			end := len(text)
+			if i := strings.IndexAny(text[body:], " \t\r\n\"'<>`"); i >= 0 {
+				end = body + i
+			}
+			if scanURL && start == 0 && end == len(text) {
+				return RedactURL(text, extra)
+			}
+			if seg := text[start:end]; scanURL || strings.Contains(seg, "=") {
+				if rep := RedactURL(seg, extra); rep != seg {
+					b, flushed = appendSpan(b, text, flushed, start, end, rep, "")
+				}
+			}
+			off = end
+		}
+		if flushed > 0 {
+			text = string(append(b, text[flushed:]...))
+		}
+	}
+	return text
 }

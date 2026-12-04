@@ -60,7 +60,7 @@ func TestAdversarialRT02NilStructStaticPath(t *testing.T) {
 	type optIn struct {
 		Filter string `query:"filter,omitzero"`
 	}
-	evalFn, _, err := CompileDirect[*optIn]("/v1/orders", http.MethodGet, BodyTypes{})
+	evalFn, _, err := Compile[*optIn]("/v1/orders", http.MethodGet, BodyTypes{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +78,7 @@ func TestAdversarialRT03HeaderControlChars(t *testing.T) {
 	type hdrIn struct {
 		Val string `header:"X-Custom"`
 	}
-	evalFn, _, err := CompileDirect[hdrIn]("/ping", http.MethodGet, BodyTypes{})
+	evalFn, _, err := Compile[hdrIn]("/ping", http.MethodGet, BodyTypes{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,7 @@ func TestAdversarialRT15NilTextMarshalerPanic(t *testing.T) {
 	type ptrHolder struct {
 		When *time.Time `query:"when"`
 	}
-	pEval, _, err := CompileDirect[ptrHolder]("/t", http.MethodGet, BodyTypes{})
+	pEval, _, err := Compile[ptrHolder]("/t", http.MethodGet, BodyTypes{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +112,7 @@ func TestAdversarialRT15NilTextMarshalerPanic(t *testing.T) {
 		t.Fatalf("expected optional nil *time.Time omitted without panic, got %+v err=%v", dp, err)
 	}
 
-	iEval, _, err := CompileDirect[textInterfaceHolder]("/t", http.MethodGet, BodyTypes{})
+	iEval, _, err := Compile[textInterfaceHolder]("/t", http.MethodGet, BodyTypes{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestAdversarialRT15NilTextMarshalerPanic(t *testing.T) {
 	type optIfaceHolder struct {
 		ID encodingTextMarshalerAlias `query:"id,omitzero"`
 	}
-	oEval, _, err := CompileDirect[optIfaceHolder]("/t", http.MethodGet, BodyTypes{})
+	oEval, _, err := Compile[optIfaceHolder]("/t", http.MethodGet, BodyTypes{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +206,7 @@ func TestAdversarialR2_WIRE04TypedNilTextMarshalerInsideInterface(t *testing.T) 
 	type tmIn struct {
 		T encoding.TextMarshaler `query:"t"`
 	}
-	bindFn, err := Compile[tmIn]("/tm", http.MethodGet, BodyTypes{})
+	bindFn, _, err := Compile[tmIn]("/tm", http.MethodGet, BodyTypes{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +217,7 @@ func TestAdversarialR2_WIRE04TypedNilTextMarshalerInsideInterface(t *testing.T) 
 	type tmOmitIn struct {
 		T encoding.TextMarshaler `query:"t,omitzero"`
 	}
-	omitFn, err := Compile[tmOmitIn]("/tm", http.MethodGet, BodyTypes{})
+	omitFn, _, err := Compile[tmOmitIn]("/tm", http.MethodGet, BodyTypes{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +225,7 @@ func TestAdversarialR2_WIRE04TypedNilTextMarshalerInsideInterface(t *testing.T) 
 		t.Fatalf("expected nil TextMarshaler error for typed nil pointer under omitzero, got %v", err)
 	}
 	bound, err := bindFn(tmIn{T: &wireAdvR2NilPtrText{V: "ok"}})
-	if err != nil || bound.Query.Get("t") != "ok" {
+	if err != nil || bound.Query != "t=ok" {
 		t.Fatalf("expected valid pointer TextMarshaler to bind t=ok, got %+v err=%v", bound, err)
 	}
 }

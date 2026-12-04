@@ -57,13 +57,12 @@ func (d defaultDialer) Dial(ctx context.Context, u string, o DialOptions) (DialR
 	}
 	var nonce [16]byte
 	_, _ = crand.Read(nonce[:])
-	key := base64.StdEncoding.EncodeToString(nonce[:])
-	h := make(http.Header, len(o.Headers)+4)
+	key, h := base64.StdEncoding.EncodeToString(nonce[:]), make(http.Header, len(o.Headers)+4)
 	wire.MergeHeaders(h, o.Headers)
 	req.Host = h.Get("Host")
-	h.Del("Host")
-	h.Del("Sec-WebSocket-Protocol")
-	h.Del("Sec-WebSocket-Extensions")
+	for _, k := range [3]string{"Host", "Sec-WebSocket-Protocol", "Sec-WebSocket-Extensions"} {
+		h.Del(k)
+	}
 	h.Set("Connection", "Upgrade")
 	h.Set("Upgrade", "websocket")
 	h.Set("Sec-WebSocket-Version", "13")
@@ -72,15 +71,10 @@ func (d defaultDialer) Dial(ctx context.Context, u string, o DialOptions) (DialR
 		h.Set("Sec-WebSocket-Protocol", strings.Join(o.Subprotocols, ", "))
 	}
 	req.Header = h
-	cr := d.cr
-	if cr == nil {
-		cr = &wire.ClientRuntime{MaxResponseBytes: 64 << 20, MaxDrainBytes: 4096}
-	}
-	rt := cr.Transport
+	cr := cmp.Or(d.cr, &wire.ClientRuntime{MaxResponseBytes: 64 << 20, MaxDrainBytes: 4096})
+	rt := cmp.Or(cr.Transport, http.DefaultTransport)
 	if o.HTTPClient != nil && o.HTTPClient.Transport != nil {
 		rt = o.HTTPClient.Transport
-	} else if rt == nil {
-		rt = http.DefaultTransport
 	}
 	if t, ok := rt.(*http.Transport); ok {
 		c := t.Clone()
@@ -172,10 +166,7 @@ type rfc6455Conn struct {
 
 var _ Conn = (*rfc6455Conn)(nil)
 
-func (c *rfc6455Conn) setOnPong(fn func([]byte)) {
-	c.onPong = fn
-}
-
+func (c *rfc6455Conn) setOnPong(fn func([]byte)) { c.onPong = fn }
 func (c *rfc6455Conn) interruptIO(ctx context.Context) func() bool {
 	if ctx.Done() == nil {
 		return nil
@@ -205,11 +196,11 @@ func (c *rfc6455Conn) writeControlOrData(ctx context.Context, opcode byte, data 
 	if stop := c.interruptIO(ctx); stop != nil {
 		defer stop()
 	}
-	err := c.writeFrame(opcode, data)
-	if ctx.Err() != nil {
+	if err := c.writeFrame(opcode, data); ctx.Err() != nil {
 		return ctx.Err()
+	} else {
+		return err
 	}
-	return err
 }
 func (c *rfc6455Conn) Write(ctx context.Context, typ MessageType, data []byte) error {
 	if err := ctx.Err(); err != nil {
@@ -220,28 +211,26 @@ func (c *rfc6455Conn) Write(ctx context.Context, typ MessageType, data []byte) e
 	}
 	return c.writeControlOrData(ctx, byte(typ), data)
 }
-
-// Ping sends an RFC 6455 Ping control frame with payload (at most 125 bytes).
 func (c *rfc6455Conn) Ping(ctx context.Context, payload []byte) error {
 	if len(payload) > 125 {
 		return errors.New("ws: ping payload exceeds 125 bytes")
 	}
 	return c.writeControlOrData(ctx, 9, payload)
 }
-func (c *rfc6455Conn) pingNoWatch(payload []byte) error {
-	return c.writeFrame(9, payload)
-}
+func (c *rfc6455Conn) pingNoWatch(payload []byte) error { return c.writeFrame(9, payload) }
 func (c *rfc6455Conn) writeFrame(opcode byte, data []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if c.closed.Load() || c.closing.Load() && opcode != 8 {
 		return io.ErrClosedPipe
 	}
-	n, buf := len(data), c.writeBuf
-	total := 14 + n
+	var (
+		n     = len(data)
+		total = 14 + n
+		buf   = c.writeBuf
+	)
 	if cap(buf) < total {
-		buf = make([]byte, total)
-		if total <= 64<<10 {
+		if buf = make([]byte, total); total <= 64<<10 {
 			c.writeBuf = buf
 		}
 	} else {
@@ -315,9 +304,11 @@ func (c *rfc6455Conn) read(ctx context.Context, watch bool) (typ MessageType, da
 			typ, data, err = 0, nil, ctx.Err()
 		}
 	}()
-	var fragBuf []byte
-	var fragType MessageType
-	var fragCount, emptyOrCtrl, utf8Checked int
+	var (
+		fragBuf                           []byte
+		fragType                          MessageType
+		fragCount, emptyOrCtrl, utf8Check int
+	)
 	for {
 		if c.closed.Load() {
 			return 0, nil, io.ErrClosedPipe
@@ -402,8 +393,7 @@ func (c *rfc6455Conn) read(ctx context.Context, watch bool) (typ MessageType, da
 		}
 		if fragType == MessageText {
 			var ok bool
-			utf8Checked, ok = validUTF8Prefix(fragBuf, utf8Checked, fin)
-			if !ok {
+			if utf8Check, ok = validUTF8Prefix(fragBuf, utf8Check, fin); !ok {
 				return 0, nil, c.fail(StatusInvalidFramePayloadData, "invalid UTF-8")
 			}
 		}
