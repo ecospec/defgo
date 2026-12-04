@@ -173,36 +173,51 @@ func WithSensitiveQueryKeys(keys ...string) Option {
 	return func(c *config) { c.sensitiveQueryKeys = append(c.sensitiveQueryKeys, k...) }
 }
 
+func matchSensitiveToken(tok string, extra []string) bool {
+	return sensitiveExact[tok] || slices.ContainsFunc(extra, func(k string) bool { return strings.EqualFold(tok, k) })
+}
+
 func sensitiveKey(key string, extra []string) bool {
 	if strings.ContainsAny(key, "%+") {
 		if d, err := url.QueryUnescape(key); err == nil {
 			key = d
 		}
 	}
-	low := strings.ToLower(key)
-	if sensitiveExact[low] || slices.ContainsFunc(extra, func(k string) bool { return strings.EqualFold(low, k) }) {
+	if matchSensitiveToken(strings.ToLower(key), extra) {
 		return true
 	}
-	start := -1
+	start, segStart := -1, -1
 	for i := 0; i <= len(key); i++ {
-		split := i == len(key)
+		split, segSplit := i == len(key), i == len(key)
 		if !split {
 			c := key[i]
 			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
 				split = true
+				segSplit = c != '-' && c != '_' && c != '.'
 			} else if start >= 0 && i > start && (key[i-1] >= 'a' && key[i-1] <= 'z' || key[i-1] >= '0' && key[i-1] <= '9') && c >= 'A' && c <= 'Z' {
-				if sensitiveExact[strings.ToLower(key[start:i])] {
+				if matchSensitiveToken(strings.ToLower(key[start:i]), extra) {
 					return true
 				}
 				start = i
 				continue
-			} else if start < 0 {
-				start = i
+			} else {
+				if start < 0 {
+					start = i
+				}
+				if segStart < 0 {
+					segStart = i
+				}
 				continue
 			}
 		}
+		if segSplit && segStart >= 0 {
+			if matchSensitiveToken(strings.ToLower(key[segStart:i]), extra) {
+				return true
+			}
+			segStart = -1
+		}
 		if split && start >= 0 {
-			if sensitiveExact[strings.ToLower(key[start:i])] {
+			if matchSensitiveToken(strings.ToLower(key[start:i]), extra) {
 				return true
 			}
 			start = -1

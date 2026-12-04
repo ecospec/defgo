@@ -156,39 +156,56 @@ var sensitiveKeys = map[string]bool{
 	"credentials": true, "awsaccesskeyid": true, "x-amz-credential": true, "x-goog-credential": true,
 }
 
+func slogTokenMatches(tok string, a, b map[string]struct{}) bool {
+	if sensitiveKeys[tok] {
+		return true
+	}
+	_, inA := a[tok]
+	_, inB := b[tok]
+	return inA || inB
+}
+
 func slogSensitiveKey(key string, a, b map[string]struct{}) bool {
 	if strings.ContainsAny(key, "%+") {
 		if decoded, err := url.QueryUnescape(key); err == nil {
 			key = decoded
 		}
 	}
-	low := strings.ToLower(key)
-	if _, ok := a[low]; ok {
+	if slogTokenMatches(strings.ToLower(key), a, b) {
 		return true
 	}
-	if _, ok := b[low]; ok || sensitiveKeys[low] {
-		return true
-	}
-	start := -1
+	start, segStart := -1, -1
 	for i := 0; i <= len(key); i++ {
-		split := i == len(key)
+		split, segSplit := i == len(key), i == len(key)
 		if !split {
 			c := key[i]
 			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
 				split = true
+				segSplit = c != '-' && c != '_' && c != '.'
 			} else if start >= 0 && i > start && (key[i-1] >= 'a' && key[i-1] <= 'z' || key[i-1] >= '0' && key[i-1] <= '9') && c >= 'A' && c <= 'Z' {
-				if sensitiveKeys[strings.ToLower(key[start:i])] {
+				if slogTokenMatches(strings.ToLower(key[start:i]), a, b) {
 					return true
 				}
 				start = i
 				continue
-			} else if start < 0 {
-				start = i
+			} else {
+				if start < 0 {
+					start = i
+				}
+				if segStart < 0 {
+					segStart = i
+				}
 				continue
 			}
 		}
+		if segSplit && segStart >= 0 {
+			if slogTokenMatches(strings.ToLower(key[segStart:i]), a, b) {
+				return true
+			}
+			segStart = -1
+		}
 		if split && start >= 0 {
-			if sensitiveKeys[strings.ToLower(key[start:i])] {
+			if slogTokenMatches(strings.ToLower(key[start:i]), a, b) {
 				return true
 			}
 			start = -1

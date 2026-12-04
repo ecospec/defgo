@@ -312,8 +312,12 @@ func TestAdversarialR2MW01_SlogBracketColonFragmentRedaction(t *testing.T) {
 		name string
 		mk   func(*slog.Logger) defgo.Middleware
 	}{
-		{"Slog", func(l *slog.Logger) defgo.Middleware { return middleware.Slog(l) }},
-		{"HTTPTrace", func(l *slog.Logger) defgo.Middleware { return middleware.HTTPTrace(l) }},
+		{"Slog", func(l *slog.Logger) defgo.Middleware {
+			return middleware.Slog(l, middleware.WithSlogSensitiveQueryKeys("mycustom", "my-custom"))
+		}},
+		{"HTTPTrace", func(l *slog.Logger) defgo.Middleware {
+			return middleware.HTTPTrace(l, middleware.WithSlogSensitiveQueryKeys("mycustom", "my-custom"))
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf bytes.Buffer
@@ -323,14 +327,14 @@ func TestAdversarialR2MW01_SlogBracketColonFragmentRedaction(t *testing.T) {
 			rt := mw(defgo.RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
 				return nil, &url.Error{
 					Op:  "Get",
-					URL: "https://api.example.com/cb?auth[token]=BRACKET_TOK_R2&user[password]=BRACKET_PWD_R2&client%5Bsecret%5D=PCT_BRACKET_SEC_R2&oauth:key=COLON_KEY_R2#access_token=FRAG_ACC_TOK_R2&id_token=FRAG_ID_TOK_R2",
+					URL: "https://api.example.com/cb?auth[token]=BRACKET_TOK_R2&user[password]=BRACKET_PWD_R2&client%5Bsecret%5D=PCT_BRACKET_SEC_R2&oauth:key=COLON_KEY_R2#/cb?mycustom=SPA_CUST_R2&my-custom=HYPHEN_CUST_R2&token=SPA_TOK_R2#access_token=FRAG_ACC_TOK_R2&id_token=FRAG_ID_TOK_R2",
 					Err: errors.New("upstream /rel#access_token=REL_FRAG_TOK_R2 and https://app.example.com/#/cb?token=SPA_HASH_TOK_R2 and https://h.example/p#https://u:pwFrag@sub.local failed"),
 				}
 			}))
 
 			req := httptest.NewRequest(
 				http.MethodGet,
-				"https://api.example.com/v1?auth[token]=BRACKET_TOK_R2&client%5Bsecret%5D=PCT_BRACKET_SEC_R2#section",
+				"https://api.example.com/v1?auth[token]=BRACKET_TOK_R2&client%5Bsecret%5D=PCT_BRACKET_SEC_R2&filter[mycustom]=BRACKET_CUST_R2&filter_mycustom=UNDERSCORE_CUST_R2#section",
 				nil,
 			)
 			req = req.WithContext(defgo.WithCallInfo(req.Context(), defgo.CallInfo{
@@ -349,6 +353,7 @@ func TestAdversarialR2MW01_SlogBracketColonFragmentRedaction(t *testing.T) {
 				"BRACKET_TOK_R2", "BRACKET_PWD_R2", "PCT_BRACKET_SEC_R2", "COLON_KEY_R2",
 				"FRAG_ACC_TOK_R2", "FRAG_ID_TOK_R2", "REL_FRAG_TOK_R2", "pwFrag",
 				"META_FRAG_TOK_R2", "SPA_HASH_TOK_R2", "META_BRACKET_SEC_R2",
+				"SPA_CUST_R2", "HYPHEN_CUST_R2", "SPA_TOK_R2", "BRACKET_CUST_R2", "UNDERSCORE_CUST_R2",
 			} {
 				if strings.Contains(out, sec) {
 					t.Fatalf("R2-MW-01 (%s): slog leaked %q:\n%s", tc.name, sec, out)
