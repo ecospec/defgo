@@ -492,3 +492,210 @@ func (c *customPingConn) Ping(ctx context.Context, payload []byte) error {
 	c.pings.Add(1)
 	return nil
 }
+
+type blockingPingConn struct {
+	blockingReadConn
+	pings atomic.Int32
+}
+
+func (c *blockingPingConn) Ping(ctx context.Context, payload []byte) error {
+	c.pings.Add(1)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+type scriptedSeqConn struct {
+	msgs     []string
+	idx      int
+	failErr  error
+	pings    atomic.Int32
+	closed   atomic.Bool
+	closeErr error
+}
+
+func (c *scriptedSeqConn) Read(ctx context.Context) (ws.MessageType, []byte, error) {
+	if c.idx < len(c.msgs) {
+		m := c.msgs[c.idx]
+		c.idx++
+		return ws.MessageText, []byte(m), nil
+	}
+	if c.failErr != nil {
+		return 0, nil, c.failErr
+	}
+	<-ctx.Done()
+	return 0, nil, ctx.Err()
+}
+func (c *scriptedSeqConn) Write(context.Context, ws.MessageType, []byte) error { return nil }
+func (c *scriptedSeqConn) Ping(context.Context, []byte) error {
+	c.pings.Add(1)
+	return nil
+}
+func (c *scriptedSeqConn) Close(int, string) error {
+	c.closed.Store(true)
+	return c.closeErr
+}
+func (c *scriptedSeqConn) CloseNow() error {
+	c.closed.Store(true)
+	return nil
+}
+
+func TestAdversarial_R2_WS01_ReconnectRefreshRetriesTransientFailures(t *testing.T) {
+	defgotest.AssertNoGoroutineLeaks(t)
+
+	t.Run("transient 503 after 401 refresh retries and succeeds on fallback", func(t *testing.T) {
+		var tok atomic.Value
+		tok.Store("t1")
+		var dialNum atomic.Int32
+
+		fakeDialer := ws.DialerFunc(func(ctx context.Context, u string, o ws.DialOptions) (ws.DialResponse, error) {
+			switch dialNum.Add(1) {
+			case 1:
+				return ws.DialResponse{Status: http.StatusSwitchingProtocols, Conn: &scriptedSeqConn{msgs: []string{"m1"}, failErr: io.ErrUnexpectedEOF}}, nil
+			case 2:
+				return ws.DialResponse{Status: http.StatusUnauthorized}, &defgo.HTTPError{StatusCode: http.StatusUnauthorized}
+			case 3:
+				if o.Headers.Get("Authorization") != "Bearer t2" {
+					return ws.DialResponse{Status: http.StatusUnauthorized}, &defgo.HTTPError{StatusCode: http.StatusUnauthorized}
+				}
+				return ws.DialResponse{Status: http.StatusServiceUnavailable}, &defgo.HTTPError{StatusCode: http.StatusServiceUnavailable}
+			default:
+				return ws.DialResponse{Status: http.StatusSwitchingProtocols, Conn: &scriptedSeqConn{msgs: []string{"m2"}, failErr: ws.CloseError{Code: ws.StatusNormalClosure}}}, nil
+			}
+		})
+
+		c := defgo.NewClient(
+			defgo.WithEndpoints("https://ws1.example.test", "https://ws2.example.test"),
+			defgo.WithBalancer(balancer.NewRoundRobin()),
+			defgo.WithMiddleware(middleware.RefreshingBearer(
+				middleware.WithTokenReader(func() string { return tok.Load().(string) }),
+				middleware.WithTokenRefresher(func(context.Context, string) (string, error) {
+					tok.Store("t2")
+					return "t2", nil
+				}),
+			)),
+		)
+		sess, err := ws.Define[struct{}, string, string]("/ws").Connect(
+			t.Context(), c, struct{}{},
+			ws.WithDialer(fakeDialer),
+			ws.WithRetry(defgo.RetryOptions{
+				MaxRetries:  4,
+				BaseDelay:   time.Millisecond,
+				MaxDelay:    5 * time.Millisecond,
+				Jitter:      -1,
+				StatusCodes: []int{http.StatusServiceUnavailable},
+			}),
+		)
+		if err != nil {
+			t.Fatalf("unexpected connect error: %v", err)
+		}
+		defer sess.Close()
+
+		var got []string
+		var lastErr error
+		for m, err := range sess.Messages() {
+			if err != nil {
+				lastErr = err
+				break
+			}
+			got = append(got, m)
+		}
+		if lastErr != nil || len(got) != 2 || got[0] != "m1" || got[1] != "m2" || dialNum.Load() != 4 {
+			t.Fatalf("dials=%d msgs=%v err=%v", dialNum.Load(), got, lastErr)
+		}
+	})
+
+	t.Run("repeated 401 with 401 in StatusCodes invokes refresh once per open", func(t *testing.T) {
+		var refreshes, dials atomic.Int32
+		fakeDialer := ws.DialerFunc(func(context.Context, string, ws.DialOptions) (ws.DialResponse, error) {
+			if dials.Add(1) == 1 {
+				return ws.DialResponse{Status: http.StatusSwitchingProtocols, Conn: &immediateEOFConn{}}, nil
+			}
+			return ws.DialResponse{Status: http.StatusUnauthorized}, &defgo.HTTPError{StatusCode: http.StatusUnauthorized}
+		})
+		c := defgo.NewClient(
+			defgo.WithEndpoints("https://ws.example.test"),
+			defgo.WithMiddleware(middleware.RefreshingBearer(
+				middleware.WithTokenReader(func() string { return "t1" }),
+				middleware.WithTokenRefresher(func(context.Context, string) (string, error) {
+					refreshes.Add(1)
+					return "t2", nil
+				}),
+			)),
+		)
+		sess, err := ws.Define[struct{}, string, string]("/ws").Connect(
+			t.Context(), c, struct{}{},
+			ws.WithDialer(fakeDialer),
+			ws.WithRetry(defgo.RetryOptions{MaxRetries: 2, BaseDelay: time.Millisecond, Jitter: -1, StatusCodes: []int{http.StatusUnauthorized}}),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+		var gotErr error
+		for _, err := range sess.Messages() {
+			gotErr = err
+		}
+		if gotErr == nil || refreshes.Load() != 1 {
+			t.Fatalf("err=%v refreshes=%d", gotErr, refreshes.Load())
+		}
+	})
+}
+
+func TestAdversarial_R2_WS02_WithPingKeepaliveCustomPingConn(t *testing.T) {
+	defgotest.AssertNoGoroutineLeaks(t)
+
+	t.Run("healthy custom Ping-capable Conn stays alive past pingTimeout", func(t *testing.T) {
+		conn := &scriptedSeqConn{msgs: []string{"hello"}}
+		c := defgo.NewClient(defgo.WithEndpoints("https://ws.example.test"))
+		ctx, cancel := context.WithTimeout(t.Context(), 80*time.Millisecond)
+		defer cancel()
+		sess, err := ws.Define[struct{}, string, string]("/ws").Connect(
+			ctx, c, struct{}{},
+			ws.WithDialer(ws.DialerFunc(func(context.Context, string, ws.DialOptions) (ws.DialResponse, error) {
+				return ws.DialResponse{Status: http.StatusSwitchingProtocols, Conn: conn}, nil
+			})),
+			ws.WithPingKeepalive(8*time.Millisecond, 15*time.Millisecond),
+		)
+		if err != nil {
+			t.Fatalf("unexpected connect error: %v", err)
+		}
+		defer sess.Close()
+
+		var got []string
+		var msgErr error
+		for m, err := range sess.Messages() {
+			if err != nil {
+				msgErr = err
+				break
+			}
+			got = append(got, m)
+		}
+		if !errors.Is(msgErr, context.DeadlineExceeded) || len(got) != 1 || got[0] != "hello" || conn.pings.Load() < 2 {
+			t.Fatalf("expected DeadlineExceeded after >=2 pings with hello, got pings=%d msgs=%v err=%v", conn.pings.Load(), got, msgErr)
+		}
+	})
+
+	t.Run("hanging custom Ping-capable Conn still trips pingTimeout", func(t *testing.T) {
+		conn := &blockingPingConn{blockingReadConn: blockingReadConn{ch: make(chan struct{})}}
+		c := defgo.NewClient(defgo.WithEndpoints("https://ws.example.test"))
+		sess, err := ws.Define[struct{}, string, string]("/ws").Connect(
+			t.Context(), c, struct{}{},
+			ws.WithDialer(ws.DialerFunc(func(context.Context, string, ws.DialOptions) (ws.DialResponse, error) {
+				return ws.DialResponse{Status: http.StatusSwitchingProtocols, Conn: conn}, nil
+			})),
+			ws.WithPingKeepalive(8*time.Millisecond, 15*time.Millisecond),
+		)
+		if err != nil {
+			t.Fatalf("unexpected connect error: %v", err)
+		}
+		defer sess.Close()
+
+		var msgErr error
+		for _, err := range sess.Messages() {
+			msgErr = err
+		}
+		if msgErr == nil || !strings.Contains(msgErr.Error(), "heartbeat timeout") || conn.pings.Load() != 1 {
+			t.Fatalf("expected heartbeat timeout with 1 ping, got pings=%d err=%v", conn.pings.Load(), msgErr)
+		}
+	})
+}

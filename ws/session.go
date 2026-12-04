@@ -476,10 +476,12 @@ func (s *Session[InMsg, OutMsg]) serve(p *activeConn, cause error) error {
 	var wg sync.WaitGroup
 	hb := &heartbeatState{}
 	var pongHB *heartbeatState
+	hasPongHook := false
 	if s.pingInterval > 0 {
 		pongHB = &heartbeatState{}
 		if ps, ok := p.conn.(interface{ setOnPong(func([]byte)) }); ok {
 			ps.setOnPong(func([]byte) { pongHB.ack() })
+			hasPongHook = true
 		}
 	}
 	wg.Go(func() {
@@ -497,7 +499,15 @@ func (s *Session[InMsg, OutMsg]) serve(p *activeConn, cause error) error {
 		wg.Go(func() {
 			s.runHeartbeatLoop(p, pongHB, s.pingInterval, s.pingTimeout,
 				func() (frame, error) { return frame{}, nil },
-				func(frame) error { return p.ping(p.ctx, nil) },
+				func(frame) error {
+					if err := p.ping(p.ctx, nil); err != nil {
+						return err
+					}
+					if !hasPongHook {
+						pongHB.ack()
+					}
+					return nil
+				},
 			)
 		})
 	}

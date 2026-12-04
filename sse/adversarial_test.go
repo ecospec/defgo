@@ -423,3 +423,104 @@ func TestAdversarial_RT05b_SSERewindAndResolveErrorsAfterPick(t *testing.T) {
 		t.Fatalf("err=%v doneCount=%d", err, pickDoneCount.Load())
 	}
 }
+
+func TestAdversarial_R2_SSE01_RedirectsAndMiddlewareFailurePreservesHealth(t *testing.T) {
+	defgotest.AssertNoGoroutineLeaks(t)
+
+	newOutlierClient := func(ejCount *atomic.Int32, rt http.RoundTripper, mw ...defgo.Middleware) *defgo.Client {
+		b := balancer.NewP2C(&balancer.P2COptions{
+			PendingOnly: true,
+			Outlier: &balancer.OutlierOptions{
+				ConsecutiveFailures: 1,
+				BaseEjectionTime:    time.Second,
+				HalfOpen:            true,
+				IsFailure: func(d balancer.DoneInfo) bool {
+					if d.Code != balancer.PickFaultOK {
+						ejCount.Add(1)
+						return true
+					}
+					return false
+				},
+			},
+		})
+		return defgo.NewClient(
+			defgo.WithEndpoints("https://api.example.test"),
+			defgo.WithTransport(rt),
+			defgo.WithBalancer(b),
+			defgo.WithMiddleware(mw...),
+		)
+	}
+
+	t.Run("Redirects follows target path and preserves endpoint health", func(t *testing.T) {
+		var ejCount, v1Hits, v2Hits atomic.Int32
+		rt := defgo.RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/v1/events":
+				v1Hits.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header:     http.Header{"Location": {"/v2/events"}},
+					Body:       http.NoBody,
+				}, nil
+			case "/v2/events":
+				v2Hits.Add(1)
+				return defgotest.SSEResponse(defgotest.SSEFrame{Data: "redirected"})(r)
+			default:
+				return defgotest.TextResponse(http.StatusNotFound, "not found")(r)
+			}
+		})
+		c := newOutlierClient(&ejCount, rt, middleware.Redirects(nil))
+		evMux := sse.NewEventMux[string]().OnText("message", func(s string) string { return s })
+		stream, err := sse.GET[struct{}, string]("/v1/events", sse.WithEvents(evMux)).Open(t.Context(), c, struct{}{})
+		if err != nil {
+			t.Fatalf("unexpected open error: %v", err)
+		}
+		defer stream.Close()
+		if got := collect(t, stream); len(got) != 1 || got[0] != "redirected" {
+			t.Fatalf("events = %v", got)
+		}
+		if v1Hits.Load() != 1 || v2Hits.Load() != 1 || ejCount.Load() != 0 {
+			t.Fatalf("v1=%d v2=%d ejects=%d", v1Hits.Load(), v2Hits.Load(), ejCount.Load())
+		}
+	})
+
+	t.Run("POST 302 redirect and loop failure preserve health", func(t *testing.T) {
+		var ejCount atomic.Int32
+		rtLoop := defgo.RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Header:     http.Header{"Location": {"/v1/events"}},
+				Body:       http.NoBody,
+			}, nil
+		})
+		cLoop := newOutlierClient(&ejCount, rtLoop, middleware.Redirects(middleware.WithMaxRedirects(2)))
+		evMux := sse.NewEventMux[string]().OnText("message", func(s string) string { return s })
+		type postIn struct {
+			Body string `body:"json"`
+		}
+		if _, err := sse.POST[postIn, string]("/v1/events", sse.WithEvents(evMux)).Open(t.Context(), cLoop, postIn{Body: "x"}); err == nil || ejCount.Load() != 0 {
+			t.Fatalf("expected ErrTooManyRedirects with 0 ejects, got err=%v ejects=%d", err, ejCount.Load())
+		}
+	})
+
+	t.Run("IdP refresh failure after 401 does not eject healthy origin endpoint", func(t *testing.T) {
+		var ejCount atomic.Int32
+		rt := defgo.RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusUnauthorized,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"error":"expired"}`)),
+			}, nil
+		})
+		c := newOutlierClient(&ejCount, rt, middleware.RefreshingBearer(
+			middleware.WithTokenReader(func() string { return "expired" }),
+			middleware.WithTokenRefresher(func(context.Context, string) (string, error) {
+				return "", errors.New("idp down")
+			}),
+		))
+		evMux := sse.NewEventMux[string]().OnText("message", func(s string) string { return s })
+		if _, err := sse.GET[struct{}, string]("/events", sse.WithEvents(evMux)).Open(t.Context(), c, struct{}{}); err == nil || ejCount.Load() != 0 {
+			t.Fatalf("expected error with 0 ejects, got err=%v ejects=%d", err, ejCount.Load())
+		}
+	})
+}

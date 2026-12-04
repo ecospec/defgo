@@ -621,7 +621,7 @@ func (s *Session[InMsg, OutMsg]) attempt(parentCtx context.Context) (physical *a
 	}, nil
 }
 func (s *Session[InMsg, OutMsg]) open(parentCtx context.Context, cause error) (*activeConn, error) {
-	inReconnect := cause != nil
+	inReconnect, refreshed := cause != nil, false
 	for retries := 0; ; {
 		if cause != nil {
 			if err := s.retry(parentCtx, cause, retries); err != nil {
@@ -633,9 +633,12 @@ func (s *Session[InMsg, OutMsg]) open(parentCtx context.Context, cause error) (*
 		if err == nil {
 			return conn, nil
 		}
-		if inReconnect && len(s.cr.Middleware) > 0 {
+		if inReconnect && !refreshed && len(s.cr.Middleware) > 0 {
 			if he, ok := errors.AsType[*defgo.HTTPError](err); ok && (he.StatusCode == http.StatusUnauthorized || he.StatusCode == http.StatusForbidden) {
-				return s.refreshViaMiddleware(parentCtx, he)
+				refreshed = true
+				if conn, err = s.refreshViaMiddleware(parentCtx, he); err == nil {
+					return conn, nil
+				}
 			}
 		}
 		cause = err
@@ -689,6 +692,9 @@ func (s *Session[InMsg, OutMsg]) runMiddlewareDial(
 		if c != nil {
 			_ = c.conn.CloseNow()
 			c.finish(finalErr)
+		}
+		if cached != nil && (c != nil || lastErr == nil) {
+			return nil, terminalError{cause: finalErr}
 		}
 		return nil, finalErr
 	}

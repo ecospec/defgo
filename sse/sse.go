@@ -485,32 +485,45 @@ func (d *dialer) dialOnce(parent context.Context, inReq *http.Request, id string
 	if parent.Err() != nil {
 		return nil, nil, meta, context.Cause(parent)
 	}
-	pick, baseURL, err := d.cr.PickEndpoint(d.meta, inReq.Method, d.relPath, d.attempt)
-	if err != nil {
-		return nil, nil, meta, err
+	var pick balancer.PickResult
+	var targetURL *url.URL
+	isRedirect := wire.IsRedirectHop(parent) && inReq.URL != nil
+	if isRedirect {
+		uCopy := *inReq.URL
+		targetURL = &uCopy
+		pick.Endpoint = uCopy.Scheme + "://" + uCopy.Host
+	} else {
+		pickRes, baseURL, err := d.cr.PickEndpoint(d.meta, inReq.Method, d.relPath, d.attempt)
+		if err != nil {
+			return nil, nil, meta, err
+		}
+		pick = pickRes
+		var reqQuery url.Values
+		if inReq.URL != nil {
+			reqQuery = inReq.URL.Query()
+		}
+		targetURL, err = d.cr.ResolveEndpointURL(baseURL.String(), d.relPath, reqQuery, false)
+		if err != nil {
+			finishPick(pick, balancer.DoneInfo{Attempted: false, Code: balancer.PickFaultOK, Err: err})
+			return nil, nil, meta, err
+		}
 	}
 	meta.Endpoint = pick.Endpoint
-	var reqQuery url.Values
-	if inReq.URL != nil {
-		reqQuery = inReq.URL.Query()
-	}
-	targetURL, err := d.cr.ResolveEndpointURL(baseURL.String(), d.relPath, reqQuery, false)
-	if err != nil {
-		finishPick(pick, balancer.DoneInfo{Attempted: false, Code: balancer.PickFaultOK, Err: err})
-		return nil, nil, meta, err
-	}
 	meta.URL = targetURL.String()
 
 	attemptCtx, attemptCancel := context.WithCancelCause(parent)
 	info, _ := defgo.CallInfoFromContext(parent)
 	info.Endpoint, info.Attempt = pick.Endpoint, d.attempt
 	attemptReq := inReq.Clone(defgo.WithCallInfo(attemptCtx, info))
-	attemptReq.URL, attemptReq.Host = targetURL, ""
+	attemptReq.URL = targetURL
+	if !isRedirect {
+		attemptReq.Host = ""
+	}
 	attemptReq.Header.Set("Accept", "text/event-stream")
 	setLastEventID(attemptReq.Header, id)
 	if inReq.Body != nil && inReq.Body != d.consumedBody {
 		d.consumedBody = inReq.Body
-		if inReq.GetBody == nil {
+		if inReq.GetBody == nil && inReq.Body != http.NoBody {
 			d.replayable = false
 		}
 	} else if inReq.GetBody != nil {
@@ -557,7 +570,9 @@ func (d *dialer) dialOnce(parent context.Context, inReq *http.Request, id string
 
 	normalizeResp(resp)
 	meta.Headers, meta.Status = resp.Header.Clone(), resp.StatusCode
-	if resp.Request != nil && resp.Request.URL != nil {
+	if resp.Request == nil {
+		resp.Request = attemptReq
+	} else if resp.Request.URL != nil {
 		meta.URL = resp.Request.URL.String()
 	}
 	report := balancer.DoneInfo{Attempted: true, Status: meta.Status, Code: wire.ClassifyHTTPStatus(meta.Status), Duration: time.Since(started)}
@@ -567,7 +582,7 @@ func (d *dialer) dialOnce(parent context.Context, inReq *http.Request, id string
 	if parent.Err() != nil {
 		_ = wire.DrainAndClose(resp.Body, d.cr.MaxDrainBytes)
 		attemptCancel(context.Canceled)
-		err = context.Cause(parent)
+		err := context.Cause(parent)
 		report.Attempted, report.Code, report.Err = false, balancer.PickFaultOK, err
 		if pick.Done != nil {
 			pick.Done(report)
@@ -659,7 +674,7 @@ func (d *dialer) reconnectWithMiddleware(ctx context.Context, id string, retries
 	}
 	if finalErr != nil {
 		if outConn != nil {
-			_ = outConn.close(balancer.PickFaultUnreachable, finalErr)
+			_ = outConn.close(wire.ClassifyHTTPStatus(outConn.status), finalErr)
 		}
 		if finalResp != nil && finalResp.Body != nil && (outConn == nil || finalResp.Body != outConn.body) {
 			_ = finalResp.Body.Close()
@@ -807,7 +822,7 @@ func (op *EventStreamOp[In, Event]) Open(ctx context.Context, client *defgo.Clie
 		mu.Lock()
 		prev := conn
 		conn, meta = c, m
-		if dialErr == nil {
+		if dialErr == nil && !wire.IsRedirectHop(req.Context()) {
 			d.baseReq.Header = req.Header.Clone()
 		}
 		mu.Unlock()
@@ -826,11 +841,11 @@ func (op *EventStreamOp[In, Event]) Open(ctx context.Context, client *defgo.Clie
 	m.CorrelationID = cmp.Or(m.CorrelationID, cid)
 
 	if finalErr != nil || finalResp == nil {
-		if finalResp != nil && finalResp.Body != nil {
+		if finalResp != nil && finalResp.Body != nil && (c == nil || finalResp.Body != c.body) {
 			_ = finalResp.Body.Close()
 		}
 		if c != nil {
-			_ = c.close(balancer.PickFaultUnreachable, finalErr)
+			_ = c.close(wire.ClassifyHTTPStatus(c.status), finalErr)
 		}
 		cancel()
 		if o.meta != nil {
