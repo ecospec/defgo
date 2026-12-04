@@ -356,3 +356,92 @@ func TestDocsAndTags(t *testing.T) {
 		}
 	}
 }
+
+func readTestFile(t *testing.T, dir, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func runGeneratedSDKTest(t *testing.T, spec string, strict bool, testCode string) {
+	t.Helper()
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	res, err := generate(t.Context(), genConfig{
+		Inline:           []byte(spec),
+		Output:           dir,
+		Package:          "sdk",
+		StrictRequired:   strict,
+		ErrorStrategy:    "union",
+		Mixed2xxStrategy: "split",
+	})
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	writeTestFile(t, dir, "go.mod", fmt.Sprintf("module example.com/scenario\n\ngo 1.27\n\nrequire github.com/ecospec/defgo v0.0.0\nreplace github.com/ecospec/defgo => %s\n", strconv.Quote(root)))
+	writeTestFile(t, dir, "sdk_scenario_test.go", testCode)
+	cmd := exec.CommandContext(t.Context(), "go", "test", "-race", "-count=1", "./...")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		for _, f := range res.Files {
+			t.Logf("%s:\n%s", f.Name, f.Content)
+		}
+		t.Fatalf("generated SDK test failed: %v\n%s", err, out)
+	}
+}
+
+func runS31E2ECheck(t *testing.T, spec string) {
+	runGeneratedSDKTest(t, spec, true, "package sdk\n"+
+		"import (\n\tjsonv2 \"encoding/json/v2\"\n\t\"strings\"\n\t\"testing\"\n)\n"+
+		"func TestS31AllOfStrictAndAdditional(t *testing.T) {\n"+
+		"\tvar co CreateOrderBody\n"+
+		"\tif err := jsonv2.Unmarshal([]byte(\"{}\"), &co); err == nil || !strings.Contains(err.Error(), \"id\") {\n"+
+		"\t\tt.Fatalf(\"CreateOrderBody missing outer required id succeeded: %v\", err)\n"+
+		"\t}\n"+
+		"\tif err := jsonv2.Unmarshal([]byte(`{\"id\":\"o1\",\"note\":null}`), &co); err != nil || co.OrderBase.ID == nil || *co.OrderBase.ID != \"o1\" {\n"+
+		"\t\tt.Fatalf(\"CreateOrderBody valid unmarshal failed: %+v err=%v\", co, err)\n"+
+		"\t}\n"+
+		"\tvar lo LabeledOrder\n"+
+		"\tif err := jsonv2.Unmarshal([]byte(`{\"env\":\"prod\"}`), &lo); err == nil || !strings.Contains(err.Error(), \"id\") {\n"+
+		"\t\tt.Fatalf(\"LabeledOrder missing required id succeeded: %v\", err)\n"+
+		"\t}\n"+
+		"\tif err := jsonv2.Unmarshal([]byte(`{\"id\":\"o2\",\"env\":\"prod\"}`), &lo); err != nil || lo.OrderBase.ID == nil || *lo.OrderBase.ID != \"o2\" || lo.AdditionalProperties[\"env\"] != \"prod\" {\n"+
+		"\t\tt.Fatalf(\"LabeledOrder unmarshal failed: %+v err=%v\", lo, err)\n"+
+		"\t}\n"+
+		"\traw, err := jsonv2.Marshal(lo)\n"+
+		"\tif err != nil || !strings.Contains(string(raw), `\"env\":\"prod\"`) || !strings.Contains(string(raw), `\"id\":\"o2\"`) {\n"+
+		"\t\tt.Fatalf(\"LabeledOrder marshal failed: %s err=%v\", raw, err)\n"+
+		"\t}\n"+
+		"}\n")
+}
+
+func runS33E2ECheck(t *testing.T, spec string) {
+	runGeneratedSDKTest(t, spec, false, "package sdk\n"+
+		"import (\n\t\"context\"\n\tjsonv2 \"encoding/json/v2\"\n\t\"testing\"\n\t\"github.com/ecospec/defgo/defgotest\"\n)\n"+
+		"func TestS33OneOfAndNonJSONClient(t *testing.T) {\n"+
+		"\tvar ev AnyEvent\n"+
+		"\tif err := jsonv2.Unmarshal([]byte(`{\"name\":\"beta\"}`), &ev); err != nil {\n"+
+		"\t\tt.Fatal(err)\n"+
+		"\t}\n"+
+		"\tif _, ok := ev.Value.(Beta); !ok {\n"+
+		"\t\tt.Fatalf(\"oneOf greedily matched wrong variant: %#v\", ev.Value)\n"+
+		"\t}\n"+
+		"\tc := defgotest.NewClient(defgotest.TextResponse(200, \"healthy\"))\n"+
+		"\ttxt, err := GetHealth.Do(context.Background(), c, struct{}{})\n"+
+		"\tif err != nil || txt != \"healthy\" {\n"+
+		"\t\tt.Fatalf(\"GetHealth failed: %q err=%v\", txt, err)\n"+
+		"\t}\n"+
+		"\tcb := defgotest.NewClient(defgotest.BytesResponse(200, \"application/octet-stream\", []byte{1, 2, 3}))\n"+
+		"\traw, err := GetBlob.Do(context.Background(), cb, struct{}{})\n"+
+		"\tif err != nil || len(raw) != 3 {\n"+
+		"\t\tt.Fatalf(\"GetBlob failed: %v err=%v\", raw, err)\n"+
+		"\t}\n"+
+		"}\n")
+}

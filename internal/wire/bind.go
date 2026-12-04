@@ -397,6 +397,11 @@ func applyStep(s *fieldStep, val string, direct bool, slots []string, hdrOut *ht
 	if s.tag == "cookie" && strings.ContainsFunc(val, unicode.IsControl) {
 		return fmt.Errorf("defgo: control character in cookie %s", s.name)
 	}
+	if s.tag == "header" && strings.ContainsFunc(val, func(r rune) bool {
+		return (r < ' ' && r != '\t') || r == 0x7f
+	}) {
+		return fmt.Errorf("defgo: control character in header %s", s.name)
+	}
 	if *hdrOut == nil {
 		*hdrOut = make(http.Header, 4)
 	}
@@ -429,6 +434,8 @@ func (plan *compiledPlan) eval(base unsafe.Pointer, direct bool) (p Placement, d
 	if base == nil {
 		if plan.nilRequired {
 			err = errors.New("defgo: nil input with non-optional fields")
+		} else if direct {
+			d.Path, d.RawPath = plan.pt.raw, plan.pt.fastStatic
 		}
 		return
 	}
@@ -642,6 +649,10 @@ func encodeParam(ps *paramDesc, ptr unsafe.Pointer, field string, omit bool, emi
 		if !omit || !rv.Elem().IsZero() {
 			if ps.kind == kindText {
 				rv = rv.Elem()
+			}
+			if (rv.Kind() == reflect.Interface || rv.Kind() == reflect.Pointer) && rv.IsNil() {
+				err = errors.New("defgo: nil TextMarshaler")
+				break
 			}
 			var b []byte
 			if b, err = rv.Interface().(encoding.TextMarshaler).MarshalText(); err == nil {

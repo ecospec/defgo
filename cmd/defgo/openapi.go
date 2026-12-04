@@ -189,19 +189,29 @@ func (d *schemaDecl) goTypeSeen(seen map[*schemaDecl]bool) string {
 }
 
 func (f *boundedFS) Open(name string) (fs.File, error) {
-	if !filepath.IsAbs(name) {
-		name = filepath.Join(f.root, name)
+	rootDir := cmp.Or(f.root, ".")
+	rootAbs, _ := filepath.Abs(rootDir)
+	nameAbs := name
+	if !filepath.IsAbs(nameAbs) {
+		nameAbs = filepath.Join(rootAbs, nameAbs)
 	}
-	name = filepath.Clean(name)
+	nameAbs = filepath.Clean(nameAbs)
+	rel, err := filepath.Rel(rootAbs, nameAbs)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return nil, fmt.Errorf("reference escapes root: %s", name)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if c := f.files[name]; c != nil {
+	if c := f.files[nameAbs]; c != nil {
 		cp := *c
 		cp.Reader = bytes.NewReader(c.data)
 		return &cp, nil
 	}
-	file, err := os.Open(name)
+	file, err := os.OpenInRoot(rootAbs, rel)
 	if err != nil {
+		if linfo, lerr := os.Lstat(nameAbs); lerr == nil && !linfo.Mode().IsRegular() {
+			return nil, fmt.Errorf("reference is not a regular file: %s", nameAbs)
+		}
 		return nil, err
 	}
 	defer file.Close()
@@ -210,7 +220,7 @@ func (f *boundedFS) Open(name string) (fs.File, error) {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("reference is not a regular file: %s", name)
+		return nil, fmt.Errorf("reference is not a regular file: %s", nameAbs)
 	}
 	data, err := readBounded(file, f.max, "reference exceeds MaxBytes")
 	if err != nil {
@@ -221,14 +231,14 @@ func (f *boundedFS) Open(name string) (fs.File, error) {
 		return nil, err
 	}
 	cfg := *f.rolodex.GetConfig()
-	cfg.SpecAbsolutePath, cfg.SpecInfo, cfg.Rolodex = name, nil, f.rolodex
+	cfg.SpecAbsolutePath, cfg.SpecInfo, cfg.Rolodex = nameAbs, nil, f.rolodex
 	idx := index.NewSchemaIndex(&node, &cfg)
 	f.rolodex.AddIndex(idx)
-	res := &memoryFile{bytes.NewReader(data), info, data, name, &node, idx}
+	res := &memoryFile{bytes.NewReader(data), info, data, nameAbs, &node, idx}
 	if f.files == nil {
 		f.files = map[string]*memoryFile{}
 	}
-	f.files[name] = res
+	f.files[nameAbs] = res
 	return res, nil
 }
 func (f *boundedFS) GetFiles() map[string]index.RolodexFile     { return nil }
@@ -659,7 +669,7 @@ func (l *lowerer) fillProxy(d *schemaDecl, p *base.SchemaProxy, name, file strin
 		d.Kind, d.GoTypeHint = kindEnum, scalarHint(types, s.Format)
 		l.addEnums(d, s.Enum, d.Name, true)
 	case len(s.AllOf) > 0:
-		d.Kind = kindIntersection
+		d.Kind, d.StrictRequired, d.RequiredKeys = kindIntersection, l.cfg.StrictRequired, slices.Clone(s.Required)
 		for i, m := range s.AllOf {
 			sub, _ := l.lowerProxy(m, fmt.Sprintf("%sPart%d", name, i+1), file)
 			d.Members = append(d.Members, intersectionMember{Schema: sub})
@@ -667,6 +677,11 @@ func (l *lowerer) fillProxy(d *schemaDecl, p *base.SchemaProxy, name, file strin
 		if orderedmap.Len(s.Properties) > 0 {
 			own := l.newDecl(name+"Fields", file, "", d.Pos)
 			l.fillObject(own, s, name+"Fields", file)
+			d.Members = append(d.Members, intersectionMember{Schema: own})
+		} else if s.AdditionalProperties != nil && s.AdditionalProperties.IsA() {
+			own := l.newDecl(name+"Additional", file, "", d.Pos)
+			own.Kind = kindMap
+			own.Element, _ = l.lowerProxy(s.AdditionalProperties.A, name+"AdditionalValue", file)
 			d.Members = append(d.Members, intersectionMember{Schema: own})
 		}
 	case len(members) > 0:
@@ -1046,9 +1061,9 @@ func (l *lowerer) lowerOp(path, method, opID, desc string, tags []string, pos so
 			}
 		}
 	}
-	op, usedProps := &operationDef{Name: name, Group: group, Method: method, PathTemplate: tmpl, Description: desc}, map[string]int{}
+	op, usedProps := &operationDef{Name: name, Group: group, Method: method, PathTemplate: tmpl, Description: desc}, map[string]bool{}
 	if bodyProxy != nil || bodyDirect != nil || bodyMedia != "" {
-		usedProps["Body"] = 1
+		usedProps["Body"] = true
 	}
 	var fields []objectField
 	addField := func(goN, wire, loc, tagN, fdesc string, d *schemaDecl, nullable, req bool) {
@@ -1092,11 +1107,7 @@ func (l *lowerer) lowerOp(path, method, opID, desc string, tags []string, pos so
 			l.warn(CLI_OPENAPI_INVALID, "unsupported parameter location: "+p.in, p.in+" "+p.name, p.pos)
 			continue
 		}
-		prop := goName(p.name)
-		usedProps[prop]++
-		if usedProps[prop] > 1 {
-			prop += fmt.Sprint(usedProps[prop])
-		}
+		prop := uniqueName(usedProps, goName(p.name))
 		var d *schemaDecl
 		var nullable bool
 		if !fb && p.direct != nil {
@@ -1147,6 +1158,7 @@ func (l *lowerer) lowerOp(path, method, opID, desc string, tags []string, pos so
 		op.InputSchema = decl
 	}
 	var okProxies, errProxies []*base.SchemaProxy
+	var hasPlainText, hasOctetStream bool
 	var bodySt, emptySt []string
 	seenSt := map[string]bool{}
 	addU := func(dst *[]*base.SchemaProxy, p *base.SchemaProxy) {
@@ -1166,7 +1178,9 @@ func (l *lowerer) lowerOp(path, method, opID, desc string, tags []string, pos so
 					emptySt = append(emptySt, r.status)
 				}
 			}
-			if r.media == "text/event-stream" {
+			mediaBase, _, _ := strings.Cut(r.media, ";")
+			mediaBase = strings.TrimSpace(strings.ToLower(mediaBase))
+			if mediaBase == "text/event-stream" {
 				px := r.itemProxy
 				if px == nil {
 					px = r.proxy
@@ -1174,6 +1188,10 @@ func (l *lowerer) lowerOp(path, method, opID, desc string, tags []string, pos so
 				op.SSEEvents = l.lowerSSE(px, name, group)
 			} else if jsonMedia(r.media) {
 				addU(&okProxies, r.proxy)
+			} else if mediaBase == "text/plain" {
+				hasPlainText = true
+			} else if mediaBase == "application/octet-stream" {
+				hasOctetStream = true
 			}
 		} else if l.cfg.ErrorStrategy == errorStrategyUnion && (r.status == "default" || strings.HasPrefix(r.status, "4") || strings.HasPrefix(r.status, "5")) && jsonMedia(r.media) {
 			addU(&errProxies, r.proxy)
@@ -1196,6 +1214,13 @@ func (l *lowerer) lowerOp(path, method, opID, desc string, tags []string, pos so
 		return d
 	}
 	op.OutputSchema, op.ErrorSchema = lowerP(okProxies, "Output"), lowerP(errProxies, "Error")
+	if op.OutputSchema == nil && len(op.SSEEvents) == 0 {
+		if hasOctetStream {
+			op.OutputSchema = &schemaDecl{Kind: kindScalar, GoTypeHint: "[]byte"}
+		} else if hasPlainText {
+			op.OutputSchema = &schemaDecl{Kind: kindScalar, GoTypeHint: "string"}
+		}
+	}
 	l.bundle.Operations = append(l.bundle.Operations, op)
 	if len(bodySt) > 0 && len(emptySt) > 0 {
 		op.Mixed2xxNote = "body responses " + strings.Join(bodySt, ", ") + " coexist with empty responses " + strings.Join(emptySt, ", ")
@@ -1233,8 +1258,8 @@ func (l *lowerer) lowerSSE(p *base.SchemaProxy, name, file string) []sseEvent {
 			}
 			events = []string{ev}
 		}
-		if sub.Name = uniqueName(l.names, goName(name+goName(events[0])+"Event")); sub.ComponentName != "" {
-			sub.Name = sub.ComponentName
+		if sub.ComponentName == "" {
+			sub.Name = uniqueName(l.names, goName(name+goName(events[0])+"Event"))
 		}
 		for _, ev := range events {
 			out = append(out, sseEvent{ev, sub})
@@ -1353,9 +1378,28 @@ func kebabName(s, fallback string) string {
 	return fallback
 }
 
+func hasBadPathSegment(path string) bool {
+	if strings.ContainsAny(path, "?#\\") || strings.Contains(path, "://") || strings.Contains(path, "//") ||
+		strings.ContainsFunc(path, func(r rune) bool { return r <= 0x20 || r == 0x7f }) {
+		return true
+	}
+	for seg := range strings.SplitSeq(path, "/") {
+		if unesc, err := url.PathUnescape(seg); err == nil {
+			seg = unesc
+		}
+		if seg == "." || seg == ".." || strings.Contains(seg, "/") || strings.Contains(seg, "\\") {
+			return true
+		}
+	}
+	return false
+}
+
 func convertPath(path string, pos sourcePos) (string, []diagnostic) {
 	fail := func() (string, []diagnostic) {
 		return "", []diagnostic{{CLI_UNSUPPORTED_PATH_TEMPLATE, severityWarning, "unsupported or ambiguous path template", path, pos}}
+	}
+	if hasBadPathSegment(path) {
+		return fail()
 	}
 	var b strings.Builder
 	names := map[string]string{}

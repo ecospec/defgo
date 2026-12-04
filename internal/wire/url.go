@@ -194,25 +194,51 @@ func ParseBaseEndpoint(raw string) (*url.URL, error) {
 	if err != nil {
 		return nil, err
 	}
-	u.Scheme, u.Path, u.RawPath = s, cleanDirPath(u.Path), ""
+	rawPath := ""
+	if u.RawPath != "" {
+		rawPath = cleanDirPath(u.RawPath)
+	}
+	u.Scheme, u.Path, u.RawPath = s, cleanDirPath(u.Path), rawPath
 	return u, nil
+}
+
+func joinFastPath(basePath, relPath string) string {
+	rel := strings.TrimPrefix(relPath, "/")
+	switch {
+	case basePath == "":
+		return "/" + rel
+	case !strings.HasSuffix(basePath, "/"):
+		return basePath + "/" + rel
+	case rel != "":
+		if basePath == "/" && strings.HasPrefix(relPath, "/") {
+			return relPath
+		}
+		return basePath + rel
+	default:
+		return basePath
+	}
 }
 
 func ResolveFast(base *url.URL, prevalidatedRelPath, rawQuery string) *url.URL {
 	u := *base
-	rel := strings.TrimPrefix(prevalidatedRelPath, "/")
-	switch {
-	case u.Path == "":
-		u.Path = "/" + rel
-	case !strings.HasSuffix(u.Path, "/"):
-		u.Path += "/" + rel
-	case rel != "":
-		if u.Path == "/" && strings.HasPrefix(prevalidatedRelPath, "/") {
-			u.Path = prevalidatedRelPath
-		} else {
-			u.Path += rel
-		}
+	if u.RawPath == "" && !strings.Contains(prevalidatedRelPath, "%") {
+		u.Path = joinFastPath(u.Path, prevalidatedRelPath)
+		u.RawQuery = rawQuery
+		return &u
 	}
+	baseRaw := u.RawPath
+	if baseRaw == "" {
+		baseRaw = u.EscapedPath()
+	}
+	unescRel, err := url.PathUnescape(prevalidatedRelPath)
+	if err != nil {
+		u.Path = joinFastPath(u.Path, prevalidatedRelPath)
+		u.RawPath = ""
+		u.RawQuery = rawQuery
+		return &u
+	}
+	u.Path = joinFastPath(u.Path, unescRel)
+	u.RawPath = joinFastPath(baseRaw, prevalidatedRelPath)
 	u.RawQuery = rawQuery
 	return &u
 }
@@ -284,6 +310,9 @@ func resolveURL(base *url.URL, path string, query url.Values, websocket bool) (*
 		return nil, errors.New("defgo: invalid relative path")
 	}
 	dir := url.URL{Scheme: s, Host: base.Host, Path: cleanDirPath(base.Path)}
+	if base.RawPath != "" {
+		dir.RawPath = cleanDirPath(base.RawPath)
+	}
 	res := dir.ResolveReference(rel)
 	if base.Opaque != "" || res.Scheme != s || res.Host != base.Host || res.User != nil ||
 		!strings.HasPrefix(res.Path, dir.Path) || !strings.HasPrefix(res.EscapedPath(), dir.EscapedPath()) ||

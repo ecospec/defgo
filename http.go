@@ -155,14 +155,32 @@ func (r *Request[In, Out]) Meta() map[string]any {
 }
 
 type attemptFinalizer struct {
-	mu                sync.Mutex
-	pick              balancer.PickResult
-	started, finished bool
-	start             time.Time
-	cancel            context.CancelFunc
-	endpoint          string
-	parsedURL         *url.URL
-	attempt           int
+	mu                 sync.Mutex
+	pick               balancer.PickResult
+	finished, pickDone bool
+	start              time.Time
+	cancel             context.CancelFunc
+	endpoint           string
+	parsedURL          *url.URL
+	attempt            int
+}
+
+func (f *attemptFinalizer) finishPick(status int, attempted bool, code balancer.PickFaultCode, cause error) {
+	f.mu.Lock()
+	if f.pickDone {
+		f.mu.Unlock()
+		return
+	}
+	f.pickDone = true
+	pick := f.pick
+	d := balancer.DoneInfo{Attempted: attempted, Code: code, Status: status, Duration: time.Since(f.start), Err: cause}
+	f.mu.Unlock()
+	if pick.End != nil {
+		pick.End(d)
+	}
+	if pick.Done != nil {
+		pick.Done(d)
+	}
 }
 
 func (f *attemptFinalizer) finalize(status int, attempted bool, code balancer.PickFaultCode, cause error) {
@@ -175,13 +193,15 @@ func (f *attemptFinalizer) finalize(status int, attempted bool, code balancer.Pi
 		return
 	}
 	f.finished = true
-	cancel, pick, started := f.cancel, f.pick, f.started
+	alreadyPickDone := f.pickDone
+	f.pickDone = true
+	cancel, pick := f.cancel, f.pick
 	d := balancer.DoneInfo{Attempted: attempted, Code: code, Status: status, Duration: time.Since(f.start), Err: cause}
 	f.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-	if started {
+	if !alreadyPickDone {
 		if pick.End != nil {
 			pick.End(d)
 		}
@@ -304,14 +324,20 @@ func (r *Request[In, Out]) doStreamFast(ctx context.Context, c *Client, targetUR
 	var zero Out
 	var cleanup wire.CleanupClosers
 	defer cleanup.CloseAll()
-	prepared, err := wire.PrepareBodyMode(body, c.jsonOpts, &cleanup, ErrStreamNotSeekable, false)
+	prepared, err := wire.PrepareBodyMode(body, c.jsonOpts, &cleanup, ErrStreamNotSeekable, len(c.attemptMiddleware) > 0)
 	if err != nil {
 		return zero, err
+	}
+	uCopy := *targetURL
+	targetURL = &uCopy
+	hdr := buildHeaders(c.headers, extraHdr, nil, prepared.ContentType)
+	if prepared.First != nil && prepared.First != http.NoBody && len(hdr) > 0 {
+		hdr.Del("Content-Length")
 	}
 	rc := &callCtx{Context: ctx, lci: lazyCallInfo{static: &r.core.static, endpoint: c.singleEndpoint, attempt: 1}}
 	req := (&http.Request{
 		Method: r.core.static.method, URL: targetURL, Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
-		Host: targetURL.Host, Header: buildHeaders(c.headers, extraHdr, nil, prepared.ContentType), Body: prepared.First, ContentLength: prepared.ContentLength,
+		Host: targetURL.Host, Header: hdr, Body: prepared.First, ContentLength: prepared.ContentLength, GetBody: prepared.GetBody,
 	}).WithContext(rc)
 	resp, err := c.attemptRT.RoundTrip(req)
 	if err != nil || resp == nil || ctx.Err() != nil || resp.Header == nil || resp.Body == nil {
@@ -366,19 +392,21 @@ func (r *Request[In, Out]) doFast(ctx context.Context, c *Client, in In) (Out, e
 		if _, isStream := dp.Body.(StreamBody); isStream {
 			return r.doStreamFast(ctx, c, targetURL, dp.Headers, dp.Body)
 		}
-		if prepared, err = wire.PrepareBodyMode(dp.Body, c.jsonOpts, nil, ErrStreamNotSeekable, false); err != nil {
+		if prepared, err = wire.PrepareBodyMode(dp.Body, c.jsonOpts, nil, ErrStreamNotSeekable, len(c.attemptMiddleware) > 0); err != nil {
 			return zero, err
 		}
 	}
-	hdr := c.headers
-	if c.hasHeaders || dp.Headers != nil || prepared.ContentType != "" || len(c.attemptMiddleware) > 0 {
-		hdr = buildHeaders(c.headers, dp.Headers, nil, prepared.ContentType)
+	uCopy := *targetURL
+	targetURL = &uCopy
+	hdr := buildHeaders(c.headers, dp.Headers, nil, prepared.ContentType)
+	if prepared.First != nil && prepared.First != http.NoBody && len(hdr) > 0 {
+		hdr.Del("Content-Length")
 	}
 	rc := &callCtx{Context: ctx, lci: lazyCallInfo{static: &r.core.static, endpoint: c.singleEndpoint, attempt: 1}}
 	var req http.Request
 	req = http.Request{
 		Method: r.core.static.method, URL: targetURL, Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
-		Host: targetURL.Host, Header: hdr, Body: prepared.First, ContentLength: prepared.ContentLength,
+		Host: targetURL.Host, Header: hdr, Body: prepared.First, ContentLength: prepared.ContentLength, GetBody: prepared.GetBody,
 	}
 	resp, err := c.attemptRT.RoundTrip((&req).WithContext(rc))
 	if err != nil || resp == nil || ctx.Err() != nil || resp.Header == nil || resp.Body == nil {
@@ -386,10 +414,17 @@ func (r *Request[In, Out]) doFast(ctx context.Context, c *Client, in In) (Out, e
 			return zero, err
 		}
 	}
-	if r.core.outKind == outStructEmpty && resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.Body == http.NoBody && resp.ContentLength <= 0 {
+	if r.core.outKind == outStructEmpty && resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.Body == http.NoBody && (resp.ContentLength <= 0 || r.core.static.method == http.MethodHead) {
 		return zero, nil
 	}
 	return r.finishResponse(ctx, c, resp, c.singleEndpoint, targetURL, &rc.lci.own, 1, nil, nil, nil)
+}
+
+func effectiveRespLen(method string, contentLength int64) int64 {
+	if method == http.MethodHead {
+		return -1
+	}
+	return contentLength
 }
 
 func (r *Request[In, Out]) finishResponse(ctx context.Context, c *Client, resp *http.Response, endpoint string, targetURL *url.URL, corr *lazyID, attempt int, dlProg func(int64, int64), meta *ResponseMeta, af *attemptFinalizer) (Out, error) {
@@ -397,26 +432,49 @@ func (r *Request[In, Out]) finishResponse(ctx context.Context, c *Client, resp *
 	if resp.Body == nil {
 		resp.Body = http.NoBody
 	}
+	method := r.core.static.method
+	effURL := targetURL
+	if resp.Request != nil {
+		if resp.Request.Method != "" {
+			method = resp.Request.Method
+		}
+		if resp.Request.URL != nil {
+			effURL = resp.Request.URL
+		}
+	}
+	isHead := method == http.MethodHead
+	respLen := effectiveRespLen(method, resp.ContentLength)
 	var urlStr string
 	if meta != nil {
-		if targetURL != nil {
-			urlStr = targetURL.String()
+		if effURL != nil {
+			urlStr = effURL.String()
 		}
 		*meta = ResponseMeta{Status: resp.StatusCode, Headers: resp.Header.Clone(), URL: urlStr, Endpoint: endpoint, Attempt: attempt, CorrelationID: corr.get()}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, err := readResponseBytes(resp.Body, resp.ContentLength, c.effectiveMaxResponseBytes(), dlProg)
+		body, err := readResponseBytes(resp.Body, respLen, c.effectiveMaxResponseBytes(), dlProg)
 		if err != nil {
 			if af != nil {
 				finalizeAfterRead(af, resp.StatusCode, ctx, err)
 			}
+			if urlStr == "" && effURL != nil {
+				urlStr = effURL.String()
+			}
+			if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+				if cause := context.Cause(ctx); cause != nil && !errors.Is(err, cause) {
+					err = errors.Join(cause, err)
+				}
+			}
+			if errors.Is(err, ErrBodyTooLarge) {
+				return zero, errors.Join(err, makeHTTPError(resp, nil, method, urlStr, endpoint, corr.get(), attempt))
+			}
 			return zero, err
 		}
 		af.finalize(resp.StatusCode, true, wire.ClassifyHTTPStatus(resp.StatusCode), nil)
-		if urlStr == "" && targetURL != nil {
-			urlStr = targetURL.String()
+		if urlStr == "" && effURL != nil {
+			urlStr = effURL.String()
 		}
-		return zero, makeHTTPError(resp, body, r.core.static.method, urlStr, endpoint, corr.get(), attempt)
+		return zero, makeHTTPError(resp, body, method, urlStr, endpoint, corr.get(), attempt)
 	}
 	if r.core.outKind == outStream {
 		reader := resp.Body
@@ -428,7 +486,7 @@ func (r *Request[In, Out]) finishResponse(ctx context.Context, c *Client, resp *
 		}
 		return any(StreamBody{Reader: reader, ContentType: headerGet(resp.Header, "Content-Type"), ContentLength: resp.ContentLength}).(Out), nil
 	}
-	if r.core.outKind == outStructEmpty && resp.Body == http.NoBody && resp.ContentLength <= 0 {
+	if r.core.outKind == outStructEmpty && resp.Body == http.NoBody && (resp.ContentLength <= 0 || isHead) {
 		if af != nil {
 			af.finalize(resp.StatusCode, true, wire.ClassifyHTTPStatus(resp.StatusCode), nil)
 		}
@@ -439,11 +497,16 @@ func (r *Request[In, Out]) finishResponse(ctx context.Context, c *Client, resp *
 	if r.core.outKind == outStructEmpty {
 		dst = &struct{}{}
 	}
-	err := c.decodeResponseWith(resp.Body, resp.ContentLength, headerGet(resp.Header, "Content-Type"), dlProg, dst, r.core.outKind, r.core.outCanValidate)
+	err := c.decodeResponseWith(resp.Body, respLen, headerGet(resp.Header, "Content-Type"), dlProg, dst, r.core.outKind, r.core.outCanValidate)
 	if af != nil {
 		finalizeAfterRead(af, resp.StatusCode, ctx, err)
 	}
 	if err != nil {
+		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+			if cause := context.Cause(ctx); cause != nil && !errors.Is(err, cause) {
+				err = errors.Join(cause, err)
+			}
+		}
 		return zero, err
 	}
 	return out, nil
@@ -468,14 +531,14 @@ func handleRetry(parentCtx context.Context, c *Client, policy *wire.RetryPolicy,
 		hdr, status = resp.Header, resp.StatusCode
 	}
 	delay, ra, hasRA, exceedsRA := wire.EvalRetryDelay(policy, retries, status, hdr)
-	if exceedsRA {
+	if exceedsRA && policy.ShouldRetry == nil {
 		return false, nil
 	}
-	shouldRetry := retryable
+	shouldRetry := retryable && !exceedsRA
 	if policy.ShouldRetry != nil {
 		var err error
 		if shouldRetry, err = policy.ShouldRetry(RetryContext{
-			Kind: "http", Attempt: attempt, Cause: rtErr, Retryable: retryable, Method: method,
+			Kind: "http", Attempt: attempt, Cause: rtErr, Retryable: shouldRetry, Method: method,
 			Endpoint: endpoint, Status: status, Headers: hdr.Clone(), RetryAfter: ra, HasRetryAfter: hasRA,
 		}); err != nil {
 			if resp != nil {
@@ -485,14 +548,20 @@ func handleRetry(parentCtx context.Context, c *Client, policy *wire.RetryPolicy,
 			return false, err
 		}
 		shouldRetry = shouldRetry && parentCtx.Err() == nil
+		if shouldRetry && exceedsRA && policy.MaxRetryAfter > 0 && delay > policy.MaxRetryAfter {
+			delay = policy.MaxRetryAfter
+		}
 	}
 	if !shouldRetry {
+		return false, nil
+	}
+	if dl, ok := parentCtx.Deadline(); ok && delay > 0 && time.Until(dl) <= delay {
 		return false, nil
 	}
 	if hasBody && getBody == nil {
 		cause := rtErr
 		if resp != nil {
-			body, _ := readResponseBytes(resp.Body, resp.ContentLength, c.effectiveMaxResponseBytes(), nil)
+			body, _ := readResponseBytes(resp.Body, effectiveRespLen(method, resp.ContentLength), c.effectiveMaxResponseBytes(), nil)
 			cause = makeHTTPError(resp, body, method, targetURL.String(), endpoint, corr.get(), attempt)
 		}
 		af.finalize(status, true, retryCode, cause)
@@ -522,6 +591,7 @@ func (r *Request[In, Out]) runAttempts(
 	getBody func() (io.ReadCloser, error),
 	contentLength int64,
 	inReq *http.Request,
+	origLogURL *url.URL,
 	oneShotUsed *bool,
 	trackResp bool,
 	respCleanup *wire.CleanupClosers,
@@ -529,12 +599,21 @@ func (r *Request[In, Out]) runAttempts(
 	var recordedBudget, firstBodyConsumed bool
 	rawQ := dp.Query
 	if inReq != nil && inReq.URL != nil && inReq.URL.RawQuery != dp.Query {
-		rawQ = inReq.URL.Query().Encode()
+		rawQ = inReq.URL.RawQuery
 	}
-	hasBody := firstBody != nil
+	isRedirect := inReq != nil && wire.IsRedirectHop(inReq.Context())
+	hasBody := firstBody != nil && firstBody != http.NoBody
 	static := &r.core.static
-	if method != r.core.static.method || relPath != r.core.static.path {
-		static = &callStatic{kind: "http", method: method, path: relPath, meta: r.core.static.meta}
+	effPath := relPath
+	pathEdited := false
+	if isRedirect && inReq.URL != nil {
+		effPath = inReq.URL.Path
+	} else if origLogURL != nil && inReq != nil && inReq.URL != nil && (inReq.URL.Path != origLogURL.Path || inReq.URL.RawPath != origLogURL.RawPath) {
+		effPath = inReq.URL.Path
+		pathEdited = true
+	}
+	if method != r.core.static.method || effPath != r.core.static.path {
+		static = &callStatic{kind: "http", method: method, path: effPath, meta: r.core.static.meta}
 	}
 	for retries := 0; ; retries++ {
 		if parentCtx.Err() != nil {
@@ -546,29 +625,59 @@ func (r *Request[In, Out]) runAttempts(
 		attemptNum := retries + 1
 		var pick balancer.PickResult
 		var baseURL *url.URL
-		var err error
-		if c.fastSingle {
-			pick.Endpoint, baseURL = c.singleEndpoint, c.singleBase
-		} else if pick, baseURL, err = c.pickEndpoint(r.core.static.meta, method, relPath, attemptNum); err != nil {
-			return nil, nil, "", nil, 0, err
-		}
 		var targetURL *url.URL
-		if r.core.hasStatic && rawQ == "" {
-			targetURL = r.core.cachedStaticTarget(baseURL)
-		} else if (dp.RawPath || r.core.hasStatic) && rawQ == dp.Query {
-			targetURL = wire.ResolveFast(baseURL, relPath, rawQ)
-		} else if targetURL, err = wire.ResolveRequestURL(baseURL, relPath, nil); err != nil {
+		var err error
+		if isRedirect && inReq.URL != nil {
+			uCopy := *inReq.URL
+			targetURL = &uCopy
+			pick.Endpoint = uCopy.Scheme + "://" + uCopy.Host
+		} else if c.fastSingle {
+			pick.Endpoint, baseURL = c.singleEndpoint, c.singleBase
+		} else if pick, baseURL, err = c.pickEndpoint(r.core.static.meta, method, effPath, attemptNum); err != nil {
 			return nil, nil, "", nil, 0, err
-		} else {
-			targetURL.RawQuery = rawQ
 		}
 		attemptCtx, attemptCancel := parentCtx, context.CancelFunc(nil)
+		var attemptTimer *time.Timer
 		if policy != nil && policy.AttemptTimeout > 0 {
-			attemptCtx, attemptCancel = context.WithTimeout(parentCtx, policy.AttemptTimeout)
+			if r.core.outKind == outStream {
+				var cancelCause context.CancelCauseFunc
+				attemptCtx, cancelCause = context.WithCancelCause(parentCtx)
+				attemptTimer = time.AfterFunc(policy.AttemptTimeout, func() {
+					cancelCause(context.DeadlineExceeded)
+				})
+				attemptCancel = func() {
+					attemptTimer.Stop()
+					cancelCause(context.Canceled)
+				}
+			} else {
+				attemptCtx, attemptCancel = context.WithTimeout(parentCtx, policy.AttemptTimeout)
+			}
 		}
 		var af *attemptFinalizer
 		if attemptCancel != nil || pick.Start != nil || pick.End != nil || pick.Done != nil {
-			af = &attemptFinalizer{pick: pick, start: time.Now(), cancel: attemptCancel, endpoint: pick.Endpoint, parsedURL: targetURL, attempt: attemptNum}
+			af = &attemptFinalizer{pick: pick, start: time.Now(), cancel: attemptCancel, endpoint: pick.Endpoint, attempt: attemptNum}
+		}
+		if targetURL == nil {
+			if pathEdited {
+				uCopy := *baseURL
+				uCopy.Path = inReq.URL.Path
+				uCopy.RawPath = inReq.URL.RawPath
+				uCopy.RawQuery = rawQ
+				targetURL = &uCopy
+			} else if r.core.hasStatic && rawQ == "" {
+				uCopy := *r.core.cachedStaticTarget(baseURL)
+				targetURL = &uCopy
+			} else if (dp.RawPath || r.core.hasStatic) && rawQ == dp.Query {
+				targetURL = wire.ResolveFast(baseURL, relPath, rawQ)
+			} else if targetURL, err = wire.ResolveRequestURL(baseURL, relPath, nil); err != nil {
+				af.finalize(0, false, balancer.PickFaultOK, err)
+				return nil, nil, "", nil, 0, err
+			} else {
+				targetURL.RawQuery = rawQ
+			}
+		}
+		if af != nil {
+			af.parsedURL = targetURL
 		}
 		reqBody := firstBody
 		if !firstBodyConsumed && hasBody {
@@ -591,9 +700,6 @@ func (r *Request[In, Out]) runAttempts(
 			af.finalize(0, false, balancer.PickFaultOK, err)
 			return nil, nil, "", nil, 0, err
 		}
-		if af != nil {
-			af.started = true
-		}
 		cc := &callCtx{
 			Context: attemptCtx,
 			lci:     lazyCallInfo{shared: corr, static: static, endpoint: pick.Endpoint, attempt: attemptNum},
@@ -601,10 +707,10 @@ func (r *Request[In, Out]) runAttempts(
 		var attemptReq *http.Request
 		if inReq != nil {
 			attemptReq = inReq.Clone(cc)
-			attemptReq.URL, attemptReq.Host, attemptReq.Body = targetURL, "", reqBody
+			attemptReq.URL, attemptReq.Body = targetURL, reqBody
 		} else {
 			reqHdr := hdr
-			if len(c.attemptMiddleware) > 0 {
+			if len(c.attemptMiddleware) > 0 || wire.EligibleForRetry(policy, method) {
 				reqHdr = hdr.Clone()
 			}
 			req := http.Request{
@@ -612,6 +718,9 @@ func (r *Request[In, Out]) runAttempts(
 				Header: reqHdr, Body: reqBody, ContentLength: contentLength, GetBody: getBody,
 			}
 			attemptReq = (&req).WithContext(cc)
+		}
+		if reqBody != nil && reqBody != http.NoBody && len(attemptReq.Header) > 0 {
+			attemptReq.Header.Del("Content-Length")
 		}
 		var resp *http.Response
 		var rtErr error
@@ -626,8 +735,14 @@ func (r *Request[In, Out]) runAttempts(
 			}
 			resp, rtErr = chain.RoundTrip(attemptReq)
 		}
+		if attemptTimer != nil && rtErr == nil && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 && attemptCtx.Err() == nil {
+			_ = attemptTimer.Stop()
+		}
 		if rtErr != nil || resp == nil || parentCtx.Err() != nil || (attemptCtx != parentCtx && attemptCtx.Err() != nil) || resp.Header == nil || resp.Body == nil {
 			resp, rtErr = normalizeRoundTrip(parentCtx, attemptCtx, resp, rtErr)
+		}
+		if rtErr == nil && resp != nil && resp.Request == nil {
+			resp.Request = attemptReq
 		}
 		cont, rErr := handleRetry(parentCtx, c, policy, budget, method, hasBody, getBody, targetURL, corr, pick.Endpoint, attemptNum, retries, resp, rtErr, af)
 		if rErr != nil {
@@ -685,34 +800,58 @@ func (r *Request[In, Out]) doSlowMiddleware(
 		Method: r.core.static.method, URL: logURL, Header: hdr,
 		Body: prepared.First, ContentLength: prepared.ContentLength, GetBody: prepared.GetBody,
 	}).WithContext(&callCtx{Context: ctx, lci: lazyCallInfo{shared: corr, static: &r.core.static}})
+	origLogURL := *logURL
 	var oneShotUsed bool
 	var mu sync.Mutex
 	var lastAttempt *attemptFinalizer
+	var lastStatus int
 	var lastEP string
 	var lastURL *url.URL
 	var lastAtt int
+	defer func() {
+		if !transferred {
+			mu.Lock()
+			rem, st := lastAttempt, lastStatus
+			lastAttempt, lastStatus = nil, 0
+			mu.Unlock()
+			if rem != nil {
+				rem.finalize(st, true, wire.ClassifyHTTPStatus(st), nil)
+			}
+		}
+	}()
 	logicalRT := RoundTripperFunc(func(inReq *http.Request) (*http.Response, error) {
+		mu.Lock()
+		prev, prevStatus := lastAttempt, lastStatus
+		lastAttempt, lastStatus = nil, 0
+		mu.Unlock()
+		if prev != nil {
+			prev.finalize(prevStatus, true, wire.ClassifyHTTPStatus(prevStatus), nil)
+		}
 		resp, rAF, rEP, rURL, rAtt, rErr := r.runAttempts(
 			inReq.Context(), c, o, policy, budget, corr, dp, relPath, inReq.Method,
-			nil, inReq.Body, inReq.GetBody, inReq.ContentLength, inReq, &oneShotUsed, true, &respCleanup,
+			nil, inReq.Body, inReq.GetBody, inReq.ContentLength, inReq, &origLogURL, &oneShotUsed, true, &respCleanup,
 		)
 		if rErr != nil {
 			return nil, rErr
 		}
 		mu.Lock()
-		lastAttempt, lastEP, lastURL, lastAtt = rAF, rEP, rURL, rAtt
+		lastAttempt, lastStatus, lastEP, lastURL, lastAtt = rAF, resp.StatusCode, rEP, rURL, rAtt
 		mu.Unlock()
 		return resp, nil
 	})
 	finalResp, finalErr := wire.ApplyMiddlewares(http.RoundTripper(logicalRT), c.middleware).RoundTrip(logicalReq)
 	mu.Lock()
-	af, ep, u, att := lastAttempt, lastEP, lastURL, lastAtt
+	af, st, ep, u, att := lastAttempt, lastStatus, lastEP, lastURL, lastAtt
+	lastAttempt, lastStatus = nil, 0
 	mu.Unlock()
 	if finalErr == nil && finalResp != nil && att == 0 {
 		ep, u, att = "", logURL, 1
 		if finalResp.Request != nil && finalResp.Request.URL != nil {
 			u = finalResp.Request.URL
 		}
+	}
+	if finalErr != nil && af != nil && st > 0 {
+		af.finalize(st, true, wire.ClassifyHTTPStatus(st), finalErr)
 	}
 	out, err := r.finishSlow(ctx, c, o, finalResp, af, ep, u, corr, att, finalErr)
 	if r.core.outKind == outStream && err == nil {
@@ -771,7 +910,7 @@ func (r *Request[In, Out]) doSlow(ctx context.Context, c *Client, in In, opts []
 	var oneShotUsed bool
 	finalResp, af, ep, u, att, finalErr := r.runAttempts(
 		ctx, c, &o, policy, budget, &corr, dp, relPath, r.core.static.method,
-		hdr, prepared.First, prepared.GetBody, prepared.ContentLength, nil, &oneShotUsed, false, nil,
+		hdr, prepared.First, prepared.GetBody, prepared.ContentLength, nil, nil, &oneShotUsed, false, nil,
 	)
 	return r.finishSlow(ctx, c, &o, finalResp, af, ep, u, &corr, att, finalErr)
 }

@@ -187,18 +187,19 @@ func emitSchema(s *source, d *schemaDecl, used map[string]bool) {
 			emitStrictObject(s, d)
 		}
 	case kindIntersection:
+		fields := intersectionFields(d)
 		s.pf("type %s struct {\n", d.Name)
-		for _, m := range d.Members {
-			t := m.Schema.goType()
-			if m.PointerPromoted {
-				t = "*" + t
+		for _, f := range fields {
+			s.mark(f.fieldType)
+			if f.fieldName == "" {
+				s.pf("%s\n", f.fieldType)
+			} else {
+				s.pf("%s %s\n", f.fieldName, f.fieldType)
 			}
-			s.mark(t)
-			s.pf("%s\n", t)
 		}
 		s.buf.WriteString("}\n")
 		if hasJSONMethods(d, map[*schemaDecl]bool{}) {
-			emitIntersection(s, d)
+			emitIntersection(s, d, fields)
 		}
 	case kindUnion, kindDiscriminatedUnion:
 		emitUnion(s, d, used)
@@ -208,6 +209,9 @@ func emitSchema(s *source, d *schemaDecl, used map[string]bool) {
 			typ = "string"
 			if len(d.EnumValues) > 0 && d.EnumValues[0].Num {
 				typ = "int64"
+				if slices.ContainsFunc(d.EnumValues, func(v enumMember) bool { return strings.ContainsAny(string(v.Raw), ".eE") }) {
+					typ = "float64"
+				}
 			}
 		}
 		s.pf("type %s %s\n", d.Name, typ)
@@ -233,18 +237,16 @@ func emitSchema(s *source, d *schemaDecl, used map[string]bool) {
 	}
 }
 
+func requiredBitmask(n int) (string, func(int) string) {
+	if n <= 64 {
+		return "var seen uint64", func(int) string { return "seen" }
+	}
+	return fmt.Sprintf("var seen [%d]uint64", (n+63)/64), func(i int) string { return fmt.Sprintf("seen[%d]", i/64) }
+}
+
 func emitStrictObject(s *source, d *schemaDecl) {
 	s.need["jsontext"], s.need["jsonv2"], s.need["fmt"], s.need["strings"] = true, true, true, true
-	n, seenDecl := len(d.RequiredKeys), "var seen uint64"
-	if n > 64 {
-		seenDecl = fmt.Sprintf("var seen [%d]uint64", (n+63)/64)
-	}
-	mask := func(i int) string {
-		if n <= 64 {
-			return "seen"
-		}
-		return fmt.Sprintf("seen[%d]", i/64)
-	}
+	seenDecl, mask := requiredBitmask(len(d.RequiredKeys))
 	unknown := "if err:=dec.SkipValue();err!=nil{return err}\n"
 	if d.Additional != nil {
 		t := d.Additional.goType()
@@ -270,25 +272,120 @@ func emitStrictObject(s *source, d *schemaDecl) {
 	s.pf("if len(missing)>0{return fmt.Errorf(%q,strings.Join(missing,\", \"))};return nil\n}\n", d.Name+": missing required fields: %s")
 }
 
-func emitIntersection(s *source, d *schemaDecl) {
+type intersectionFieldInfo struct {
+	member    intersectionMember
+	fieldName string
+	fieldType string
+	access    string
+}
+
+func isEmbeddableMember(m intersectionMember) bool {
+	if m.PointerPromoted {
+		return m.Schema.Kind == kindObject || m.Schema.Kind == kindIntersection || m.Schema.Kind == kindEnum
+	}
+	switch m.Schema.Kind {
+	case kindObject, kindIntersection, kindEnum, kindUnion, kindDiscriminatedUnion:
+		return !strings.ContainsAny(m.Schema.goType(), "[]* .")
+	}
+	return false
+}
+
+func intersectionFields(d *schemaDecl) []intersectionFieldInfo {
+	used := map[string]bool{}
+	out := make([]intersectionFieldInfo, 0, len(d.Members))
+	for _, m := range d.Members {
+		baseType := m.Schema.goType()
+		ft := baseType
+		if m.PointerPromoted {
+			ft = "*" + ft
+		}
+		if isEmbeddableMember(m) && !used[baseType] {
+			used[baseType] = true
+			out = append(out, intersectionFieldInfo{member: m, fieldType: ft, access: baseType})
+			continue
+		}
+		baseName := "AdditionalProperties"
+		if m.Schema.Kind != kindMap {
+			baseName = goName(m.Schema.Name)
+		}
+		fn := uniqueName(used, baseName)
+		out = append(out, intersectionFieldInfo{member: m, fieldName: fn, fieldType: ft, access: fn})
+	}
+	return out
+}
+
+func collectMemberWireKeys(d *schemaDecl, out map[string]bool, seen map[*schemaDecl]bool) {
+	if seen[d] {
+		return
+	}
+	seen[d] = true
+	switch d.Kind {
+	case kindObject:
+		for _, f := range d.Fields {
+			out[f.WireName] = true
+		}
+	case kindAlias:
+		collectMemberWireKeys(d.Alias, out, seen)
+	case kindIntersection:
+		for _, m := range d.Members {
+			collectMemberWireKeys(m.Schema, out, seen)
+		}
+	}
+}
+
+func emitStrictRequiredCheck(s *source, declName string, requiredKeys []string) {
+	s.need["bytes"], s.need["strings"] = true, true
+	seenDecl, mask := requiredBitmask(len(requiredKeys))
+	s.pf("%s\nreqDec:=jsontext.NewDecoder(bytes.NewReader(raw))\nif _,err:=reqDec.ReadToken();err!=nil{return err}\nfor reqDec.PeekKind()!=jsontext.KindEndObject{kt,err:=reqDec.ReadToken();if err!=nil{return err}\nswitch kt.String(){\n", seenDecl)
+	for i, key := range requiredKeys {
+		s.pf("case %q:%s|=uint64(1)<<%d\n", key, mask(i), i%64)
+	}
+	s.pf("}\nif err:=reqDec.SkipValue();err!=nil{return err}\n}\nif _,err:=reqDec.ReadToken();err!=nil{return err}\nvar missing []string\n")
+	for i, key := range requiredKeys {
+		s.pf("if %s&(uint64(1)<<%d)==0{missing=append(missing,%q)}\n", mask(i), i%64, key)
+	}
+	s.pf("if len(missing)>0{return fmt.Errorf(%q,strings.Join(missing,\", \"))}\n", declName+": missing required fields: %s")
+}
+
+func emitIntersection(s *source, d *schemaDecl, fields []intersectionFieldInfo) {
 	s.need["jsontext"], s.need["jsonv2"], s.need["fmt"], s.need["bytes"] = true, true, true, true
 	s.pf("func (v *%s) UnmarshalJSONFrom(dec *jsontext.Decoder) error {raw,err:=dec.ReadValue();if err!=nil{return err};if raw.Kind()!=jsontext.KindBeginObject{return fmt.Errorf(%q)}\n", d.Name, d.Name+": expected object")
-	for _, m := range d.Members {
-		name := m.Schema.goType()
-		if m.PointerPromoted {
-			s.pf("if v.%s==nil{v.%s=new(%s)}\n", name, name, name)
+	knownKeys := map[string]bool{}
+	seenKeys := map[*schemaDecl]bool{}
+	for _, f := range fields {
+		if f.member.Schema != nil && f.member.Schema.Kind != kindMap {
+			collectMemberWireKeys(f.member.Schema, knownKeys, seenKeys)
 		}
-		s.pf("if err:=jsonv2.Unmarshal(raw,&v.%s);err!=nil{return err}\n", name)
+	}
+	for _, f := range fields {
+		if f.member.Schema != nil && f.member.Schema.Kind == kindMap && len(knownKeys) > 0 {
+			elemType := f.member.Schema.Element.goType()
+			s.mark(elemType)
+			s.pf("{\nmDec:=jsontext.NewDecoder(bytes.NewReader(raw))\nif _,err:=mDec.ReadToken();err!=nil{return err}\nfor mDec.PeekKind()!=jsontext.KindEndObject{kt,err:=mDec.ReadToken();if err!=nil{return err}\nk:=kt.String()\nswitch k{\n")
+			sortedKnown := slices.Sorted(maps.Keys(knownKeys))
+			for _, wk := range sortedKnown {
+				s.pf("case %q:if err:=mDec.SkipValue();err!=nil{return err}\n", wk)
+			}
+			s.pf("default:var mv %s;if err:=jsonv2.UnmarshalDecode(mDec,&mv);err!=nil{return err}\nif v.%s==nil{v.%s=make(%s)}\nv.%s[k]=mv\n}\n}\nif _,err:=mDec.ReadToken();err!=nil{return err}\n}\n", elemType, f.access, f.access, f.fieldType, f.access)
+			continue
+		}
+		if f.member.PointerPromoted {
+			s.pf("if v.%s==nil{v.%s=new(%s)}\n", f.access, f.access, f.member.Schema.goType())
+		}
+		s.pf("if err:=jsonv2.Unmarshal(raw,&v.%s);err!=nil{return err}\n", f.access)
+	}
+	if d.StrictRequired && len(d.RequiredKeys) > 0 {
+		emitStrictRequiredCheck(s, d.Name, d.RequiredKeys)
 	}
 	s.pf("return nil}\nfunc (v %s) MarshalJSONTo(enc *jsontext.Encoder) error {\nfields:=map[string]jsontext.Value{}\n", d.Name)
-	for _, m := range d.Members {
-		name, cond := m.Schema.goType(), ""
-		if m.PointerPromoted {
-			cond = fmt.Sprintf("if v.%s!=nil", name)
+	for _, f := range fields {
+		cond := ""
+		if f.member.PointerPromoted || (f.member.Schema != nil && f.member.Schema.Kind == kindMap) {
+			cond = fmt.Sprintf("if v.%s!=nil", f.access)
 		}
 		s.pf("%s{\nraw,err:=jsonv2.Marshal(v.%s,jsonv2.Deterministic(true));if err!=nil{return err};dec:=jsontext.NewDecoder(bytes.NewReader(raw));tok,err:=dec.ReadToken();if err!=nil{return err};if tok.Kind()!=jsontext.KindBeginObject{return fmt.Errorf(%q)}\n"+
 			"for dec.PeekKind()!=jsontext.KindEndObject{keyToken,err:=dec.ReadToken();if err!=nil{return err};key:=keyToken.String();value,err:=dec.ReadValue();if err!=nil{return err};if prior,ok:=fields[key];ok&&!bytes.Equal(prior,value){return fmt.Errorf(\"conflicting intersection key %%q\",key)};fields[key]=bytes.Clone(value)};if _,err:=dec.ReadToken();err!=nil{return err}\n}\n",
-			cond, name, d.Name+": intersection member must encode an object")
+			cond, f.access, d.Name+": intersection member must encode an object")
 	}
 	s.buf.WriteString("return jsonv2.MarshalEncode(enc,fields,jsonv2.Deterministic(true))}\n")
 }
@@ -327,6 +424,9 @@ func emitUnion(s *source, d *schemaDecl, used map[string]bool) {
 		return
 	}
 	for _, name := range names {
+		s.pf("{var value %s;if err:=jsonv2.Unmarshal(raw,&value,jsonv2.RejectUnknownMembers(true));err==nil{u.Value=value;return nil}}\n", name)
+	}
+	for _, name := range names {
 		s.pf("{var value %s;if err:=jsonv2.Unmarshal(raw,&value);err==nil{u.Value=value;return nil}}\n", name)
 	}
 	s.pf("return fmt.Errorf(%q)\n}\n", d.Name+": no union variant matched")
@@ -348,7 +448,9 @@ func hasJSONMethods(d *schemaDecl, seen map[*schemaDecl]bool) bool {
 	case kindAlias:
 		return d.Alias != nil && hasJSONMethods(d.Alias, seen)
 	case kindIntersection:
-		return len(d.Members) > 1 || slices.ContainsFunc(d.Members, func(m intersectionMember) bool { return hasJSONMethods(m.Schema, seen) })
+		return (d.StrictRequired && len(d.RequiredKeys) > 0) || len(d.Members) > 1 || slices.ContainsFunc(d.Members, func(m intersectionMember) bool {
+			return !isEmbeddableMember(m) || hasJSONMethods(m.Schema, seen)
+		})
 	}
 	return false
 }

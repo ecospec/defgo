@@ -117,9 +117,11 @@ func ConcurrencyLimit(maxConcurrent, maxQueued int, opts ...BulkheadOption) defg
 				return nil, err
 			}
 			key, s := "", &single
-			mu.Lock()
 			if keyFn != nil {
 				key = keyFn(req)
+			}
+			mu.Lock()
+			if keyFn != nil {
 				if s = states[key]; s == nil {
 					s = &bulkheadState{}
 					states[key] = s
@@ -190,6 +192,8 @@ func WithShouldRefresh(fn func(*http.Response) bool) RefreshingBearerOption {
 
 type tokenFlight struct {
 	done         chan struct{}
+	cancel       context.CancelFunc
+	waiters      int
 	stale, token string
 	err          error
 }
@@ -205,6 +209,9 @@ func RefreshingBearer(opts ...RefreshingBearerOption) defgo.Middleware {
 	var flight *tokenFlight
 	refresh := func(ctx context.Context, stale string, seen *tokenFlight) (string, error) {
 		for {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
 			mu.Lock()
 			if tok := o.read(); tok != stale {
 				mu.Unlock()
@@ -220,25 +227,40 @@ func RefreshingBearer(opts ...RefreshingBearerOption) defgo.Middleware {
 				default:
 				}
 			}
+			var refreshCtx context.Context
 			if f == nil {
-				f, owner = &tokenFlight{done: make(chan struct{}), stale: stale}, true
+				var cancel context.CancelFunc
+				refreshCtx, cancel = context.WithCancel(context.WithoutCancel(ctx))
+				f, owner = &tokenFlight{done: make(chan struct{}), cancel: cancel, waiters: 1, stale: stale}, true
 				flight = f
+			} else {
+				f.waiters++
 			}
 			mu.Unlock()
 			if owner {
-				func() {
+				go func() {
 					defer func() {
 						if p := recover(); p != nil {
 							f.err = fmt.Errorf("refresh callback panicked: %v", p)
 						}
+						f.cancel()
 						close(f.done)
 					}()
-					f.token, f.err = o.refresh(ctx, stale)
+					f.token, f.err = o.refresh(refreshCtx, stale)
 				}()
-				return f.token, f.err
 			}
 			select {
 			case <-ctx.Done():
+				mu.Lock()
+				f.waiters--
+				abandoned := f.waiters == 0
+				if abandoned && flight == f {
+					flight = nil
+				}
+				mu.Unlock()
+				if abandoned {
+					f.cancel()
+				}
 				return "", ctx.Err()
 			case <-f.done:
 				if f.stale == stale {
@@ -258,7 +280,7 @@ func RefreshingBearer(opts ...RefreshingBearerOption) defgo.Middleware {
 			mu.Unlock()
 			used := o.read()
 			resp, err := next.RoundTrip(cloneSetHeader(req, o.header, "Bearer "+used))
-			if err != nil || !o.shouldRefresh(resp) || (req.Body != nil && req.GetBody == nil) {
+			if err != nil || !o.shouldRefresh(resp) || (req.Body != nil && req.Body != http.NoBody && req.GetBody == nil) {
 				return resp, err
 			}
 			if resp != nil && resp.Body != nil {

@@ -42,7 +42,8 @@ var (
 	sensitiveExact  = map[string]bool{
 		"token": true, "bearer": true, "jwt": true, "key": true, "apikey": true, "secret": true,
 		"password": true, "passwd": true, "pwd": true, "pass": true, "auth": true, "authorization": true,
-		"sig": true, "signature": true, "awsaccesskeyid": true, "x-amz-credential": true, "x-goog-credential": true,
+		"sig": true, "signature": true, "cookie": true, "set-cookie": true, "credential": true,
+		"credentials": true, "awsaccesskeyid": true, "x-amz-credential": true, "x-goog-credential": true,
 	}
 	sensitiveSuffix = map[string]bool{"token": true, "secret": true, "key": true, "sig": true, "signature": true}
 )
@@ -178,11 +179,36 @@ func sensitiveKey(key string, extra []string) bool {
 			key = d
 		}
 	}
-	key = strings.ToLower(key)
-	if i := strings.LastIndexAny(key, "_-"); sensitiveExact[key] || (i >= 0 && sensitiveSuffix[key[i+1:]]) {
+	low := strings.ToLower(key)
+	if sensitiveExact[low] || slices.ContainsFunc(extra, func(k string) bool { return strings.EqualFold(low, k) }) {
 		return true
 	}
-	return slices.ContainsFunc(extra, func(k string) bool { return strings.EqualFold(key, k) })
+	start := -1
+	for i := 0; i <= len(key); i++ {
+		split := i == len(key)
+		if !split {
+			c := key[i]
+			if c == '_' || c == '-' || c == '.' || c == '/' || c == ' ' {
+				split = true
+			} else if start >= 0 && i > start && (key[i-1] >= 'a' && key[i-1] <= 'z' || key[i-1] >= '0' && key[i-1] <= '9') && c >= 'A' && c <= 'Z' {
+				if sensitiveExact[strings.ToLower(key[start:i])] {
+					return true
+				}
+				start = i
+				continue
+			} else if start < 0 {
+				start = i
+				continue
+			}
+		}
+		if split && start >= 0 {
+			if sensitiveExact[strings.ToLower(key[start:i])] {
+				return true
+			}
+			start = -1
+		}
+	}
+	return false
 }
 
 func redactQuery(raw string, extra []string) string {
@@ -192,15 +218,24 @@ func redactQuery(raw string, extra []string) string {
 		if i := strings.IndexAny(rest, "&;"); i >= 0 {
 			end = i
 		}
-		if k, _, _ := strings.Cut(rest[:end], "="); sensitiveKey(k, extra) {
+		part := rest[:end]
+		k, val, hasEq := strings.Cut(part, "=")
+		repPart := part
+		if sensitiveKey(k, extra) {
+			repPart = k + "=" + redactedValue
+		} else if hasEq && val != "" {
+			if repVal := redactParamValue(val, extra...); repVal != val {
+				repPart = k + "=" + repVal
+			}
+		}
+		if repPart != part {
 			if out.Len() == 0 {
 				out.Grow(len(raw))
 				out.WriteString(raw[:len(raw)-len(rest)])
 			}
-			out.WriteString(k)
-			out.WriteString("=" + redactedValue)
+			out.WriteString(repPart)
 		} else if out.Len() > 0 {
-			out.WriteString(rest[:end])
+			out.WriteString(part)
 		}
 		if end == len(rest) {
 			break
@@ -211,6 +246,98 @@ func redactQuery(raw string, extra []string) string {
 		rest = rest[end+1:]
 	}
 	return cmp.Or(out.String(), raw)
+}
+
+func redactParamValue(val string, extra ...string) string {
+	if rep := redactText(val, extra...); rep != val {
+		return rep
+	}
+	if strings.Contains(val, "%") {
+		if unesc, err := url.QueryUnescape(val); err == nil && unesc != val {
+			if rep := redactText(unesc, extra...); rep != unesc {
+				return url.QueryEscape(rep)
+			}
+		}
+	}
+	return val
+}
+
+func isSchemeChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '.' || c == '-'
+}
+
+func redactBareQueries(text string, extra ...string) string {
+	if strings.IndexByte(text, '?') < 0 || strings.IndexByte(text, '=') < 0 {
+		return text
+	}
+	var out strings.Builder
+	flushed, off := 0, 0
+	for off < len(text) {
+		rel := strings.IndexByte(text[off:], '?')
+		if rel < 0 {
+			break
+		}
+		qStart := off + rel
+		end := len(text)
+		if i := strings.IndexAny(text[qStart+1:], " \t\r\n\"'<>`#"); i >= 0 {
+			end = qStart + 1 + i
+		}
+		seg := text[qStart:end]
+		if strings.Contains(seg, "=") {
+			if rep := redactURL(seg, extra...); rep != seg {
+				if out.Len() == 0 {
+					out.Grow(len(text))
+				}
+				out.WriteString(text[flushed:qStart])
+				out.WriteString(rep)
+				flushed = end
+			}
+		}
+		off = end
+	}
+	if flushed == 0 {
+		return text
+	}
+	out.WriteString(text[flushed:])
+	return out.String()
+}
+
+func redactText(text string, extra ...string) string {
+	if strings.Contains(text, "//") && (strings.IndexByte(text, '@') >= 0 || strings.IndexByte(text, '?') >= 0) {
+		var out strings.Builder
+		flushed, off := 0, 0
+		for {
+			rel := strings.Index(text[off:], "//")
+			if rel < 0 {
+				break
+			}
+			start, end := off+rel, len(text)
+			if start > off && text[start-1] == ':' {
+				for start--; start > off && isSchemeChar(text[start-1]); start-- {
+				}
+			}
+			if i := strings.IndexAny(text[off+rel+2:], " \t\r\n\"'<>`"); i >= 0 {
+				end = off + rel + 2 + i
+			}
+			if start == 0 && end == len(text) {
+				return redactURL(text, extra...)
+			}
+			if rep := redactURL(text[start:end], extra...); rep != text[start:end] {
+				if out.Len() == 0 {
+					out.Grow(len(text))
+				}
+				out.WriteString(text[flushed:start])
+				out.WriteString(rep)
+				flushed = end
+			}
+			off = end
+		}
+		if flushed > 0 {
+			out.WriteString(text[flushed:])
+			return redactBareQueries(out.String(), extra...)
+		}
+	}
+	return redactBareQueries(text, extra...)
 }
 
 func redactURL(rawURL string, extra ...string) string {
@@ -405,10 +532,24 @@ func metaValue(value any) attribute.Value {
 	return attribute.StringValue(fmt.Sprint(value))
 }
 
-func metaAttributes(meta map[string]any, correlation string) []attribute.KeyValue {
+func metaAttributes(meta map[string]any, correlation string, sensitive ...string) []attribute.KeyValue {
 	var attrs []attribute.KeyValue
 	for key, value := range meta {
+		if sensitiveKey(key, sensitive) {
+			attrs = append(attrs, attribute.KeyValue{Key: attribute.Key("defgo.meta." + key), Value: attribute.StringValue(redactedValue)})
+			continue
+		}
 		if v := metaValue(value); v.Type() != attribute.INVALID {
+			switch v.Type() {
+			case attribute.STRING:
+				v = attribute.StringValue(redactText(v.AsString(), sensitive...))
+			case attribute.STRINGSLICE:
+				items := v.AsStringSlice()
+				for idx := range items {
+					items[idx] = redactText(items[idx], sensitive...)
+				}
+				v = attribute.StringSliceValue(items)
+			}
 			attrs = append(attrs, attribute.KeyValue{Key: attribute.Key("defgo.meta." + key), Value: v})
 		}
 	}
@@ -419,7 +560,17 @@ func metaAttributes(meta map[string]any, correlation string) []attribute.KeyValu
 }
 
 func isCallerCancellation(ctx context.Context, err error) bool {
-	return errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(ctx.Err(), context.DeadlineExceeded)
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		cause := context.Cause(ctx)
+		return cause != nil && errors.Is(err, cause)
+	}
+	return false
 }
 
 func errorType(err error) string {
@@ -440,7 +591,7 @@ func errorType(err error) string {
 func (i *instrumentation) exceptionAttributes(err error) []attribute.KeyValue {
 	attrs := []attribute.KeyValue{attribute.String("exception.type", fmt.Sprintf("%T", err))}
 	if i.includeErr {
-		attrs = append(attrs, attribute.String("exception.message", err.Error()), attribute.String("exception.stacktrace", string(debug.Stack())))
+		attrs = append(attrs, attribute.String("exception.message", redactText(err.Error(), i.sensitiveQueryKeys...)), attribute.String("exception.stacktrace", string(debug.Stack())))
 	}
 	return attrs
 }
@@ -475,7 +626,7 @@ func (i *instrumentation) fail(ctx context.Context, span trace.Span, err error, 
 		span.AddEvent(transport + ".aborted")
 		return ""
 	}
-	typ := i.setSpanError(span, errorType(err), err.Error())
+	typ := i.setSpanError(span, errorType(err), redactText(err.Error(), i.sensitiveQueryKeys...))
 	if attempt {
 		span.AddEvent("exception", trace.WithAttributes(i.exceptionAttributes(err)...))
 		if transport != "http" {
@@ -508,7 +659,7 @@ func (i *instrumentation) middleware(next http.RoundTripper) http.RoundTripper {
 			return next.RoundTrip(req)
 		}
 		opID, name := operationID(info.Meta), operationName(info)
-		attrs := append(metaAttributes(info.Meta, info.CorrelationID), attribute.String("defgo.operation.name", name))
+		attrs := append(metaAttributes(info.Meta, info.CorrelationID, i.sensitiveQueryKeys...), attribute.String("defgo.operation.name", name))
 		if opID != "" {
 			attrs = append(attrs, attribute.String("defgo.operation.id", opID))
 		}
@@ -541,7 +692,7 @@ func (i *instrumentation) startAttempt(ctx context.Context, name, method string,
 	if !trace.SpanContextFromContext(ctx).IsValid() {
 		ctx = i.propagator.Extract(ctx, propagation.HeaderCarrier(headers))
 	}
-	attrs := append(target.attributes(), metaAttributes(meta, correlation)...)
+	attrs := append(target.attributes(), metaAttributes(meta, correlation, i.sensitiveQueryKeys...)...)
 	normalized := normalizedMethod(method)
 	attrs = append(attrs, attribute.String("http.request.method", normalized))
 	if method != normalized {

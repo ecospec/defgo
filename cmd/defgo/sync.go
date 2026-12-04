@@ -14,6 +14,7 @@ var (
 	lstatFile  = os.Lstat
 	readDir    = os.ReadDir
 	removeFile = os.Remove
+	renameFile = os.Rename
 	writeTemp  = func(f *os.File, data []byte) (int, error) { return f.Write(data) }
 )
 
@@ -121,14 +122,47 @@ func syncFiles(outDir string, files []generatedFile, mode string, check bool) (*
 			return r, err
 		}
 	}
+	type stagedFile struct {
+		name string
+		tmp  string
+	}
+	staged := make([]stagedFile, 0, len(writes))
+	defer func() {
+		for _, sf := range staged {
+			_ = os.Remove(sf.tmp)
+		}
+	}()
 	for _, name := range writes {
-		if err := writeAtomic(outDir, name, desired[name]); err != nil {
+		tmp, err := stageTemp(outDir, desired[name])
+		if err != nil {
 			return r, err
 		}
-		r.Written = append(r.Written, name)
+		staged = append(staged, stagedFile{name: name, tmp: tmp})
+	}
+	rollback := func(doneWrites []string, doneDeletes []string) {
+		for _, name := range slices.Backward(doneDeletes) {
+
+			_ = writeAtomic(outDir, name, existing[name])
+		}
+		for _, name := range slices.Backward(doneWrites) {
+
+			if old, ok := existing[name]; ok {
+				_ = writeAtomic(outDir, name, old)
+			} else {
+				_ = removeFile(filepath.Join(outDir, name))
+			}
+		}
+	}
+	for _, sf := range staged {
+		if err := renameFile(sf.tmp, filepath.Join(outDir, sf.name)); err != nil {
+			rollback(r.Written, r.Deleted)
+			return r, err
+		}
+		r.Written = append(r.Written, sf.name)
 	}
 	for _, name := range deletes {
 		if err := removeFile(filepath.Join(outDir, name)); err != nil {
+			rollback(r.Written, r.Deleted)
 			return r, err
 		}
 		r.Deleted = append(r.Deleted, name)
@@ -136,12 +170,12 @@ func syncFiles(outDir string, files []generatedFile, mode string, check bool) (*
 	return r, nil
 }
 
-func writeAtomic(dir, name string, data []byte) error {
+func stageTemp(dir string, data []byte) (string, error) {
 	f, err := os.CreateTemp(dir, ".defgo-*")
 	if err != nil {
-		return err
+		return "", err
 	}
-	defer os.Remove(f.Name())
+	tmp := f.Name()
 	if err = f.Chmod(0644); err == nil {
 		_, err = writeTemp(f, data)
 	}
@@ -149,7 +183,17 @@ func writeAtomic(dir, name string, data []byte) error {
 		err = cerr
 	}
 	if err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	return tmp, nil
+}
+
+func writeAtomic(dir, name string, data []byte) error {
+	tmp, err := stageTemp(dir, data)
+	if err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), filepath.Join(dir, name))
+	defer os.Remove(tmp)
+	return renameFile(tmp, filepath.Join(dir, name))
 }

@@ -75,12 +75,17 @@ func makeSlog(logger *slog.Logger, opts []SlogOption, traceAttempt bool) defgo.M
 			}
 			start, callReq := time.Now(), req
 			var trace *slogTrace
+			okCompleted := false
 			if traceAttempt {
 				trace = slogTracePool.Get().(*slogTrace)
-				defer releaseSlogTrace(trace)
-				callReq = req.Clone(httptrace.WithClientTrace(ctx, &trace.ct))
+				defer releaseSlogTrace(trace, &okCompleted)
+				ct := trace.baseCT
+				callReq = req.Clone(httptrace.WithClientTrace(ctx, &ct))
 			}
 			resp, err := next.RoundTrip(callReq)
+			if err == nil && ctx.Err() == nil {
+				okCompleted = true
+			}
 			dur, level, enabled := time.Since(start), o.level, okEnabled
 			if err != nil {
 				level = o.errorLevel
@@ -144,7 +149,12 @@ func makeSlog(logger *slog.Logger, opts []SlogOption, traceAttempt bool) defgo.M
 	}
 }
 
-var sensitiveKeys = map[string]bool{"token": true, "bearer": true, "jwt": true, "key": true, "apikey": true, "secret": true, "password": true, "passwd": true, "pwd": true, "pass": true, "auth": true, "authorization": true, "sig": true, "signature": true, "cookie": true, "set-cookie": true, "awsaccesskeyid": true, "x-amz-credential": true, "x-goog-credential": true}
+var sensitiveKeys = map[string]bool{
+	"token": true, "bearer": true, "jwt": true, "key": true, "apikey": true, "secret": true,
+	"password": true, "passwd": true, "pwd": true, "pass": true, "auth": true, "authorization": true,
+	"sig": true, "signature": true, "cookie": true, "set-cookie": true, "credential": true,
+	"credentials": true, "awsaccesskeyid": true, "x-amz-credential": true, "x-goog-credential": true,
+}
 
 func slogSensitiveKey(key string, a, b map[string]struct{}) bool {
 	if strings.ContainsAny(key, "%+") {
@@ -152,17 +162,36 @@ func slogSensitiveKey(key string, a, b map[string]struct{}) bool {
 			key = decoded
 		}
 	}
-	key = strings.ToLower(key)
-	if _, ok := a[key]; ok {
+	low := strings.ToLower(key)
+	if _, ok := a[low]; ok {
 		return true
 	}
-	if _, ok := b[key]; ok || sensitiveKeys[key] {
+	if _, ok := b[low]; ok || sensitiveKeys[low] {
 		return true
 	}
-	if i := strings.LastIndexAny(key, "_-"); i >= 0 {
-		switch key[i+1:] {
-		case "token", "secret", "key", "sig", "signature", "auth", "password":
-			return true
+	start := -1
+	for i := 0; i <= len(key); i++ {
+		split := i == len(key)
+		if !split {
+			c := key[i]
+			if c == '_' || c == '-' || c == '.' || c == '/' || c == ' ' {
+				split = true
+			} else if start >= 0 && i > start && (key[i-1] >= 'a' && key[i-1] <= 'z' || key[i-1] >= '0' && key[i-1] <= '9') && c >= 'A' && c <= 'Z' {
+				if sensitiveKeys[strings.ToLower(key[start:i])] {
+					return true
+				}
+				start = i
+				continue
+			} else if start < 0 {
+				start = i
+				continue
+			}
+		}
+		if split && start >= 0 {
+			if sensitiveKeys[strings.ToLower(key[start:i])] {
+				return true
+			}
+			start = -1
 		}
 	}
 	return false
@@ -208,10 +237,12 @@ func (o slogOptions) redactURL(raw string) string {
 				end = i + sep
 			}
 			part := raw[i:end]
-			if key, _, _ := strings.Cut(part, "="); slogSensitiveKey(key, o.queryKeys, nil) {
+			if key, val, hasEq := strings.Cut(part, "="); slogSensitiveKey(key, o.queryKeys, nil) {
 				b, flushed = appendSpan(b, raw, flushed, i, end, key, "=REDACTED")
-			} else if rep := o.redactText(part); rep != part {
-				b, flushed = appendSpan(b, raw, flushed, i, end, rep, "")
+			} else if hasEq && val != "" {
+				if rep := o.redactParamValue(val); rep != val {
+					b, flushed = appendSpan(b, raw, flushed, i+len(key)+1, end, rep, "")
+				}
 			}
 			i = end + 1
 		}
@@ -225,31 +256,42 @@ func (o slogOptions) redactURL(raw string) string {
 func isSchemeChar(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '.' || c == '-'
 }
-func (o slogOptions) redactText(text string) string {
-	if !strings.Contains(text, "//") || (strings.IndexByte(text, '@') < 0 && strings.IndexByte(text, '?') < 0) {
+func (o slogOptions) redactParamValue(val string) string {
+	if rep := o.redactText(val); rep != val {
+		return rep
+	}
+	if strings.Contains(val, "%") {
+		if unesc, err := url.QueryUnescape(val); err == nil && unesc != val {
+			if rep := o.redactText(unesc); rep != unesc {
+				return url.QueryEscape(rep)
+			}
+		}
+	}
+	return val
+}
+
+func (o slogOptions) redactBareQueries(text string) string {
+	if strings.IndexByte(text, '?') < 0 || strings.IndexByte(text, '=') < 0 {
 		return text
 	}
 	var stack [256]byte
 	b := stack[:0]
 	flushed, off := 0, 0
-	for {
-		rel := strings.Index(text[off:], "//")
+	for off < len(text) {
+		rel := strings.IndexByte(text[off:], '?')
 		if rel < 0 {
 			break
 		}
-		start, end := off+rel, len(text)
-		if start > off && text[start-1] == ':' {
-			for start--; start > off && isSchemeChar(text[start-1]); start-- {
+		qStart := off + rel
+		end := len(text)
+		if i := strings.IndexAny(text[qStart+1:], " \t\r\n\"'<>`#"); i >= 0 {
+			end = qStart + 1 + i
+		}
+		seg := text[qStart:end]
+		if strings.Contains(seg, "=") {
+			if rep := o.redactURL(seg); rep != seg {
+				b, flushed = appendSpan(b, text, flushed, qStart, end, rep, "")
 			}
-		}
-		if i := strings.IndexAny(text[off+rel+2:], " \t\r\n\"'<>`"); i >= 0 {
-			end = off + rel + 2 + i
-		}
-		if start == 0 && end == len(text) {
-			return o.redactURL(text)
-		}
-		if rep := o.redactURL(text[start:end]); rep != text[start:end] {
-			b, flushed = appendSpan(b, text, flushed, start, end, rep, "")
 		}
 		off = end
 	}
@@ -259,11 +301,45 @@ func (o slogOptions) redactText(text string) string {
 	b = append(b, text[flushed:]...)
 	return string(b)
 }
+
+func (o slogOptions) redactText(text string) string {
+	if strings.Contains(text, "//") && (strings.IndexByte(text, '@') >= 0 || strings.IndexByte(text, '?') >= 0) {
+		var stack [256]byte
+		b := stack[:0]
+		flushed, off := 0, 0
+		for {
+			rel := strings.Index(text[off:], "//")
+			if rel < 0 {
+				break
+			}
+			start, end := off+rel, len(text)
+			if start > off && text[start-1] == ':' {
+				for start--; start > off && isSchemeChar(text[start-1]); start-- {
+				}
+			}
+			if i := strings.IndexAny(text[off+rel+2:], " \t\r\n\"'<>`"); i >= 0 {
+				end = off + rel + 2 + i
+			}
+			if start == 0 && end == len(text) {
+				return o.redactURL(text)
+			}
+			if rep := o.redactURL(text[start:end]); rep != text[start:end] {
+				b, flushed = appendSpan(b, text, flushed, start, end, rep, "")
+			}
+			off = end
+		}
+		if flushed > 0 {
+			b = append(b, text[flushed:]...)
+			return o.redactBareQueries(string(b))
+		}
+	}
+	return o.redactBareQueries(text)
+}
 func (o slogOptions) headerAttrs(headers http.Header) slog.Attr {
 	attrs := make([]slog.Attr, 0, len(headers))
 	for key, values := range headers {
 		low, val := strings.ToLower(key), "REDACTED"
-		if !slogSensitiveKey(low, o.headers, nil) && !strings.Contains(low, "key") && !strings.Contains(low, "token") &&
+		if !slogSensitiveKey(key, o.headers, nil) && !strings.Contains(low, "key") && !strings.Contains(low, "token") &&
 			!strings.Contains(low, "secret") && !strings.Contains(low, "signature") && !strings.Contains(low, "auth") {
 			val = o.redactText(strings.Join(values, ", "))
 		}
@@ -329,12 +405,12 @@ type slogPhase struct {
 }
 type slogTrace struct {
 	mu       sync.Mutex
+	retired  bool
 	phases   [4]slogPhase
 	conn     httptrace.GotConnInfo
 	gotConn  bool
 	connects map[[2]string]time.Time
 	baseCT   httptrace.ClientTrace
-	ct       httptrace.ClientTrace
 }
 
 var slogTracePool = sync.Pool{
@@ -351,7 +427,6 @@ var slogTracePool = sync.Pool{
 			WroteHeaders:         t.wroteHeaders,
 			GotFirstResponseByte: t.gotFirstByte,
 		}
-		t.ct = t.baseCT
 		return t
 	},
 }
@@ -367,49 +442,74 @@ func (t *slogTrace) finish(i int, start time.Time, err error) {
 }
 func (t *slogTrace) begin(i int) {
 	t.mu.Lock()
-	t.phases[i].start = time.Now()
+	if !t.retired {
+		t.phases[i].start = time.Now()
+	}
 	t.mu.Unlock()
 }
 func (t *slogTrace) end(i int, err error) {
 	t.mu.Lock()
-	t.finish(i, t.phases[i].start, err)
+	if !t.retired {
+		t.finish(i, t.phases[i].start, err)
+	}
 	t.mu.Unlock()
 }
 func (t *slogTrace) dnsStart(httptrace.DNSStartInfo) { t.begin(0) }
 func (t *slogTrace) dnsDone(i httptrace.DNSDoneInfo) { t.end(0, i.Err) }
 func (t *slogTrace) connectStart(n, a string) {
 	t.mu.Lock()
-	t.connects[[2]string{n, a}] = time.Now()
+	if !t.retired {
+		t.connects[[2]string{n, a}] = time.Now()
+	}
 	t.mu.Unlock()
 }
 func (t *slogTrace) connectDone(n, a string, err error) {
 	t.mu.Lock()
-	k := [2]string{n, a}
-	t.finish(1, t.connects[k], err)
-	delete(t.connects, k)
+	if !t.retired {
+		k := [2]string{n, a}
+		t.finish(1, t.connects[k], err)
+		delete(t.connects, k)
+	}
 	t.mu.Unlock()
 }
 func (t *slogTrace) tlsStart()                                { t.begin(2) }
 func (t *slogTrace) tlsDone(_ tls.ConnectionState, err error) { t.end(2, err) }
 func (t *slogTrace) onGotConn(i httptrace.GotConnInfo) {
 	t.mu.Lock()
-	t.conn, t.gotConn = i, true
+	if !t.retired {
+		t.conn, t.gotConn = i, true
+	}
 	t.mu.Unlock()
 }
 func (t *slogTrace) wroteHeaders() { t.begin(3) }
 func (t *slogTrace) gotFirstByte() {
 	t.mu.Lock()
-	if !t.phases[3].done {
+	if !t.retired && !t.phases[3].done {
 		t.finish(3, t.phases[3].start, nil)
 	}
 	t.mu.Unlock()
 }
-func releaseSlogTrace(t *slogTrace) {
+func (t *slogTrace) pendingLocked() bool {
+	if len(t.connects) > 0 {
+		return true
+	}
+	for _, p := range t.phases {
+		if !p.start.IsZero() && !p.done {
+			return true
+		}
+	}
+	return false
+}
+func releaseSlogTrace(t *slogTrace, okCompleted *bool) {
 	t.mu.Lock()
+	if !*okCompleted || t.retired || t.pendingLocked() {
+		t.retired = true
+		t.mu.Unlock()
+		return
+	}
 	t.phases = [4]slogPhase{}
 	t.conn = httptrace.GotConnInfo{}
 	t.gotConn = false
-	t.ct = t.baseCT
 	clear(t.connects)
 	t.mu.Unlock()
 	slogTracePool.Put(t)

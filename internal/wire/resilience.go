@@ -13,6 +13,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -89,9 +90,13 @@ func ParseRetryAfter(val string, now time.Time, maxRetryAfter time.Duration, jit
 	return delay, true, false
 }
 
+func hasRetryStatusCode(codes []int, status int) bool {
+	return slices.Contains(codes, status)
+}
+
 func EvalRetryDelay(p *RetryPolicy, retries, status int, headers http.Header) (delay, retryAfter time.Duration, hasRA, exceedsRA bool) {
 	delay = BackoffDelay(retries, p.BaseDelay, p.MaxDelay, p.Factor, p.Jitter, rand.Float64)
-	if !p.IgnoreRetryAfter && (status == 429 || status == 503) && headers != nil {
+	if !p.IgnoreRetryAfter && (status == 429 || status == 503 || hasRetryStatusCode(p.StatusCodes, status)) && headers != nil {
 		if val := headers.Get("Retry-After"); val != "" {
 			if retryAfter, hasRA, exceedsRA = ParseRetryAfter(val, time.Now(), p.MaxRetryAfter, p.Jitter, rand.Float64); hasRA {
 				delay = retryAfter
@@ -263,16 +268,32 @@ func bytesBody(ct string, data []byte, replay bool) PreparedBody {
 	return pb
 }
 
-func buildMultipart(build func(*multipart.Writer) error) ([]byte, string, error) {
+type redirectHopCtxKey struct{}
+
+// WithRedirectHop marks ctx as a redirect hop initiated by middleware.Redirects.
+func WithRedirectHop(ctx context.Context) context.Context {
+	return context.WithValue(ctx, redirectHopCtxKey{}, true)
+}
+
+// IsRedirectHop reports whether ctx carries a redirect-hop marker.
+func IsRedirectHop(ctx context.Context) bool {
+	v, _ := ctx.Value(redirectHopCtxKey{}).(bool)
+	return v
+}
+
+func buildMultipart(build func(*multipart.Writer) error, boundary string) ([]byte, string, string, error) {
 	var buf bytes.Buffer
 	w := multipart.NewWriter(&buf)
+	if boundary != "" {
+		_ = w.SetBoundary(boundary)
+	}
 	if err := build(w); err != nil {
-		return nil, "", fmt.Errorf("defgo: multipart build failed: %w", err)
+		return nil, "", "", fmt.Errorf("defgo: multipart build failed: %w", err)
 	}
 	if err := w.Close(); err != nil {
-		return nil, "", fmt.Errorf("defgo: multipart close failed: %w", err)
+		return nil, "", "", fmt.Errorf("defgo: multipart close failed: %w", err)
 	}
-	return buf.Bytes(), w.FormDataContentType(), nil
+	return buf.Bytes(), w.FormDataContentType(), w.Boundary(), nil
 }
 
 func PrepareBody(body any, jsonOpts jsonv2.Options, cleanup *CleanupClosers, notSeekableErr error) (PreparedBody, error) {
@@ -300,15 +321,18 @@ func PrepareBodyMode(body any, jsonOpts jsonv2.Options, cleanup *CleanupClosers,
 		if v.Build == nil {
 			return PreparedBody{}, errors.New("defgo: multipart builder cannot be nil")
 		}
-		b, mct, err := buildMultipart(v.Build)
+		b, mct, boundary, err := buildMultipart(v.Build, "")
 		if err != nil {
 			return PreparedBody{}, err
 		}
 		pb := bytesBody(mct, b, false)
 		if replay {
 			pb.GetBody = func() (io.ReadCloser, error) {
-				b, _, err := buildMultipart(v.Build)
-				return newBytesCloser(b), err
+				b, _, _, err := buildMultipart(v.Build, boundary)
+				if err != nil {
+					return nil, err
+				}
+				return newBytesCloser(b), nil
 			}
 		}
 		return pb, nil

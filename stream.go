@@ -54,14 +54,42 @@ type trackedResponseBody struct {
 	parentCtx context.Context
 }
 
+func (b *trackedResponseBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			b.af.finishPick(b.status, true, wire.ClassifyHTTPStatus(b.status), nil)
+		} else {
+			finalizeStreamPick(b.af, b.status, b.parentCtx, err)
+		}
+	}
+	return n, err
+}
+
 func (b *trackedResponseBody) Close() error {
 	err := b.ReadCloser.Close()
 	finalizeStreamRead(b.af, b.status, b.parentCtx, err)
 	return err
 }
 
+func isNonAttemptStreamErr(parentCtx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	_, isPanic := errors.AsType[wire.ProgressPanicError](err)
+	return isPanic || parentCtx.Err() != nil
+}
+
+func finalizeStreamPick(af *attemptFinalizer, status int, parentCtx context.Context, readErr error) {
+	if isNonAttemptStreamErr(parentCtx, readErr) {
+		af.finishPick(status, false, balancer.PickFaultOK, readErr)
+		return
+	}
+	af.finishPick(status, true, balancer.PickFaultUnreachable, readErr)
+}
+
 func finalizeStreamRead(af *attemptFinalizer, status int, parentCtx context.Context, closeErr error) {
-	if closeErr != nil && parentCtx.Err() != nil {
+	if isNonAttemptStreamErr(parentCtx, closeErr) {
 		af.finalize(status, false, balancer.PickFaultOK, closeErr)
 		return
 	}

@@ -522,6 +522,15 @@ func (a *p2cAttempt) end(report DoneInfo) {
 			sample = float64(max(0, now.Sub(a.started)))
 		}
 	}
+	if report.Code != PickFaultOK {
+		penalty := max(float64(a.p.opts.DefaultRTT)*2, a.st.rtt*2)
+		if capPenalty := float64(a.p.opts.Decay); capPenalty > 0 && penalty > capPenalty {
+			penalty = capPenalty
+		}
+		if penalty > sample {
+			sample = penalty
+		}
+	}
 	if sample = max(math.SmallestNonzeroFloat64, sample); sample > a.st.rtt {
 		a.st.rtt = sample
 	} else if dt := now.Sub(a.st.updated); dt > 0 {
