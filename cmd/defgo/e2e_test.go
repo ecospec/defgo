@@ -445,3 +445,7 @@ func runS33E2ECheck(t *testing.T, spec string) {
 		"\t}\n"+
 		"}\n")
 }
+
+func runR2CodegenE2ECheck(t *testing.T, spec, testCode string) {
+	runGeneratedSDKTest(t, spec, false, testCode)
+}

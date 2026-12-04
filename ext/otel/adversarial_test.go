@@ -111,3 +111,59 @@ func TestAdversarialRT09bOTelRedactionAndCancelCause(t *testing.T) {
 		_ = httptest.NewRequest
 	})
 }
+
+func TestAdversarialR2OTel01_BracketColonAndFragmentRedaction(t *testing.T) {
+	sr := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr))
+
+	c := defgo.NewClient(
+		defgo.WithEndpoints("https://api.example.com"),
+		defgootel.WithOpenTelemetry(
+			defgootel.WithTracerProvider(tp),
+			defgootel.WithIncludeErrorDiagnostics(true),
+		),
+		defgo.WithTransport(defgo.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			return nil, &url.Error{
+				Op:  "Get",
+				URL: "https://backend.example.com/cb?auth[token]=OTEL_BRACKET_TOK_R2&client%5Bsecret%5D=OTEL_PCT_SECRET_R2&oauth:key=OTEL_COLON_KEY_R2#access_token=OTEL_FRAG_ACC_R2&sig=OTEL_FRAG_SIG_R2",
+				Err: errors.New("dial /rel#token=OTEL_REL_FRAG_R2 and https://h.example/p#https://u:pwOtelFrag@sub.local failed"),
+			}
+		})),
+	)
+	type queryIn struct {
+		Bracket string `query:"auth[token]"`
+	}
+	op := defgo.GET[queryIn, string]("/hook", defgo.WithMeta(map[string]any{
+		"redirect_target": "https://app.example.com/cb#token=OTEL_META_FRAG_R2",
+		"harmless":        "https://app.example.com/docs#section",
+		"user[secret]":    "OTEL_META_BRACKET_R2",
+	}))
+	_, _ = op.Do(context.Background(), c, queryIn{Bracket: "OTEL_BRACKET_TOK_R2"})
+
+	var dumped strings.Builder
+	for _, sp := range sr.Ended() {
+		dumped.WriteString(sp.Status().Description)
+		dumped.WriteByte('\n')
+		for _, a := range sp.Attributes() {
+			dumped.WriteString(string(a.Key) + "=" + a.Value.Emit() + "\n")
+		}
+		for _, ev := range sp.Events() {
+			for _, a := range ev.Attributes {
+				dumped.WriteString(string(a.Key) + "=" + a.Value.Emit() + "\n")
+			}
+		}
+	}
+	out := dumped.String()
+	for _, sec := range []string{
+		"OTEL_BRACKET_TOK_R2", "OTEL_PCT_SECRET_R2", "OTEL_COLON_KEY_R2",
+		"OTEL_FRAG_ACC_R2", "OTEL_FRAG_SIG_R2", "OTEL_REL_FRAG_R2",
+		"pwOtelFrag", "OTEL_META_FRAG_R2", "OTEL_META_BRACKET_R2",
+	} {
+		if strings.Contains(out, sec) {
+			t.Fatalf("R2-OTEL-01: OTel telemetry leaked %q:\n%s", sec, out)
+		}
+	}
+	if !strings.Contains(out, "https://app.example.com/docs#section") {
+		t.Fatalf("harmless fragment corrupted in OTel attributes:\n%s", out)
+	}
+}

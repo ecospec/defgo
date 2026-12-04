@@ -32,7 +32,7 @@ func BasicAuth(user, pass string) defgo.Middleware {
 	value := "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
 	return func(next http.RoundTripper) http.RoundTripper {
 		return defgo.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
-			if req.Header != nil && req.Header.Get("Authorization") != "" {
+			if wire.IsCrossOriginRedirect(req.Context()) || (req.Header != nil && req.Header.Get("Authorization") != "") {
 				return next.RoundTrip(req)
 			}
 			return next.RoundTrip(cloneSetHeader(req, "Authorization", value))
@@ -49,7 +49,8 @@ func IdempotencyKey(headerName string, keyFn ...func(*http.Request) string) defg
 	}
 	return func(next http.RoundTripper) http.RoundTripper {
 		return defgo.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
-			if (!strings.EqualFold(req.Method, http.MethodPost) && !strings.EqualFold(req.Method, http.MethodPatch)) ||
+			if wire.IsCrossOriginRedirect(req.Context()) ||
+				(!strings.EqualFold(req.Method, http.MethodPost) && !strings.EqualFold(req.Method, http.MethodPatch)) ||
 				(req.Header != nil && req.Header.Get(headerName) != "") {
 				return next.RoundTrip(req)
 			}
@@ -274,6 +275,9 @@ func RefreshingBearer(opts ...RefreshingBearerOption) defgo.Middleware {
 			if o.read == nil || o.refresh == nil {
 				closeReqBody(req)
 				return nil, errors.New("middleware: token reader and refresher are required")
+			}
+			if wire.IsCrossOriginRedirect(req.Context()) {
+				return next.RoundTrip(req)
 			}
 			mu.Lock()
 			seen := flight

@@ -270,6 +270,8 @@ func bytesBody(ct string, data []byte, replay bool) PreparedBody {
 
 type redirectHopCtxKey struct{}
 
+type crossOriginRedirectCtxKey struct{}
+
 // WithRedirectHop marks ctx as a redirect hop initiated by middleware.Redirects.
 func WithRedirectHop(ctx context.Context) context.Context {
 	return context.WithValue(ctx, redirectHopCtxKey{}, true)
@@ -278,6 +280,17 @@ func WithRedirectHop(ctx context.Context) context.Context {
 // IsRedirectHop reports whether ctx carries a redirect-hop marker.
 func IsRedirectHop(ctx context.Context) bool {
 	v, _ := ctx.Value(redirectHopCtxKey{}).(bool)
+	return v
+}
+
+// WithCrossOriginRedirect marks ctx as having crossed origins or downgraded schemes during a redirect chain.
+func WithCrossOriginRedirect(ctx context.Context) context.Context {
+	return context.WithValue(ctx, crossOriginRedirectCtxKey{}, true)
+}
+
+// IsCrossOriginRedirect reports whether ctx carries a cross-origin or scheme-downgrade redirect marker.
+func IsCrossOriginRedirect(ctx context.Context) bool {
+	v, _ := ctx.Value(crossOriginRedirectCtxKey{}).(bool)
 	return v
 }
 

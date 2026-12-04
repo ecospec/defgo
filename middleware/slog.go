@@ -174,7 +174,7 @@ func slogSensitiveKey(key string, a, b map[string]struct{}) bool {
 		split := i == len(key)
 		if !split {
 			c := key[i]
-			if c == '_' || c == '-' || c == '.' || c == '/' || c == ' ' {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
 				split = true
 			} else if start >= 0 && i > start && (key[i-1] >= 'a' && key[i-1] <= 'z' || key[i-1] >= '0' && key[i-1] <= '9') && c >= 'A' && c <= 'Z' {
 				if sensitiveKeys[strings.ToLower(key[start:i])] {
@@ -202,11 +202,39 @@ func appendSpan(b []byte, s string, flushed, start, end int, repA, repB string) 
 	b = append(b, repB...)
 	return b, end
 }
+func (o slogOptions) redactKV(b []byte, raw string, flushed, start, end int) ([]byte, int) {
+	for i := start; i < end; {
+		segEnd := end
+		if sep := strings.IndexAny(raw[i:end], "&;"); sep >= 0 {
+			segEnd = i + sep
+		}
+		part := raw[i:segEnd]
+		if key, val, hasEq := strings.Cut(part, "="); slogSensitiveKey(key, o.queryKeys, nil) {
+			b, flushed = appendSpan(b, raw, flushed, i, segEnd, key, "=REDACTED")
+		} else if hasEq && val != "" {
+			if rep := o.redactParamValue(val); rep != val {
+				b, flushed = appendSpan(b, raw, flushed, i+len(key)+1, segEnd, rep, "")
+			}
+		}
+		i = segEnd + 1
+	}
+	return b, flushed
+}
 func (o slogOptions) redactURL(raw string) string {
-	if strings.IndexByte(raw, '?') < 0 && (strings.IndexByte(raw, '@') < 0 || !strings.Contains(raw, "//")) {
+	if !strings.ContainsAny(raw, "?#") && (strings.IndexByte(raw, '@') < 0 || !strings.Contains(raw, "//")) {
 		return raw
 	}
-	head, tail, hasQ := strings.Cut(raw, "?")
+	qIdx, fIdx := strings.IndexByte(raw, '?'), strings.IndexByte(raw, '#')
+	if fIdx >= 0 && qIdx > fIdx {
+		qIdx = -1
+	}
+	headEnd := len(raw)
+	if qIdx >= 0 {
+		headEnd = qIdx
+	} else if fIdx >= 0 {
+		headEnd = fIdx
+	}
+	head := raw[:headEnd]
 	var stack [256]byte
 	b := stack[:0]
 	flushed := 0
@@ -217,7 +245,7 @@ func (o slogOptions) redactURL(raw string) string {
 				break
 			}
 			authStart, end := off+rel+2, len(head)
-			if i := strings.IndexAny(head[authStart:], "/#"); i >= 0 {
+			if i := strings.IndexByte(head[authStart:], '/'); i >= 0 {
 				end = authStart + i
 			}
 			if _, host, ok := strings.CutLast(head[authStart:end], "@"); ok {
@@ -226,25 +254,19 @@ func (o slogOptions) redactURL(raw string) string {
 			off = end
 		}
 	}
-	if hasQ {
+	if qIdx >= 0 {
 		qEnd := len(raw)
-		if frag := strings.IndexByte(tail, '#'); frag >= 0 {
-			qEnd = len(head) + 1 + frag
+		if fIdx >= 0 {
+			qEnd = fIdx
 		}
-		for i := len(head) + 1; i < qEnd; {
-			end := qEnd
-			if sep := strings.IndexAny(raw[i:qEnd], "&;"); sep >= 0 {
-				end = i + sep
-			}
-			part := raw[i:end]
-			if key, val, hasEq := strings.Cut(part, "="); slogSensitiveKey(key, o.queryKeys, nil) {
-				b, flushed = appendSpan(b, raw, flushed, i, end, key, "=REDACTED")
-			} else if hasEq && val != "" {
-				if rep := o.redactParamValue(val); rep != val {
-					b, flushed = appendSpan(b, raw, flushed, i+len(key)+1, end, rep, "")
-				}
-			}
-			i = end + 1
+		b, flushed = o.redactKV(b, raw, flushed, qIdx+1, qEnd)
+	}
+	if fIdx >= 0 {
+		frag := raw[fIdx+1:]
+		if strings.Contains(frag, "=") {
+			b, flushed = o.redactKV(b, raw, flushed, fIdx+1, len(raw))
+		} else if rep := o.redactText(frag); rep != frag {
+			b, flushed = appendSpan(b, raw, flushed, fIdx+1, len(raw), rep, "")
 		}
 	}
 	if flushed == 0 {
@@ -271,20 +293,20 @@ func (o slogOptions) redactParamValue(val string) string {
 }
 
 func (o slogOptions) redactBareQueries(text string) string {
-	if strings.IndexByte(text, '?') < 0 || strings.IndexByte(text, '=') < 0 {
+	if !strings.ContainsAny(text, "?#") || strings.IndexByte(text, '=') < 0 {
 		return text
 	}
 	var stack [256]byte
 	b := stack[:0]
 	flushed, off := 0, 0
 	for off < len(text) {
-		rel := strings.IndexByte(text[off:], '?')
+		rel := strings.IndexAny(text[off:], "?#")
 		if rel < 0 {
 			break
 		}
 		qStart := off + rel
 		end := len(text)
-		if i := strings.IndexAny(text[qStart+1:], " \t\r\n\"'<>`#"); i >= 0 {
+		if i := strings.IndexAny(text[qStart+1:], " \t\r\n\"'<>`"); i >= 0 {
 			end = qStart + 1 + i
 		}
 		seg := text[qStart:end]
@@ -303,7 +325,7 @@ func (o slogOptions) redactBareQueries(text string) string {
 }
 
 func (o slogOptions) redactText(text string) string {
-	if strings.Contains(text, "//") && (strings.IndexByte(text, '@') >= 0 || strings.IndexByte(text, '?') >= 0) {
+	if strings.Contains(text, "//") && strings.ContainsAny(text, "@?#") {
 		var stack [256]byte
 		b := stack[:0]
 		flushed, off := 0, 0

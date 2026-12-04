@@ -2,6 +2,7 @@ package wire
 
 import (
 	"context"
+	"encoding"
 	"errors"
 	"io"
 	"mime"
@@ -11,6 +12,14 @@ import (
 	"testing"
 	"time"
 )
+
+type wireAdvR2NilPtrText struct {
+	V string
+}
+
+func (p *wireAdvR2NilPtrText) MarshalText() ([]byte, error) {
+	return []byte(p.V), nil
+}
 
 func TestAdversarialRT01PathParamDoubleEncoding(t *testing.T) {
 	base, err := ParseBaseEndpoint("https://api.example.com/v1")
@@ -187,5 +196,36 @@ func TestAdversarialRT16MultipartBoundaryConsistency(t *testing.T) {
 	_, _, hasRA418, _ := EvalRetryDelay(&RetryPolicy{StatusCodes: []int{500}, MaxRetryAfter: 5 * time.Second}, 0, 418, http.Header{"Retry-After": {"1"}})
 	if hasRA418 {
 		t.Fatal("unexpected Retry-After match for non-retryable 418")
+	}
+	if IsCrossOriginRedirect(context.Background()) || !IsCrossOriginRedirect(WithCrossOriginRedirect(context.Background())) {
+		t.Fatal("cross-origin redirect context marker mismatch")
+	}
+}
+
+func TestAdversarialR2_WIRE04TypedNilTextMarshalerInsideInterface(t *testing.T) {
+	type tmIn struct {
+		T encoding.TextMarshaler `query:"t"`
+	}
+	bindFn, err := Compile[tmIn]("/tm", http.MethodGet, BodyTypes{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var typedNil *wireAdvR2NilPtrText
+	if _, err := bindFn(tmIn{T: typedNil}); err == nil || !strings.Contains(err.Error(), "nil TextMarshaler") {
+		t.Fatalf("expected nil TextMarshaler error for typed nil pointer inside interface, got %v", err)
+	}
+	type tmOmitIn struct {
+		T encoding.TextMarshaler `query:"t,omitzero"`
+	}
+	omitFn, err := Compile[tmOmitIn]("/tm", http.MethodGet, BodyTypes{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := omitFn(tmOmitIn{T: typedNil}); err == nil || !strings.Contains(err.Error(), "nil TextMarshaler") {
+		t.Fatalf("expected nil TextMarshaler error for typed nil pointer under omitzero, got %v", err)
+	}
+	bound, err := bindFn(tmIn{T: &wireAdvR2NilPtrText{V: "ok"}})
+	if err != nil || bound.Query.Get("t") != "ok" {
+		t.Fatalf("expected valid pointer TextMarshaler to bind t=ok, got %+v err=%v", bound, err)
 	}
 }

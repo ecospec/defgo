@@ -188,7 +188,7 @@ func sensitiveKey(key string, extra []string) bool {
 		split := i == len(key)
 		if !split {
 			c := key[i]
-			if c == '_' || c == '-' || c == '.' || c == '/' || c == ' ' {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
 				split = true
 			} else if start >= 0 && i > start && (key[i-1] >= 'a' && key[i-1] <= 'z' || key[i-1] >= '0' && key[i-1] <= '9') && c >= 'A' && c <= 'Z' {
 				if sensitiveExact[strings.ToLower(key[start:i])] {
@@ -267,19 +267,19 @@ func isSchemeChar(c byte) bool {
 }
 
 func redactBareQueries(text string, extra ...string) string {
-	if strings.IndexByte(text, '?') < 0 || strings.IndexByte(text, '=') < 0 {
+	if !strings.ContainsAny(text, "?#") || strings.IndexByte(text, '=') < 0 {
 		return text
 	}
 	var out strings.Builder
 	flushed, off := 0, 0
 	for off < len(text) {
-		rel := strings.IndexByte(text[off:], '?')
+		rel := strings.IndexAny(text[off:], "?#")
 		if rel < 0 {
 			break
 		}
 		qStart := off + rel
 		end := len(text)
-		if i := strings.IndexAny(text[qStart+1:], " \t\r\n\"'<>`#"); i >= 0 {
+		if i := strings.IndexAny(text[qStart+1:], " \t\r\n\"'<>`"); i >= 0 {
 			end = qStart + 1 + i
 		}
 		seg := text[qStart:end]
@@ -303,7 +303,7 @@ func redactBareQueries(text string, extra ...string) string {
 }
 
 func redactText(text string, extra ...string) string {
-	if strings.Contains(text, "//") && (strings.IndexByte(text, '@') >= 0 || strings.IndexByte(text, '?') >= 0) {
+	if strings.Contains(text, "//") && strings.ContainsAny(text, "@?#") {
 		var out strings.Builder
 		flushed, off := 0, 0
 		for {
@@ -341,7 +341,7 @@ func redactText(text string, extra ...string) string {
 }
 
 func redactURL(rawURL string, extra ...string) string {
-	if !strings.ContainsAny(rawURL, "@?") {
+	if !strings.ContainsAny(rawURL, "@?#") {
 		return rawURL
 	}
 	raw, frag, hasFrag := strings.Cut(rawURL, "#")
@@ -362,6 +362,11 @@ func redactURL(rawURL string, extra ...string) string {
 		base += "?" + redactQuery(query, extra)
 	}
 	if hasFrag {
+		if strings.Contains(frag, "=") {
+			frag = redactQuery(frag, extra)
+		} else {
+			frag = redactText(frag, extra...)
+		}
 		base += "#" + frag
 	}
 	return base

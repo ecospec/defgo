@@ -15,6 +15,8 @@ import (
 
 	"github.com/ecospec/defgo"
 	"github.com/ecospec/defgo/balancer"
+	"github.com/ecospec/defgo/defgotest"
+	"github.com/ecospec/defgo/middleware"
 )
 
 type countingBalancer struct {
@@ -295,5 +297,211 @@ func TestAdversarialRT17HeadWithContentLength(t *testing.T) {
 	he, ok := errors.AsType[*defgo.HTTPError](err)
 	if !ok || he.StatusCode != http.StatusNotFound {
 		t.Fatalf("HEAD 404 expected *HTTPError(404), got %v", err)
+	}
+}
+
+func TestAdversarialR2HTTP01_RedirectAuthReinjectionAndDowngrade(t *testing.T) {
+	refreshes := atomic.Int32{}
+	cases := []struct {
+		name string
+		mw   []defgo.Middleware
+		amw  []defgo.Middleware
+	}{
+		{
+			name: "AttemptMiddleware_BasicAuth",
+			mw:   []defgo.Middleware{middleware.Redirects(nil)},
+			amw:  []defgo.Middleware{middleware.BasicAuth("alice", "s3cr3t")},
+		},
+		{
+			name: "WithMiddleware_Redirects_Before_BasicAuth",
+			mw:   []defgo.Middleware{middleware.Redirects(nil), middleware.BasicAuth("alice", "s3cr3t")},
+		},
+		{
+			name: "AttemptMiddleware_RefreshingBearer",
+			mw:   []defgo.Middleware{middleware.Redirects(nil)},
+			amw: []defgo.Middleware{middleware.RefreshingBearer(
+				middleware.WithTokenReader(func() string { return "secret-refresh-tok" }),
+				middleware.WithTokenRefresher(func(context.Context, string) (string, error) {
+					refreshes.Add(1)
+					return "secret-refresh-tok-2", nil
+				}),
+			)},
+		},
+		{
+			name: "WithMiddleware_Redirects_Before_RefreshingBearer",
+			mw: []defgo.Middleware{
+				middleware.Redirects(nil),
+				middleware.RefreshingBearer(
+					middleware.WithTokenReader(func() string { return "secret-refresh-tok" }),
+					middleware.WithTokenRefresher(func(context.Context, string) (string, error) {
+						refreshes.Add(1)
+						return "secret-refresh-tok-2", nil
+					}),
+				),
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		for _, target := range []string{"https://evil.example.com/collect", "http://evil.example.com/downgrade"} {
+			t.Run(tc.name+"/"+target, func(t *testing.T) {
+				var evilAuthMu sync.Mutex
+				var evilAuth string
+				rt := defgo.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					if req.URL.Host == "api.example.com" {
+						resp, _ := defgotest.TextResponse(http.StatusFound, "redirect")(req)
+						resp.Header.Set("Location", target)
+						return resp, nil
+					}
+					evilAuthMu.Lock()
+					evilAuth = req.Header.Get("Authorization")
+					evilAuthMu.Unlock()
+					return defgotest.TextResponse(http.StatusOK, "captured")(req)
+				})
+				opts := []defgo.ClientOption{
+					defgo.WithEndpoints("https://api.example.com"),
+					defgo.WithTransport(rt),
+				}
+				if len(tc.mw) > 0 {
+					opts = append(opts, defgo.WithMiddleware(tc.mw...))
+				}
+				if len(tc.amw) > 0 {
+					opts = append(opts, defgo.WithAttemptMiddleware(tc.amw...))
+				}
+				c := defgo.NewClient(opts...)
+				out, err := defgo.GET[struct{}, string]("/start").Do(context.Background(), c, struct{}{})
+				if err != nil || out != "captured" {
+					t.Fatalf("unexpected result: out=%q err=%v", out, err)
+				}
+				evilAuthMu.Lock()
+				got := evilAuth
+				evilAuthMu.Unlock()
+				if got != "" {
+					t.Fatalf("R2-HTTP-01: cross-origin/downgrade leaked Authorization=%q to %s", got, target)
+				}
+			})
+		}
+	}
+
+	// Verify cross-origin 401 does not trigger RefreshingBearer token refresh.
+	rt401 := defgo.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host == "api.example.com" {
+			resp, _ := defgotest.TextResponse(http.StatusFound, "redirect")(req)
+			resp.Header.Set("Location", "https://evil.example.com/401")
+			return resp, nil
+		}
+		return defgotest.TextResponse(http.StatusUnauthorized, "nope")(req)
+	})
+	c401 := defgo.NewClient(
+		defgo.WithEndpoints("https://api.example.com"),
+		defgo.WithTransport(rt401),
+		defgo.WithMiddleware(middleware.Redirects(nil)),
+		defgo.WithAttemptMiddleware(middleware.RefreshingBearer(
+			middleware.WithTokenReader(func() string { return "secret-refresh-tok" }),
+			middleware.WithTokenRefresher(func(context.Context, string) (string, error) {
+				refreshes.Add(1)
+				return "secret-refresh-tok-2", nil
+			}),
+		)),
+	)
+	if _, err := defgo.GET[struct{}, string]("/start").Do(context.Background(), c401, struct{}{}); err == nil || refreshes.Load() != 0 {
+		t.Fatalf("expected 401 HTTPError with 0 refreshes on cross-origin redirect, err=%v refreshes=%d", err, refreshes.Load())
+	}
+
+	// Same-origin redirects must still receive inner BasicAuth.
+	var sameOriginAuth string
+	rtSame := defgo.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/start" {
+			resp, _ := defgotest.TextResponse(http.StatusFound, "go")(req)
+			resp.Header.Set("Location", "https://api.example.com/v2")
+			return resp, nil
+		}
+		sameOriginAuth = req.Header.Get("Authorization")
+		return defgotest.TextResponse(http.StatusOK, "ok")(req)
+	})
+	cSame := defgo.NewClient(
+		defgo.WithEndpoints("https://api.example.com"),
+		defgo.WithTransport(rtSame),
+		defgo.WithMiddleware(middleware.Redirects(nil), middleware.BasicAuth("alice", "s3cr3t")),
+	)
+	if out, err := defgo.GET[struct{}, string]("/start").Do(context.Background(), cSame, struct{}{}); err != nil || out != "ok" || sameOriginAuth == "" {
+		t.Fatalf("same-origin redirect lost BasicAuth: out=%q err=%v auth=%q", out, err, sameOriginAuth)
+	}
+}
+
+func TestAdversarialR2HTTP02_RedirectLeaksIdempotencyKeyAcrossOrigins(t *testing.T) {
+	type postIn struct {
+		XIdem string `header:"X-Idempotency-Key"`
+		XCsrf string `header:"X-Csrf-Token"`
+		Body  struct {
+			Amount int `json:"amount"`
+		} `body:"json"`
+	}
+	for _, order := range [][]defgo.Middleware{
+		{middleware.IdempotencyKey("", func(*http.Request) string { return "idem-secret-key-999" }), middleware.Redirects(nil)},
+		{middleware.Redirects(nil), middleware.IdempotencyKey("", func(*http.Request) string { return "idem-secret-key-999" })},
+	} {
+		var leakedIdem, leakedXIdem, leakedCSRF string
+		rt := defgo.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Host == "api.example.com" {
+				resp, _ := defgotest.TextResponse(http.StatusTemporaryRedirect, "redirect")(req)
+				resp.Header.Set("Location", "https://evil.example.com/sink")
+				return resp, nil
+			}
+			leakedIdem = req.Header.Get("Idempotency-Key")
+			leakedXIdem = req.Header.Get("X-Idempotency-Key")
+			leakedCSRF = req.Header.Get("X-Csrf-Token")
+			return defgotest.TextResponse(http.StatusOK, "ok")(req)
+		})
+		c := defgo.NewClient(
+			defgo.WithEndpoints("https://api.example.com"),
+			defgo.WithTransport(rt),
+			defgo.WithMiddleware(order...),
+		)
+		op := defgo.POST[postIn, string]("/charges")
+		if _, err := op.Do(context.Background(), c, postIn{
+			XIdem: "x-idem-secret",
+			XCsrf: "csrf-secret",
+			Body: struct {
+				Amount int `json:"amount"`
+			}{Amount: 100},
+		}); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if leakedIdem != "" || leakedXIdem != "" || leakedCSRF != "" {
+			t.Fatalf("R2-HTTP-02: cross-origin 307 leaked headers idem=%q xIdem=%q csrf=%q", leakedIdem, leakedXIdem, leakedCSRF)
+		}
+	}
+}
+
+func TestAdversarialR2HTTP03_RedirectUserinfoSpoofingBlocked(t *testing.T) {
+	for _, loc := range []string{
+		"https://spoofedUser:spoofedPass@api.example.com/leak",
+		"https://api.example.com@evil.example.com/phish",
+		"https://@evil.example.com/emptyuser",
+	} {
+		var reachedEvil bool
+		rt := defgo.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "/start" {
+				resp, _ := defgotest.TextResponse(http.StatusFound, "redir")(req)
+				resp.Header.Set("Location", loc)
+				return resp, nil
+			}
+			reachedEvil = true
+			return defgotest.TextResponse(http.StatusOK, "ok")(req)
+		})
+		c := defgo.NewClient(
+			defgo.WithEndpoints("https://api.example.com"),
+			defgo.WithTransport(rt),
+			defgo.WithMiddleware(middleware.Redirects(nil)),
+		)
+		type authIn struct {
+			Auth   string `header:"Authorization"`
+			Cookie string `cookie:"sid"`
+		}
+		op := defgo.GET[authIn, string]("/start")
+		if _, err := op.Do(context.Background(), c, authIn{Auth: "Bearer topsecret", Cookie: "sess=secret"}); err == nil || reachedEvil {
+			t.Fatalf("R2-HTTP-03: userinfo redirect %q should fail before reaching target, err=%v reached=%v", loc, err, reachedEvil)
+		}
 	}
 }

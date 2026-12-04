@@ -627,6 +627,20 @@ func compileParam(t reflect.Type, repeated, allowBinary bool, seen map[reflect.T
 	return ps, nil
 }
 
+func isNilTextMarshaler(rv reflect.Value) bool {
+	for rv.Kind() == reflect.Interface {
+		if rv.IsNil() {
+			return true
+		}
+		rv = rv.Elem()
+	}
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	}
+	return false
+}
+
 func encodeParam(ps *paramDesc, ptr unsafe.Pointer, field string, omit bool, emit func(string, []byte, bool) error) (bool, error) {
 	if ptr == nil {
 		return false, nil
@@ -650,7 +664,7 @@ func encodeParam(ps *paramDesc, ptr unsafe.Pointer, field string, omit bool, emi
 			if ps.kind == kindText {
 				rv = rv.Elem()
 			}
-			if (rv.Kind() == reflect.Interface || rv.Kind() == reflect.Pointer) && rv.IsNil() {
+			if isNilTextMarshaler(rv) {
 				err = errors.New("defgo: nil TextMarshaler")
 				break
 			}

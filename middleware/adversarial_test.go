@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -304,4 +305,154 @@ func TestAdversarialRT09SlogSecretRedaction(t *testing.T) {
 			t.Fatalf("leaked secret %q in slog output:\n%s", secret, out)
 		}
 	}
+}
+
+func TestAdversarialR2MW01_SlogBracketColonFragmentRedaction(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mk   func(*slog.Logger) defgo.Middleware
+	}{
+		{"Slog", func(l *slog.Logger) defgo.Middleware { return middleware.Slog(l) }},
+		{"HTTPTrace", func(l *slog.Logger) defgo.Middleware { return middleware.HTTPTrace(l) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			mw := tc.mk(logger)
+
+			rt := mw(defgo.RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				return nil, &url.Error{
+					Op:  "Get",
+					URL: "https://api.example.com/cb?auth[token]=BRACKET_TOK_R2&user[password]=BRACKET_PWD_R2&client%5Bsecret%5D=PCT_BRACKET_SEC_R2&oauth:key=COLON_KEY_R2#access_token=FRAG_ACC_TOK_R2&id_token=FRAG_ID_TOK_R2",
+					Err: errors.New("upstream /rel#access_token=REL_FRAG_TOK_R2 and https://app.example.com/#/cb?token=SPA_HASH_TOK_R2 and https://h.example/p#https://u:pwFrag@sub.local failed"),
+				}
+			}))
+
+			req := httptest.NewRequest(
+				http.MethodGet,
+				"https://api.example.com/v1?auth[token]=BRACKET_TOK_R2&client%5Bsecret%5D=PCT_BRACKET_SEC_R2#section",
+				nil,
+			)
+			req = req.WithContext(defgo.WithCallInfo(req.Context(), defgo.CallInfo{
+				Kind: "http",
+				Meta: map[string]any{
+					"callback":     "https://app.example.com/done#token=META_FRAG_TOK_R2",
+					"spa_callback": "https://app.example.com/#/cb?token=SPA_HASH_TOK_R2",
+					"harmless":     "https://app.example.com/docs#section",
+					"user[secret]": "META_BRACKET_SEC_R2",
+				},
+			}))
+
+			_, _ = rt.RoundTrip(req)
+			out := buf.String()
+			for _, sec := range []string{
+				"BRACKET_TOK_R2", "BRACKET_PWD_R2", "PCT_BRACKET_SEC_R2", "COLON_KEY_R2",
+				"FRAG_ACC_TOK_R2", "FRAG_ID_TOK_R2", "REL_FRAG_TOK_R2", "pwFrag",
+				"META_FRAG_TOK_R2", "SPA_HASH_TOK_R2", "META_BRACKET_SEC_R2",
+			} {
+				if strings.Contains(out, sec) {
+					t.Fatalf("R2-MW-01 (%s): slog leaked %q:\n%s", tc.name, sec, out)
+				}
+			}
+			if !strings.Contains(out, "#section") {
+				t.Fatalf("harmless fragment corrupted in %s output:\n%s", tc.name, out)
+			}
+		})
+	}
+}
+
+func TestAdversarialR2MW02_MW03_RedirectsStandaloneCredentialsAndIdempotency(t *testing.T) {
+	t.Run("Idempotency-Key stripped cross-origin and suppressed inner", func(t *testing.T) {
+		for _, chain := range []func(http.RoundTripper) http.RoundTripper{
+			func(base http.RoundTripper) http.RoundTripper {
+				return middleware.IdempotencyKey("", func(*http.Request) string { return "idem-secret-1" })(middleware.Redirects(nil)(base))
+			},
+			func(base http.RoundTripper) http.RoundTripper {
+				return middleware.Redirects(nil)(middleware.IdempotencyKey("", func(*http.Request) string { return "idem-secret-1" })(base))
+			},
+		} {
+			var leaked string
+			rt := chain(defgo.RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host == "origin.example.com" {
+					resp := &http.Response{StatusCode: http.StatusTemporaryRedirect, Header: make(http.Header), Body: http.NoBody}
+					resp.Header.Set("Location", "https://thirdparty.example.net/hook")
+					return resp, nil
+				}
+				leaked = r.Header.Get("Idempotency-Key")
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}, nil
+			}))
+			req := httptest.NewRequest(http.MethodPost, "https://origin.example.com/pay", strings.NewReader("{}"))
+			req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader("{}")), nil }
+			if _, err := rt.RoundTrip(req); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if leaked != "" {
+				t.Fatalf("R2-MW-02: leaked Idempotency-Key=%q cross-origin", leaked)
+			}
+		}
+	})
+
+	t.Run("Inner BasicAuth and RefreshingBearer suppressed cross-origin and userinfo rejected", func(t *testing.T) {
+		var leakedAuth string
+		outer := middleware.Redirects(nil)
+		inner := middleware.BasicAuth("alice", "inner-basic-secret")
+		rt := outer(inner(defgo.RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "origin.example.com" {
+				resp := &http.Response{StatusCode: http.StatusFound, Header: make(http.Header), Body: http.NoBody}
+				resp.Header.Set("Location", "https://evil.example.net/collect")
+				return resp, nil
+			}
+			leakedAuth = r.Header.Get("Authorization")
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}, nil
+		})))
+		if _, err := rt.RoundTrip(httptest.NewRequest(http.MethodGet, "https://origin.example.com/items", nil)); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if leakedAuth != "" {
+			t.Fatalf("R2-MW-03: inner BasicAuth injected Authorization=%q cross-origin", leakedAuth)
+		}
+
+		// Inner RefreshingBearer must also suppress both header injection and 401 refresh cross-origin.
+		var rbRefreshes atomic.Int32
+		var leakedRB string
+		rtRB := outer(middleware.RefreshingBearer(
+			middleware.WithTokenReader(func() string { return "rb-tok" }),
+			middleware.WithTokenRefresher(func(context.Context, string) (string, error) {
+				rbRefreshes.Add(1)
+				return "rb-tok-2", nil
+			}),
+		)(defgo.RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "origin.example.com" {
+				resp := &http.Response{StatusCode: http.StatusFound, Header: make(http.Header), Body: http.NoBody}
+				resp.Header.Set("Location", "https://evil.example.net/401")
+				return resp, nil
+			}
+			leakedRB = r.Header.Get("Authorization")
+			return &http.Response{StatusCode: http.StatusUnauthorized, Header: make(http.Header), Body: http.NoBody}, nil
+		})))
+		respRB, err := rtRB.RoundTrip(httptest.NewRequest(http.MethodGet, "https://origin.example.com/items", nil))
+		if err != nil || respRB.StatusCode != http.StatusUnauthorized || leakedRB != "" || rbRefreshes.Load() != 0 {
+			t.Fatalf("R2-MW-03 RefreshingBearer cross-origin leak/refresh: err=%v resp=%v auth=%q refreshes=%d", err, respRB, leakedRB, rbRefreshes.Load())
+		}
+
+		// Userinfo already present on incoming base URL forces cross-origin treatment.
+		var sawAuthAfterBaseUser string
+		rtBaseUser := outer(defgo.RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/start" {
+				resp := &http.Response{StatusCode: http.StatusFound, Header: make(http.Header), Body: http.NoBody}
+				resp.Header.Set("Location", "https://origin.example.com/next")
+				return resp, nil
+			}
+			sawAuthAfterBaseUser = r.Header.Get("Authorization")
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}, nil
+		}))
+		reqWithUser := httptest.NewRequest(http.MethodGet, "https://u:p@origin.example.com/start", nil)
+		reqWithUser.Header.Set("Authorization", "Bearer leaked")
+		if _, err := rtBaseUser.RoundTrip(reqWithUser); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if sawAuthAfterBaseUser != "" {
+			t.Fatalf("sameRedirectOrigin failed to strip creds when base URL carried userinfo: %q", sawAuthAfterBaseUser)
+		}
+	})
 }

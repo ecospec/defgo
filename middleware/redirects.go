@@ -77,7 +77,7 @@ func Redirects(opts ...RedirectOption) defgo.Middleware {
 					baseReq = resp.Request
 				}
 				targetURL, err := baseReq.URL.Parse(loc)
-				if err != nil || (targetURL.Scheme != "http" && targetURL.Scheme != "https") || targetURL.Host == "" {
+				if err != nil || (targetURL.Scheme != "http" && targetURL.Scheme != "https") || targetURL.Host == "" || targetURL.User != nil {
 					if err == nil {
 						err = fmt.Errorf("middleware: unsupported redirect target %q", loc)
 					}
@@ -104,10 +104,14 @@ func drainRedirectBody(rc io.ReadCloser) {
 func buildRedirectRequest(prevReq *http.Request, baseURL, targetURL *url.URL, status int, extraSensitive []string) (*http.Request, error) {
 	method, dropBody := redirectMethod(prevReq.Method, status)
 	hopCtx := wire.WithRedirectHop(prevReq.Context())
+	crossOrigin := wire.IsCrossOriginRedirect(hopCtx) || !sameRedirectOrigin(baseURL, targetURL)
+	if crossOrigin {
+		hopCtx = wire.WithCrossOriginRedirect(hopCtx)
+	}
 	nextReq := prevReq.Clone(hopCtx)
 	nextReq.Method = method
 	nextReq.URL = targetURL
-	if !sameRedirectOrigin(baseURL, targetURL) {
+	if crossOrigin {
 		nextReq.Host = ""
 		stripSensitiveHeaders(nextReq.Header, extraSensitive)
 	}
@@ -153,7 +157,7 @@ func redirectMethod(method string, status int) (string, bool) {
 }
 
 func sameRedirectOrigin(a, b *url.URL) bool {
-	if a == nil || b == nil {
+	if a == nil || b == nil || a.User != nil || b.User != nil {
 		return false
 	}
 	sa, sb := strings.ToLower(a.Scheme), strings.ToLower(b.Scheme)
@@ -174,7 +178,7 @@ func effectiveRedirectPort(scheme, port string) string {
 }
 
 func stripSensitiveHeaders(h http.Header, extra []string) {
-	for _, k := range []string{"Authorization", "Proxy-Authorization", "Cookie", "X-Api-Key", "X-Auth-Token"} {
+	for _, k := range []string{"Authorization", "Proxy-Authorization", "Cookie", "X-Api-Key", "X-Auth-Token", "Idempotency-Key", "X-Idempotency-Key", "X-Csrf-Token"} {
 		h.Del(k)
 	}
 	for _, k := range extra {
