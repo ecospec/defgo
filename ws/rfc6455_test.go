@@ -826,3 +826,19 @@ func TestPingResponseWriteFailure(t *testing.T) {
 		t.Fatalf("Read = %v, %q, %v; closed = %v", typ, data, err, wire.closed)
 	}
 }
+
+func TestRFC6455PingEdges(t *testing.T) {
+	c, wire := memoryConn(nil, 4096)
+	defer c.CloseNow()
+	if err := c.Ping(t.Context(), make([]byte, 126)); err == nil || !strings.Contains(err.Error(), "125") {
+		t.Fatalf("oversize ping err = %v", err)
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := c.Ping(canceled, []byte("hi")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled ping err = %v", err)
+	}
+	if wire.closed {
+		t.Fatal("pre-canceled ping closed wire")
+	}
+}

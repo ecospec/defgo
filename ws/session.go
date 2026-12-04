@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/ecospec/defgo"
@@ -50,6 +51,7 @@ type Session[InMsg, OutMsg any] struct {
 	jsonOpts                       jsonv2.Options
 	options                        connectOptions
 	heartbeat                      *HeartbeatConfig[InMsg, OutMsg]
+	pingInterval, pingTimeout      time.Duration
 	opPath, relPath, correlationID string
 	query                          url.Values
 	headers                        http.Header
@@ -82,9 +84,9 @@ func (s *Session[InMsg, OutMsg]) isAck(msg InMsg) (ack bool, err error) {
 	return s.heartbeat.IsAck(msg), nil
 }
 func (s *Session[InMsg, OutMsg]) ping() (f frame, err error) {
-	defer recoverError(&err)
+	defer recoverTerminalError(&err)
 	if f, err = s.encode(s.heartbeat.Message()); err != nil {
-		return f, fmt.Errorf("ws: heartbeat encoding failed: %w", err)
+		return f, terminalError{cause: fmt.Errorf("ws: heartbeat encoding failed: %w", err)}
 	}
 	return f, nil
 }
@@ -181,7 +183,9 @@ func (s *Session[InMsg, OutMsg]) stateError() error {
 
 // writeActive writes f on p with p.writeMu held, unlocking p.writeMu before handling errors.
 func (s *Session[InMsg, OutMsg]) writeActive(ctx context.Context, p *activeConn, f frame) (err error) {
-	if rc, ok := p.conn.(*rfc6455Conn); ok {
+	if f.typ == 0 {
+		err = s.writePingFrame(ctx, p, f.data)
+	} else if rc, ok := p.conn.(*rfc6455Conn); ok {
 		if ctx.Done() == nil || ctx == s.parentCtx || ctx == s.ctx {
 			err = rc.writeNoWatch(f.typ, f.data)
 		} else {
@@ -214,6 +218,35 @@ func (s *Session[InMsg, OutMsg]) writeActive(ctx context.Context, p *activeConn,
 	return err
 }
 
+func (s *Session[InMsg, OutMsg]) writePingFrame(ctx context.Context, p *activeConn, payload []byte) error {
+	if rc, ok := p.conn.(*rfc6455Conn); ok {
+		if ctx.Done() == nil || ctx == s.parentCtx || ctx == s.ctx {
+			return rc.pingNoWatch(payload)
+		}
+		return rc.Ping(ctx, payload)
+	}
+	writeCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(p.ctx, cancel)
+	err := p.ping(writeCtx, payload)
+	stop()
+	cancel()
+	return err
+}
+
+// Ping sends an RFC 6455 Ping control frame (payload at most 125 bytes) on the active connection.
+func (s *Session[InMsg, OutMsg]) Ping(ctx context.Context, payload []byte) error {
+	if ctx == nil || s == nil {
+		return errors.New("ws: nil session or context")
+	}
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	if len(payload) > 125 {
+		return errors.New("ws: ping payload exceeds 125 bytes")
+	}
+	return s.sendFrame(ctx, frame{data: payload}, false)
+}
+
 // Send encodes and writes msg on the active WebSocket connection, or queues it while reconnecting.
 func (s *Session[InMsg, OutMsg]) Send(ctx context.Context, msg OutMsg) (err error) {
 	defer recoverError(&err)
@@ -234,17 +267,25 @@ func (s *Session[InMsg, OutMsg]) Send(ctx context.Context, msg OutMsg) (err erro
 		}
 		p.writeMu.Unlock()
 	}
+	return s.sendFrame(ctx, f, true)
+}
+
+func (s *Session[InMsg, OutMsg]) sendFrame(ctx context.Context, f frame, queue bool) error {
 	for {
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
 		s.mu.Lock()
-		if err = s.stateError(); err != nil {
+		if err := s.stateError(); err != nil {
 			s.mu.Unlock()
 			return err
 		}
 		p := s.active
 		if !s.ready || p == nil || p.ctx.Err() != nil {
+			if !queue {
+				s.mu.Unlock()
+				return errors.New("ws: websocket not connected")
+			}
 			if s.options.outgoing <= 0 || len(s.outgoing) >= s.options.outgoing {
 				s.mu.Unlock()
 				return fmt.Errorf("%w: websocket outgoing queue exceeded", defgo.ErrBodyTooLarge)
@@ -263,7 +304,7 @@ func (s *Session[InMsg, OutMsg]) Send(ctx context.Context, msg OutMsg) (err erro
 			return context.Cause(ctx)
 		}
 		s.mu.Lock()
-		if err = s.stateError(); err != nil || s.active != p || !s.ready || p.ctx.Err() != nil {
+		if err := s.stateError(); err != nil || s.active != p || !s.ready || p.ctx.Err() != nil {
 			s.mu.Unlock()
 			p.writeMu.Unlock()
 			if err != nil {
@@ -325,15 +366,24 @@ func (s *Session[InMsg, OutMsg]) Messages() iter.Seq2[InMsg, error] {
 // Close terminates the active WebSocket connection and stops reconnect handling.
 func (s *Session[InMsg, OutMsg]) Close() error {
 	s.mu.Lock()
-	first, p := !s.closed.Swap(true), s.active
+	p := s.active
+	if p != nil && !s.closed.Load() {
+		p.graceful.Store(true)
+	}
+	first := !s.closed.Swap(true)
 	s.activeReady.Store(nil)
 	s.outgoing = nil
 	s.mu.Unlock()
+	if first && p != nil {
+		if p.conn.Close(1000, "") != nil {
+			_ = p.conn.CloseNow()
+		}
+		if p.gracefulDone != nil {
+			close(p.gracefulDone)
+		}
+	}
 	if s.cancel != nil {
 		s.cancel()
-	}
-	if first && p != nil && p.conn.Close(1000, "") != nil {
-		_ = p.conn.CloseNow()
 	}
 	if s.done != nil {
 		<-s.done
@@ -425,10 +475,31 @@ func (s *Session[InMsg, OutMsg]) observe(p *activeConn, cause error) (err error)
 func (s *Session[InMsg, OutMsg]) serve(p *activeConn, cause error) error {
 	var wg sync.WaitGroup
 	hb := &heartbeatState{}
-	wg.Go(func() { <-p.ctx.Done(); _ = p.conn.CloseNow() })
+	var pongHB *heartbeatState
+	if s.pingInterval > 0 {
+		pongHB = &heartbeatState{}
+		if ps, ok := p.conn.(interface{ setOnPong(func([]byte)) }); ok {
+			ps.setOnPong(func([]byte) { pongHB.ack() })
+		}
+	}
+	wg.Go(func() {
+		<-p.ctx.Done()
+		if p.graceful.Load() && p.gracefulDone != nil {
+			<-p.gracefulDone
+		}
+		_ = p.conn.CloseNow()
+	})
 	wg.Go(func() { s.readLoop(p, hb) })
 	if s.heartbeat != nil {
 		wg.Go(func() { s.heartbeatLoop(p, hb) })
+	}
+	if s.pingInterval > 0 {
+		wg.Go(func() {
+			s.runHeartbeatLoop(p, pongHB, s.pingInterval, s.pingTimeout,
+				func() (frame, error) { return frame{}, nil },
+				func(frame) error { return p.ping(p.ctx, nil) },
+			)
+		})
 	}
 	if err := s.flush(p); err != nil {
 		p.cancel(err)
@@ -438,23 +509,32 @@ func (s *Session[InMsg, OutMsg]) serve(p *activeConn, cause error) error {
 		}
 	}
 	<-p.ctx.Done()
-	s.mu.Lock()
-	s.activeReady.Store(nil)
-	s.active, s.ready = nil, false
-	s.mu.Unlock()
-	wg.Wait()
-	p.writeMu.Lock()
-	p.writeMu.Unlock()
 	err := context.Cause(p.ctx)
 	if s.ctx.Err() != nil || errors.Is(err, errCleanClose) {
 		err = nil
 	}
+	s.mu.Lock()
+	s.activeReady.Store(nil)
+	s.active, s.ready = nil, false
+	if err == nil || isTerminalSessionError(err) || !wire.EligibleForRetry(s.policy, "") {
+		s.terminal = true
+		if err != nil {
+			s.terminalErr = err
+		} else if s.ctx.Err() != nil {
+			s.terminalErr = context.Cause(s.ctx)
+		}
+		s.outgoing = nil
+	}
+	s.mu.Unlock()
+	wg.Wait()
+	p.writeMu.Lock()
+	p.writeMu.Unlock()
 	p.finish(err)
 	return err
 }
 func isTerminalSessionError(err error) bool {
 	_, ok := errors.AsType[terminalError](err)
-	return ok || errors.Is(err, defgo.ErrBodyTooLarge)
+	return ok || errors.Is(err, defgo.ErrBodyTooLarge) || isPermanentCloseCode(CloseStatus(err))
 }
 func (s *Session[InMsg, OutMsg]) loop(p *activeConn) {
 	var terminal, cause error

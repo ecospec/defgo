@@ -4,6 +4,7 @@
 package sse
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	jsonv2 "encoding/json/v2"
@@ -12,6 +13,7 @@ import (
 	"io"
 	"iter"
 	"maps"
+	"math"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -358,6 +360,7 @@ type connection struct {
 	once      sync.Once
 	err       error
 	status    int
+	retries   int
 	attempted bool
 }
 
@@ -381,15 +384,16 @@ func (c *connection) closeWithDrain(drain int64, code balancer.PickFaultCode, ca
 }
 
 type dialer struct {
-	cr                        *wire.ClientRuntime
-	transport                 http.RoundTripper
-	baseReq                   *http.Request
-	meta                      map[string]any
-	relPath, correlationID    string
-	policy                    *wire.RetryPolicy
-	budget                    *wire.RetryBudget
-	replayable, firstConsumed bool
-	max, attempt              int
+	cr                     *wire.ClientRuntime
+	transport              http.RoundTripper
+	baseReq                *http.Request
+	consumedBody           io.ReadCloser
+	meta                   map[string]any
+	relPath, correlationID string
+	policy                 *wire.RetryPolicy
+	budget                 *wire.RetryBudget
+	replayable             bool
+	max, attempt           int
 }
 
 func (d *dialer) eligible() bool {
@@ -397,6 +401,10 @@ func (d *dialer) eligible() bool {
 }
 
 func (d *dialer) waitRetry(ctx context.Context, meta defgo.ResponseMeta, cause error, retries int, serverDelay time.Duration, hasDelay bool) (bool, error) {
+	return d.waitRetryWithCleanup(ctx, meta, cause, retries, serverDelay, hasDelay, nil)
+}
+
+func (d *dialer) waitRetryWithCleanup(ctx context.Context, meta defgo.ResponseMeta, cause error, retries int, serverDelay time.Duration, hasDelay bool, beforeSleep func()) (bool, error) {
 	if ctx.Err() != nil {
 		return false, context.Cause(ctx)
 	}
@@ -410,8 +418,9 @@ func (d *dialer) waitRetry(ctx context.Context, meta defgo.ResponseMeta, cause e
 		retryable, _ = wire.ClassifyAttempt(ctx, cause)
 	}
 	delay, ra, hasRA, exceeds := wire.EvalRetryDelay(p, retries, status, meta.Headers)
-	if hasDelay {
-		delay, exceeds = serverDelay, false
+	if hasDelay && !p.IgnoreRetryAfter {
+		delay = serverDelay
+		exceeds = p.MaxRetryAfter > 0 && serverDelay > p.MaxRetryAfter
 	}
 	if exceeds {
 		return false, nil
@@ -425,13 +434,16 @@ func (d *dialer) waitRetry(ctx context.Context, meta defgo.ResponseMeta, cause e
 			return false, err
 		}
 	}
-	if !retryable {
+	if !retryable || !d.budget.AllowRetry() {
 		return false, nil
+	}
+	if beforeSleep != nil {
+		beforeSleep()
 	}
 	if err := wire.SleepContext(ctx, delay); err != nil {
 		return false, err
 	}
-	return d.budget.AllowRetry(), nil
+	return true, nil
 }
 
 func normalizeResp(resp *http.Response) {
@@ -458,6 +470,15 @@ func makeHTTPError(resp *http.Response, body []byte, method string, meta defgo.R
 	}
 }
 
+func finishPick(pick balancer.PickResult, report balancer.DoneInfo) {
+	if pick.End != nil {
+		pick.End(report)
+	}
+	if pick.Done != nil {
+		pick.Done(report)
+	}
+}
+
 func (d *dialer) dialOnce(parent context.Context, inReq *http.Request, id string) (*http.Response, *connection, defgo.ResponseMeta, error) {
 	d.attempt++
 	meta := defgo.ResponseMeta{Attempt: d.attempt, CorrelationID: d.correlationID}
@@ -475,6 +496,7 @@ func (d *dialer) dialOnce(parent context.Context, inReq *http.Request, id string
 	}
 	targetURL, err := d.cr.ResolveEndpointURL(baseURL.String(), d.relPath, reqQuery, false)
 	if err != nil {
+		finishPick(pick, balancer.DoneInfo{Attempted: false, Code: balancer.PickFaultOK, Err: err})
 		return nil, nil, meta, err
 	}
 	meta.URL = targetURL.String()
@@ -486,8 +508,8 @@ func (d *dialer) dialOnce(parent context.Context, inReq *http.Request, id string
 	attemptReq.URL, attemptReq.Host = targetURL, ""
 	attemptReq.Header.Set("Accept", "text/event-stream")
 	setLastEventID(attemptReq.Header, id)
-	if !d.firstConsumed && inReq.Body != nil {
-		d.firstConsumed = true
+	if inReq.Body != nil && inReq.Body != d.consumedBody {
+		d.consumedBody = inReq.Body
 		if inReq.GetBody == nil {
 			d.replayable = false
 		}
@@ -495,6 +517,7 @@ func (d *dialer) dialOnce(parent context.Context, inReq *http.Request, id string
 		bodyReader, bodyErr := inReq.GetBody()
 		if bodyErr != nil {
 			attemptCancel(context.Canceled)
+			finishPick(pick, balancer.DoneInfo{Attempted: false, Code: balancer.PickFaultOK, Err: bodyErr})
 			return nil, nil, meta, bodyErr
 		}
 		attemptReq.Body = bodyReader
@@ -528,13 +551,7 @@ func (d *dialer) dialOnce(parent context.Context, inReq *http.Request, id string
 		}
 		attemptCancel(context.Canceled)
 		att, code := wire.ClassifyAttempt(parent, rtErr)
-		report := balancer.DoneInfo{Attempted: att, Status: meta.Status, Code: code, Duration: time.Since(started), Err: rtErr}
-		if pick.End != nil {
-			pick.End(report)
-		}
-		if pick.Done != nil {
-			pick.Done(report)
-		}
+		finishPick(pick, balancer.DoneInfo{Attempted: att, Status: meta.Status, Code: code, Duration: time.Since(started), Err: rtErr})
 		return nil, nil, meta, rtErr
 	}
 
@@ -570,7 +587,12 @@ func (d *dialer) dialWithRetry(ctx context.Context, inReq *http.Request, id stri
 			cand = makeHTTPError(resp, nil, inReq.Method, meta, d.correlationID)
 		}
 		if cand != nil {
-			yes, retryErr := d.waitRetry(ctx, meta, cand, retries, 0, false)
+			yes, retryErr := d.waitRetryWithCleanup(ctx, meta, cand, retries, 0, false, func() {
+				if conn != nil {
+					_ = conn.closeWithDrain(d.cr.MaxDrainBytes, wire.ClassifyHTTPStatus(meta.Status), nil)
+					conn = nil
+				}
+			})
 			if retryErr != nil {
 				if conn != nil {
 					_ = conn.close(balancer.PickFaultOK, retryErr)
@@ -578,15 +600,15 @@ func (d *dialer) dialWithRetry(ctx context.Context, inReq *http.Request, id stri
 				return nil, nil, meta, retryErr
 			}
 			if yes {
-				if conn != nil {
-					_ = conn.closeWithDrain(d.cr.MaxDrainBytes, wire.ClassifyHTTPStatus(meta.Status), nil)
-				}
 				retries++
 				continue
 			}
 			if err != nil {
 				return nil, nil, meta, err
 			}
+		}
+		if conn != nil {
+			conn.retries = retries
 		}
 		return resp, conn, meta, nil
 	}
@@ -597,7 +619,60 @@ func (d *dialer) reconnect(ctx context.Context, id string, retries int) (*connec
 	if err == nil {
 		err = checkSSEResponse(resp, conn, meta, d.baseReq.Method, d.correlationID, d.cr)
 	}
+	if len(d.cr.Middleware) > 0 {
+		if httpErr, ok := errors.AsType[*defgo.HTTPError](err); ok && (httpErr.StatusCode == http.StatusUnauthorized || httpErr.StatusCode == http.StatusForbidden) {
+			return d.reconnectWithMiddleware(ctx, id, retries, httpErr, meta)
+		}
+	}
 	return conn, meta, err
+}
+
+func (d *dialer) reconnectWithMiddleware(ctx context.Context, id string, retries int, httpErr *defgo.HTTPError, meta defgo.ResponseMeta) (*connection, defgo.ResponseMeta, error) {
+	replayReq := d.baseReq.Clone(ctx)
+	replayReq.Body, replayReq.GetBody = nil, nil
+	var first atomic.Bool
+	var outConn *connection
+	var outMeta defgo.ResponseMeta
+	var outErr error
+	replayRT := defgo.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		if !first.Swap(true) {
+			return &http.Response{
+				StatusCode: httpErr.StatusCode, Header: httpErr.Header.Clone(),
+				Body: io.NopCloser(bytes.NewReader(httpErr.Body)), ContentLength: int64(len(httpErr.Body)), Request: req,
+			}, nil
+		}
+		d.baseReq.Header = req.Header.Clone()
+		r, c, m, dialErr := d.dialWithRetry(req.Context(), d.baseReq, id, retries)
+		if dialErr == nil {
+			dialErr = checkSSEResponse(r, c, m, d.baseReq.Method, d.correlationID, d.cr)
+		}
+		if dialErr != nil {
+			outConn, outMeta, outErr = nil, m, dialErr
+			return nil, dialErr
+		}
+		outConn, outMeta, outErr = c, m, nil
+		return r, nil
+	})
+	finalResp, finalErr := wire.ApplyMiddlewares[http.RoundTripper](replayRT, d.cr.Middleware).RoundTrip(replayReq)
+	if outMeta.Attempt == 0 {
+		outMeta = meta
+	}
+	if finalErr != nil {
+		if outConn != nil {
+			_ = outConn.close(balancer.PickFaultUnreachable, finalErr)
+		}
+		if finalResp != nil && finalResp.Body != nil && (outConn == nil || finalResp.Body != outConn.body) {
+			_ = finalResp.Body.Close()
+		}
+		return nil, outMeta, finalErr
+	}
+	if outConn != nil {
+		return outConn, outMeta, nil
+	}
+	if finalResp != nil && finalResp.Body != nil {
+		_ = finalResp.Body.Close()
+	}
+	return nil, outMeta, cmp.Or(outErr, error(httpErr))
 }
 
 func checkSSEResponse(resp *http.Response, conn *connection, meta defgo.ResponseMeta, method, cid string, cr *wire.ClientRuntime) error {
@@ -613,8 +688,18 @@ func checkSSEResponse(resp *http.Response, conn *connection, meta defgo.Response
 	}
 	if ct := resp.Header.Get("Content-Type"); !strings.EqualFold(ct, "text/event-stream") {
 		if media, _, err := mime.ParseMediaType(ct); err != nil || media != "text/event-stream" {
+			var snippet []byte
+			if cr.MaxDrainBytes > 0 {
+				snippet, _ = io.ReadAll(io.LimitReader(resp.Body, cr.MaxDrainBytes))
+			}
 			err := fmt.Errorf("%w: expected text/event-stream, got %q", defgo.ErrInvalidMediaType, ct)
-			_ = conn.closeWithDrain(cr.MaxDrainBytes, balancer.PickFaultOK, err)
+			if len(snippet) > 0 {
+				if len(snippet) > 512 {
+					snippet = snippet[:512]
+				}
+				err = fmt.Errorf("%w: %s", err, strings.TrimSpace(string(snippet)))
+			}
+			_ = conn.close(balancer.PickFaultOK, err)
 			return err
 		}
 	}
@@ -639,6 +724,12 @@ func (op *EventStreamOp[In, Event]) Open(ctx context.Context, client *defgo.Clie
 		if opt != nil {
 			opt(&o)
 		}
+	}
+	if strings.ContainsAny(o.lastID, "\r\n\x00") {
+		return nil, errors.New("sse: invalid Last-Event-ID")
+	}
+	if o.maxBufferSize <= 0 && cr.MaxResponseBytes > 0 && cr.MaxResponseBytes != 64<<20 {
+		o.maxBufferSize = int(min(cr.MaxResponseBytes, math.MaxInt))
 	}
 
 	var reqCleanup wire.CleanupClosers
@@ -707,7 +798,7 @@ func (op *EventStreamOp[In, Event]) Open(ctx context.Context, client *defgo.Clie
 		budget.RecordRequest()
 	}
 
-	streamCtx, cancel := context.WithCancel(ctx)
+	streamCtx, cancel := context.WithCancel(defgo.WithCallInfo(ctx, info))
 	var mu sync.Mutex
 	var conn *connection
 	var meta defgo.ResponseMeta
@@ -716,9 +807,12 @@ func (op *EventStreamOp[In, Event]) Open(ctx context.Context, client *defgo.Clie
 		mu.Lock()
 		prev := conn
 		conn, meta = c, m
+		if dialErr == nil {
+			d.baseReq.Header = req.Header.Clone()
+		}
 		mu.Unlock()
 		if prev != nil && prev != c {
-			_ = prev.close(balancer.PickFaultOK, nil)
+			_ = prev.close(wire.ClassifyHTTPStatus(prev.status), nil)
 		}
 		if dialErr != nil {
 			return nil, dialErr
@@ -876,6 +970,7 @@ func (s *Stream[Event]) Events() iter.Seq2[Event, error] {
 		conn := s.conn
 		s.mu.Unlock()
 		done := s.ctx.Done()
+		retries := 0
 		var retryDelay time.Duration
 		hasDelay := false
 		for {
@@ -890,6 +985,7 @@ func (s *Stream[Event]) Events() iter.Seq2[Event, error] {
 				retryDelay, hasDelay = conn.reader.retry, true
 			}
 			if err == nil {
+				retries = 0
 				var event Event
 				var reason string
 				var cause error
@@ -914,14 +1010,17 @@ func (s *Stream[Event]) Events() iter.Seq2[Event, error] {
 				return
 			}
 			if errors.Is(err, io.EOF) {
-				return
+				if !conn.reader.truncated() {
+					return
+				}
+				err = io.ErrUnexpectedEOF
 			}
 			if errors.Is(err, defgo.ErrBodyTooLarge) {
 				yield(zero, err)
 				return
 			}
 			_ = conn.close(balancer.PickFaultUnreachable, err)
-			yes, retryErr := s.retry(s.ctx, s.Meta(), err, 0, retryDelay, hasDelay)
+			yes, retryErr := s.retry(s.ctx, s.Meta(), err, retries, retryDelay, hasDelay)
 			if retryErr != nil {
 				yield(zero, retryErr)
 				return
@@ -930,11 +1029,13 @@ func (s *Stream[Event]) Events() iter.Seq2[Event, error] {
 				yield(zero, err)
 				return
 			}
-			next, meta, openErr := s.reconnect(s.ctx, s.LastEventID(), 1)
+			retries++
+			next, meta, openErr := s.reconnect(s.ctx, s.LastEventID(), retries)
 			if openErr != nil {
 				yield(zero, openErr)
 				return
 			}
+			retries = max(retries, next.retries)
 			if !s.install(next, meta) {
 				yield(zero, context.Cause(s.ctx))
 				return

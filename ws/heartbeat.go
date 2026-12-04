@@ -34,7 +34,13 @@ func (h *heartbeatState) ack() {
 	h.mu.Unlock()
 }
 func (s *Session[InMsg, OutMsg]) heartbeatLoop(p *activeConn, h *heartbeatState) {
-	ticker := time.NewTicker(s.heartbeat.Interval)
+	s.runHeartbeatLoop(p, h, s.heartbeat.Interval, s.heartbeat.Timeout, s.ping, func(f frame) error {
+		return p.write(p.ctx, f)
+	})
+}
+
+func (s *Session[InMsg, OutMsg]) runHeartbeatLoop(p *activeConn, h *heartbeatState, interval, timeout time.Duration, prepare func() (frame, error), send func(frame) error) {
+	ticker := time.NewTicker(interval)
 	defer func() { ticker.Stop(); h.ack() }()
 	for p.ctx.Err() == nil {
 		select {
@@ -43,20 +49,20 @@ func (s *Session[InMsg, OutMsg]) heartbeatLoop(p *activeConn, h *heartbeatState)
 		case <-ticker.C:
 			if h.mu.Lock(); !h.waiting {
 				h.mu.Unlock()
-				f, err := s.ping()
+				f, err := prepare()
 				if err == nil {
 					if p.writeMu.Lock(); p.ctx.Err() == nil {
 						h.mu.Lock()
 						h.waiting, h.gen = true, h.gen+1
 						gen := h.gen
-						h.timer = time.AfterFunc(s.heartbeat.Timeout, func() {
+						h.timer = time.AfterFunc(timeout, func() {
 							if h.mu.Lock(); h.waiting && h.gen == gen {
 								p.cancel(errors.New("ws: websocket heartbeat timeout"))
 							}
 							h.mu.Unlock()
 						})
 						h.mu.Unlock()
-						err = p.write(p.ctx, f)
+						err = send(f)
 					}
 					p.writeMu.Unlock()
 				}

@@ -105,8 +105,15 @@ func (d defaultDialer) Dial(ctx context.Context, u string, o DialOptions) (DialR
 		return result, errors.New("ws: websocket transport returned nil response")
 	}
 	if result.Status, result.Headers = resp.StatusCode, resp.Header.Clone(); resp.StatusCode != http.StatusSwitchingProtocols {
-		_ = wire.DrainAndClose(resp.Body, cr.MaxDrainBytes)
-		return result, &defgo.HTTPError{StatusCode: result.Status, Header: result.Headers.Clone(), Method: http.MethodGet, URL: u}
+		var body []byte
+		if limit := cr.MaxDrainBytes; limit > 0 {
+			if cr.MaxResponseBytes > 0 && cr.MaxResponseBytes < limit {
+				limit = cr.MaxResponseBytes
+			}
+			body, _ = io.ReadAll(io.LimitReader(resp.Body, limit))
+		}
+		_ = resp.Body.Close()
+		return result, &defgo.HTTPError{StatusCode: result.Status, Header: result.Headers.Clone(), Body: body, Method: http.MethodGet, URL: u}
 	}
 	fail := func(msg string) (DialResponse, error) {
 		_ = wire.DrainAndClose(resp.Body, 0)
@@ -143,12 +150,18 @@ func headerContainsToken(h http.Header, key, token string) bool {
 	return false
 }
 
+const (
+	maxMessageFragments  = 4096
+	maxEmptyOrCtrlFrames = 1024
+)
+
 type rfc6455Conn struct {
 	rwc                     io.ReadWriteCloser
 	reader                  *bufio.Reader
 	readLimit               int64
 	readHdr                 [8]byte
 	writeBuf                []byte
+	onPong                  func([]byte)
 	onCancelOnce            sync.Once
 	onCancel                func()
 	readMu, writeMu         sync.Mutex
@@ -158,6 +171,10 @@ type rfc6455Conn struct {
 }
 
 var _ Conn = (*rfc6455Conn)(nil)
+
+func (c *rfc6455Conn) setOnPong(fn func([]byte)) {
+	c.onPong = fn
+}
 
 func (c *rfc6455Conn) interruptIO(ctx context.Context) func() bool {
 	if ctx.Done() == nil {
@@ -181,6 +198,19 @@ func (c *rfc6455Conn) writeNoWatch(typ MessageType, data []byte) error {
 	}
 	return c.writeFrame(byte(typ), data)
 }
+func (c *rfc6455Conn) writeControlOrData(ctx context.Context, opcode byte, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if stop := c.interruptIO(ctx); stop != nil {
+		defer stop()
+	}
+	err := c.writeFrame(opcode, data)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
 func (c *rfc6455Conn) Write(ctx context.Context, typ MessageType, data []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -188,14 +218,18 @@ func (c *rfc6455Conn) Write(ctx context.Context, typ MessageType, data []byte) e
 	if err := validateWrite(typ, data); err != nil {
 		return err
 	}
-	if stop := c.interruptIO(ctx); stop != nil {
-		defer stop()
+	return c.writeControlOrData(ctx, byte(typ), data)
+}
+
+// Ping sends an RFC 6455 Ping control frame with payload (at most 125 bytes).
+func (c *rfc6455Conn) Ping(ctx context.Context, payload []byte) error {
+	if len(payload) > 125 {
+		return errors.New("ws: ping payload exceeds 125 bytes")
 	}
-	err := c.writeFrame(byte(typ), data)
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	return err
+	return c.writeControlOrData(ctx, 9, payload)
+}
+func (c *rfc6455Conn) pingNoWatch(payload []byte) error {
+	return c.writeFrame(9, payload)
 }
 func (c *rfc6455Conn) writeFrame(opcode byte, data []byte) error {
 	c.writeMu.Lock()
@@ -283,6 +317,7 @@ func (c *rfc6455Conn) read(ctx context.Context, watch bool) (typ MessageType, da
 	}()
 	var fragBuf []byte
 	var fragType MessageType
+	var fragCount, emptyOrCtrl, utf8Checked int
 	for {
 		if c.closed.Load() {
 			return 0, nil, io.ErrClosedPipe
@@ -307,6 +342,16 @@ func (c *rfc6455Conn) read(ctx context.Context, watch bool) (typ MessageType, da
 				}
 			} else if n = binary.BigEndian.Uint64(c.readHdr[:8]); n>>63 != 0 || n <= 65535 {
 				return 0, nil, c.fail(StatusProtocolError, "invalid 64-bit frame length")
+			}
+		}
+		if !control {
+			if fragCount++; fragCount > maxMessageFragments {
+				return 0, nil, c.fail(StatusPolicyViolation, "too many websocket fragments")
+			}
+		}
+		if (!control && !fin && n == 0) || (control && opcode != 8) {
+			if emptyOrCtrl++; emptyOrCtrl > maxEmptyOrCtrlFrames {
+				return 0, nil, c.fail(StatusPolicyViolation, "too many empty or control frames")
 			}
 		}
 		var acc uint64
@@ -343,6 +388,9 @@ func (c *rfc6455Conn) read(ctx context.Context, watch bool) (typ MessageType, da
 			}
 			continue
 		case 10:
+			if c.onPong != nil {
+				c.onPong(payload)
+			}
 			continue
 		case 1, 2:
 			fragType = MessageType(opcode)
@@ -352,12 +400,36 @@ func (c *rfc6455Conn) read(ctx context.Context, watch bool) (typ MessageType, da
 		} else {
 			fragBuf = append(fragBuf, payload...)
 		}
-		if fin {
-			if fragType == MessageText && !utf8.Valid(fragBuf) {
+		if fragType == MessageText {
+			var ok bool
+			utf8Checked, ok = validUTF8Prefix(fragBuf, utf8Checked, fin)
+			if !ok {
 				return 0, nil, c.fail(StatusInvalidFramePayloadData, "invalid UTF-8")
 			}
+		}
+		if fin {
 			return fragType, fragBuf, nil
 		}
+	}
+}
+
+func validUTF8Prefix(b []byte, checked int, fin bool) (int, bool) {
+	tail := b[checked:]
+	if utf8.Valid(tail) {
+		return len(b), true
+	}
+	if fin {
+		return checked, false
+	}
+	for {
+		r, size := utf8.DecodeRune(tail)
+		if r == utf8.RuneError && size == 1 {
+			if !utf8.FullRune(tail) {
+				return len(b) - len(tail), true
+			}
+			return checked, false
+		}
+		tail = tail[size:]
 	}
 }
 func (c *rfc6455Conn) fail(code StatusCode, reason string) error {

@@ -46,6 +46,10 @@ func newReader(r io.Reader, maxBufferSize int) *reader {
 
 func (r *reader) lastEventID() string { return string(r.lastID) }
 
+func (r *reader) truncated() bool {
+	return len(r.lineBuf) > 0 || r.hasData || r.event != ""
+}
+
 func (r *reader) setID(id string) {
 	if id != "" {
 		r.lastID = append(r.lastID[:0], id...)
@@ -237,7 +241,12 @@ func (r *reader) nextRaw() (RawEvent, error) {
 						ms = -1
 						break
 					}
-					ms = min(maxMS, ms*10+int64(c-'0'))
+					d := int64(c - '0')
+					if ms > (maxMS-d)/10 {
+						ms = maxMS
+					} else {
+						ms = ms*10 + d
+					}
 				}
 				if len(value) > 0 && ms >= 0 {
 					r.retry, r.hasRetry = time.Duration(ms)*time.Millisecond, true
