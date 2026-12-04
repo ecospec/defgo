@@ -229,7 +229,11 @@ func TestAdversarial_FragmentFloodAndPingKeepaliveEdges(t *testing.T) {
 		defgotest.AssertNoGoroutineLeaks(t)
 		var handlers sync.WaitGroup
 		t.Cleanup(handlers.Wait)
-		closeCh := make(chan wsWireFrame, 1)
+		type closeResult struct {
+			frame wsWireFrame
+			err   error
+		}
+		closeCh := make(chan closeResult, 1)
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			handlers.Add(1)
@@ -239,15 +243,20 @@ func TestAdversarial_FragmentFloodAndPingKeepaliveEdges(t *testing.T) {
 				return
 			}
 			defer conn.Close()
+			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			readDone := make(chan struct{})
+			go func() {
+				defer close(readDone)
+				cf, readErr := wsReadClientFrame(br)
+				closeCh <- closeResult{frame: cf, err: readErr}
+			}()
 			_, _ = conn.Write(wsRawServerFrame(2, false, []byte{1}))
-			for range 4200 {
+			for range 4096 {
 				if _, err := conn.Write(wsRawServerFrame(0, false, []byte{1})); err != nil {
 					break
 				}
 			}
-			if cf, err := wsReadClientFrame(br); err == nil {
-				closeCh <- cf
-			}
+			<-readDone
 		}))
 		t.Cleanup(srv.Close)
 
@@ -264,9 +273,12 @@ func TestAdversarial_FragmentFloodAndPingKeepaliveEdges(t *testing.T) {
 		if ws.CloseStatus(gotErr) != ws.StatusPolicyViolation {
 			t.Fatalf("expected 1008, got %v", gotErr)
 		}
-		cf := <-closeCh
-		if cf.opcode != 8 || binary.BigEndian.Uint16(cf.data) != 1008 {
-			t.Fatalf("closeFrame=%+v", cf)
+		res := <-closeCh
+		if res.err != nil {
+			t.Fatalf("read client close frame: %v", res.err)
+		}
+		if res.frame.opcode != 8 || binary.BigEndian.Uint16(res.frame.data) != 1008 {
+			t.Fatalf("closeFrame=%+v", res.frame)
 		}
 	})
 
